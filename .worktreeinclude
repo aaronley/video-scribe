@@ -1,0 +1,3 @@
+# Copy gitignored local VLM/API secrets into new Paseo worktrees before setup runs
+.env
+.env.local

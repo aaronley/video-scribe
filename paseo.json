@@ -1,0 +1,30 @@
+{
+  "worktree": {
+    "setup": "uv sync --frozen --extra dev --python 3.12 --python-preference only-system"
+  },
+  "scripts": {
+    "lint": {
+      "command": "uv run ruff check src tests"
+    },
+    "test": {
+      "command": "uv run python -m pytest tests/unit tests/adversarial tests/integration -v"
+    },
+    "test-unit": {
+      "command": "uv run python -m pytest tests/unit -v"
+    },
+    "test-e2e": {
+      "command": "uv run python -m pytest tests/integration -v"
+    }
+  },
+  "metadataGeneration": {
+    "branchName": {
+      "instructions": "Use lowercase kebab-case formatted as <type>/<scope>-<short-desc>, where <type> is feat, fix, refactor, test, docs, or chore and <scope> matches the module (schemas, ingest, state, recognition, stitching, export, cli, bench, docs)."
+    },
+    "commitMessage": {
+      "instructions": "Follow Conventional Commits with explicit scope: <type>(<scope>): <concise summary> (under 72 chars). Note any IR schema contract, SQLite checkpoint, or O(1) memory impact in the body."
+    },
+    "pullRequest": {
+      "instructions": "Start with a brief Summary of changes, call out whether src/video_scribe/schemas/ or docs/architecture/02-ir-schema-contract.md was modified, and include a Test plan section covering ruff check and unit/adversarial/integration pytest suites."
+    }
+  }
+}
