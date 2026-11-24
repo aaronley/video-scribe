@@ -1,0 +1,215 @@
+"""Global normalization, heading hierarchy cleanup, Mermaid validation, and figure cropping."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from pathlib import Path
+
+from PIL import Image
+
+from video_scribe.schemas.document_ir import BlockType, DocumentBlock
+from video_scribe.schemas.video import KeyframeRecord
+
+_MERMAID_HEADERS = {
+    "flowchart",
+    "graph",
+    "sequencediagram",
+    "classdiagram",
+    "statediagram",
+    "statediagram-v2",
+    "erdiagram",
+    "gantt",
+    "pie",
+    "mindmap",
+    "journey",
+    "gitgraph",
+    "timeline",
+    "quadrantchart",
+    "requirementdiagram",
+    "c4context",
+    "c4container",
+    "c4component",
+    "c4dynamic",
+    "c4deployment",
+    "sankey-beta",
+    "xychart-beta",
+    "block-beta",
+}
+
+_FENCE_RE = re.compile(r"^\s*```")
+
+
+def normalize_heading_hierarchy(
+    blocks: list[DocumentBlock],
+    *,
+    enabled: bool = True,
+) -> None:
+    """Normalize heading levels in-place to eliminate illegal depth jumps (e.g., H1 -> H4)."""
+    if not enabled:
+        return
+
+    stack: list[tuple[int, int]] = []  # (raw_level, normalized_level)
+    for block in blocks:
+        if block.block_type != BlockType.HEADING:
+            continue
+        raw = block.heading_level if block.heading_level is not None else 2
+        while stack and stack[-1][0] >= raw:
+            stack.pop()
+        if not stack:
+            norm = max(1, min(6, raw))
+        else:
+            norm = min(6, stack[-1][1] + 1)
+        block.heading_level = norm
+        stack.append((raw, norm))
+
+
+def validate_mermaid_syntax(code: str) -> tuple[bool, str]:
+    """Perform lightweight structural validation on Mermaid diagram source."""
+    stripped = code.strip()
+    if not stripped:
+        return False, "Empty mermaid code"
+
+    raw_lines = stripped.splitlines()
+    content_lines: list[str] = []
+    for line in raw_lines:
+        if _FENCE_RE.match(line):
+            return False, "Unexpected markdown code fence inside mermaid_code"
+        s = line.strip()
+        if not s or s.startswith("%%"):
+            continue
+        content_lines.append(s)
+
+    if len(content_lines) < 2:
+        return False, "Mermaid diagram missing body statements"
+
+    header_token = content_lines[0].split()[0].rstrip(":").lower()
+    if header_token not in _MERMAID_HEADERS:
+        return False, f"Unrecognized Mermaid diagram header: {content_lines[0].split()[0]!r}"
+
+    # Check quote and bracket balance outside quoted literals.
+    open_to_close = {"(": ")", "[": "]", "{": "}"}
+    close_to_open = {v: k for k, v in open_to_close.items()}
+    bracket_stack: list[str] = []
+
+    for line_no, line in enumerate(content_lines, start=1):
+        in_quote = False
+        escaped = False
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if escaped:
+                escaped = False
+                i += 1
+                continue
+            if ch == "\\" and in_quote:
+                escaped = True
+                i += 1
+                continue
+            if ch == '"':
+                in_quote = not in_quote
+                i += 1
+                continue
+            if not in_quote:
+                if ch in open_to_close:
+                    bracket_stack.append(ch)
+                elif ch in close_to_open:
+                    expected_open = close_to_open[ch]
+                    if not bracket_stack or bracket_stack[-1] != expected_open:
+                        return (
+                            False,
+                            f"Unmatched closing bracket {ch!r} on line {line_no}",
+                        )
+                    bracket_stack.pop()
+            i += 1
+        if in_quote:
+            return False, f"Unclosed double quote on line {line_no}"
+
+    if bracket_stack:
+        return False, f"Unclosed bracket {bracket_stack[-1]!r} in Mermaid code"
+
+    return True, ""
+
+
+def crop_figure_assets(
+    blocks: list[DocumentBlock],
+    *,
+    keyframes_by_id: Mapping[str, KeyframeRecord] | None,
+    assets_dir: Path | None,
+    warnings: list[str],
+) -> None:
+    """Always-crop valid figure bounding boxes into assets_dir as PNGs when assets_dir is set."""
+    if assets_dir is None:
+        return
+
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    fig_idx = 1
+    for block in blocks:
+        if block.block_type != BlockType.FIGURE or block.figure_bbox is None:
+            continue
+
+        frame_id = block.figure_frame_id
+        if not frame_id and block.provenance and block.provenance.frame_ids:
+            frame_id = block.provenance.frame_ids[0]
+
+        if not frame_id:
+            warnings.append(
+                "Figure block missing figure_frame_id and provenance frame_ids; skipped crop"
+            )
+            continue
+
+        kf = keyframes_by_id.get(frame_id) if keyframes_by_id is not None else None
+        if kf is None:
+            warnings.append(f"Keyframe {frame_id!r} not found for figure crop; skipped")
+            continue
+
+        src_path = Path(kf.image_path)
+        if not src_path.exists():
+            warnings.append(f"Keyframe image missing on disk: {src_path}; skipped figure crop")
+            continue
+
+        bbox = block.figure_bbox
+        with Image.open(src_path) as img:
+            img_w, img_h = img.size
+            px1 = max(0, min(img_w - 1, int(round(bbox.x1 * img_w))))
+            py1 = max(0, min(img_h - 1, int(round(bbox.y1 * img_h))))
+            px2 = max(px1 + 1, min(img_w, int(round(bbox.x2 * img_w))))
+            py2 = max(py1 + 1, min(img_h, int(round(bbox.y2 * img_h))))
+            cropped = img.crop((px1, py1, px2, py2))
+            filename = f"fig_{fig_idx:03d}.png"
+            out_path = assets_dir / filename
+            cropped.save(out_path, format="PNG")
+
+        block.figure_asset_path = f"assets/{filename}"
+        fig_idx += 1
+
+
+def normalize_document_blocks(
+    blocks: list[DocumentBlock],
+    *,
+    normalize_headings: bool = True,
+    keyframes_by_id: Mapping[str, KeyframeRecord] | None = None,
+    assets_dir: Path | None = None,
+    warnings: list[str] | None = None,
+) -> list[str]:
+    """Normalize heading levels, validate Mermaid blocks, crop figures, and assign block IDs."""
+    local_warnings = warnings if warnings is not None else []
+    normalize_heading_hierarchy(blocks, enabled=normalize_headings)
+
+    for idx, block in enumerate(blocks, start=1):
+        block.block_id = f"blk_{idx:05d}"
+        if block.block_type == BlockType.FIGURE and block.mermaid_code is not None:
+            ok, reason = validate_mermaid_syntax(block.mermaid_code)
+            if not ok:
+                local_warnings.append(
+                    f"Cleared invalid mermaid_code on {block.block_id}: {reason}"
+                )
+                block.mermaid_code = None
+
+    crop_figure_assets(
+        blocks,
+        keyframes_by_id=keyframes_by_id,
+        assets_dir=assets_dir,
+        warnings=local_warnings,
+    )
+    return local_warnings

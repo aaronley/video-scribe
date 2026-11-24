@@ -1,0 +1,204 @@
+"""3-stage Document Block IR stitching pipeline (Healer -> Aligner -> Arbiter -> Normalizer)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+
+from video_scribe.config import StitchingConfig
+from video_scribe.schemas.document_ir import (
+    BatchRecognitionResult,
+    BlockType,
+    DiagramMode,
+    DocumentBlock,
+    MergedDocument,
+)
+from video_scribe.schemas.pipeline import StitchDecision, StitchDecisionKind
+from video_scribe.schemas.video import KeyframeRecord, MotionMode
+from video_scribe.stitching.aligner import align_overlap
+from video_scribe.stitching.healer import heal_boundary
+from video_scribe.stitching.normalizer import normalize_document_blocks
+
+# Synchronous boundary arbiter (must be called outside any active asyncio event loop,
+# or backed by a synchronous httpx.Client — never asyncio.run inside a running loop).
+BoundaryArbiterFn = Callable[
+    [list[DocumentBlock], list[DocumentBlock]],
+    tuple[list[DocumentBlock], str],
+]
+
+
+class DocumentStitcher:
+    """Merge sliding-window batch recognition outputs into a single deduplicated MergedDocument."""
+
+    def __init__(
+        self,
+        config: StitchingConfig | None = None,
+        *,
+        arbiter_fn: BoundaryArbiterFn | None = None,
+    ) -> None:
+        self.config = config or StitchingConfig()
+        self.arbiter_fn = arbiter_fn
+
+    def stitch(
+        self,
+        batches: Sequence[BatchRecognitionResult],
+        *,
+        job_id: str,
+        source_video: str,
+        detected_mode: MotionMode = MotionMode.AUTO,
+        keyframes_by_id: Mapping[str, KeyframeRecord] | None = None,
+        assets_dir: Path | None = None,
+        diagram_mode: DiagramMode = DiagramMode.HYBRID,
+    ) -> tuple[MergedDocument, list[StitchDecision]]:
+        """Run Level 1 Healing -> Level 2 Deterministic Suffix-Prefix Dedup ->
+        Level 3 Optional Sync Arbiter -> Global Heading Normalization & Always-Crop Figures."""
+        _ = diagram_mode  # Always crop when assets_dir is set; export chooses final mode.
+        sorted_batches = sorted(batches, key=lambda b: b.batch_index)
+        unique_frame_ids = {fid for b in sorted_batches for fid in b.frame_ids}
+        warnings: list[str] = []
+        for batch in sorted_batches:
+            warnings.extend(batch.warnings)
+
+        if not sorted_batches:
+            return (
+                MergedDocument(
+                    job_id=job_id,
+                    source_video=source_video,
+                    detected_mode=detected_mode,
+                    total_keyframes=0,
+                    total_batches=0,
+                    warnings=warnings,
+                ),
+                [],
+            )
+
+        merged_blocks = [b.model_copy(deep=True) for b in sorted_batches[0].blocks]
+        decisions: list[StitchDecision] = []
+        deduplicated_blocks = 0
+        healed_boundaries = 0
+        llm_arbitrated_boundaries = 0
+
+        for idx in range(1, len(sorted_batches)):
+            left_batch_id = sorted_batches[idx - 1].batch_id
+            right_batch = sorted_batches[idx]
+            right_blocks = [b.model_copy(deep=True) for b in right_batch.blocks]
+
+            if not right_blocks:
+                decisions.append(
+                    StitchDecision(
+                        left_batch_id=left_batch_id,
+                        right_batch_id=right_batch.batch_id,
+                        kind=StitchDecisionKind.NO_OVERLAP,
+                        similarity_score=0.0,
+                        dropped_right_blocks=0,
+                        detail="Empty right batch",
+                    )
+                )
+                continue
+
+            if not merged_blocks:
+                merged_blocks.extend(right_blocks)
+                decisions.append(
+                    StitchDecision(
+                        left_batch_id=left_batch_id,
+                        right_batch_id=right_batch.batch_id,
+                        kind=StitchDecisionKind.NO_OVERLAP,
+                        similarity_score=0.0,
+                        dropped_right_blocks=0,
+                        detail="Empty left context; appended right batch directly",
+                    )
+                )
+                continue
+
+            # Level 1: Truncation healing
+            heal_res = heal_boundary(merged_blocks, right_blocks)
+            if heal_res.healed and heal_res.healed_block is not None:
+                merged_blocks[-1] = heal_res.healed_block
+                merged_blocks.extend(heal_res.remaining_right_blocks)
+                healed_boundaries += 1
+                decisions.append(
+                    StitchDecision(
+                        left_batch_id=left_batch_id,
+                        right_batch_id=right_batch.batch_id,
+                        kind=StitchDecisionKind.HEALED_SPLIT,
+                        similarity_score=1.0,
+                        dropped_right_blocks=1,
+                        merged_boundary_block=True,
+                        detail=heal_res.detail,
+                    )
+                )
+                continue
+
+            # Level 2: Deterministic suffix-prefix alignment
+            remaining_right, decision, in_gray_zone = align_overlap(
+                merged_blocks,
+                right_blocks,
+                left_batch_id=left_batch_id,
+                right_batch_id=right_batch.batch_id,
+                config=self.config,
+            )
+
+            # Level 3: Optional synchronous LLM arbiter for gray-zone boundaries
+            if in_gray_zone and self.config.enable_llm_arbiter and self.arbiter_fn is not None:
+                left_tail = [b.model_copy(deep=True) for b in merged_blocks[-3:]]
+                right_head = [b.model_copy(deep=True) for b in right_blocks[:3]]
+                try:
+                    stitched_seam, arbiter_detail = self.arbiter_fn(left_tail, right_head)
+                except Exception as exc:
+                    warnings.append(
+                        f"LLM arbiter failed at {left_batch_id} -> {right_batch.batch_id} "
+                        f"({type(exc).__name__}: {exc}); falling back to conservative merge"
+                    )
+                else:
+                    seam_copies = [b.model_copy(deep=True) for b in stitched_seam]
+                    del merged_blocks[-len(left_tail) :]
+                    merged_blocks.extend(seam_copies)
+                    merged_blocks.extend(right_blocks[len(right_head) :])
+                    dropped = max(0, (len(left_tail) + len(right_head)) - len(seam_copies))
+                    deduplicated_blocks += dropped
+                    llm_arbitrated_boundaries += 1
+                    decisions.append(
+                        StitchDecision(
+                            left_batch_id=left_batch_id,
+                            right_batch_id=right_batch.batch_id,
+                            kind=StitchDecisionKind.LLM_ARBITRATED,
+                            similarity_score=decision.similarity_score,
+                            dropped_right_blocks=dropped,
+                            merged_boundary_block=True,
+                            detail=arbiter_detail or "LLM arbiter resolved gray-zone seam",
+                        )
+                    )
+                    continue
+
+            deduplicated_blocks += decision.dropped_right_blocks
+            merged_blocks.extend(remaining_right)
+            decisions.append(decision)
+
+        normalize_document_blocks(
+            merged_blocks,
+            normalize_headings=self.config.normalize_headings,
+            keyframes_by_id=keyframes_by_id,
+            assets_dir=assets_dir,
+            warnings=warnings,
+        )
+
+        title = ""
+        for blk in merged_blocks:
+            if blk.block_type == BlockType.HEADING and blk.text.strip():
+                title = blk.text.strip()
+                break
+
+        doc = MergedDocument(
+            job_id=job_id,
+            title=title,
+            source_video=source_video,
+            detected_mode=detected_mode,
+            blocks=merged_blocks,
+            total_keyframes=len(unique_frame_ids),
+            total_batches=len(sorted_batches),
+            deduplicated_blocks=deduplicated_blocks,
+            healed_boundaries=healed_boundaries,
+            llm_arbitrated_boundaries=llm_arbitrated_boundaries,
+            warnings=warnings,
+        )
+        return doc, decisions
