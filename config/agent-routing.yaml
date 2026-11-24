@@ -1,0 +1,78 @@
+# Video-Scribe 3+1 Agent 长期运行时路由配置（Single Source of Truth）
+# 借鉴 v-loop 3+1 编组，对齐规范: docs/governance/01-multi-agent-collaboration.md
+
+schema_version: "1.0.0"
+
+agents:
+  neon:
+    tier: "core"
+    role: "Lead Orchestrator & System Architect"
+    providerInstanceId: "antigravity"
+    model: "gemini-4-neon"
+    options:
+      thought_level: "high"
+    runtime_position: "main_thread"
+
+  hydrogen:
+    tier: "core"
+    role: "CV/Stitching Algorithm Specialist & Independent Red-Team Reviewer"
+    providerInstanceId: "antigravity"
+    model: "gemini-4-hydrogen"
+    options:
+      thought_level: "high"
+    runtime_position: "delegated_child"
+
+  deepseek:
+    tier: "core"
+    role: "Implementation, Pipeline/Export Engineering & Automated Test Engineer"
+    providerInstanceId: "opencode"
+    model: "opencode-go/deepseek-v4.1-flash"
+    options:
+      variant: "max"
+    runtime_position: "delegated_child"
+
+  opus:
+    tier: "advisor"
+    role: "Single-Shot Principal Advisor & UI Blueprint Designer"
+    providerInstanceId: "antigravity"
+    model: "claude-opus-5-5"
+    options:
+      thought_level: "medium"
+    escalation_options:
+      thought_level: "high"
+    runtime_position: "delegated_child"
+    trigger_policy: "escalation_or_explicit_only"
+    quota_guardrails:
+      exclude_from_routine_pipeline: true
+      forbid_worktree_coding_loops: true
+      forbid_test_and_lint_loops: true
+      forbid_image_and_preview_tools: true
+      require_inline_distilled_context: true
+      max_target_turns: 2
+      allowed_scopes:
+        - "pre_circuit_breaker_escalation"
+        - "complex_cv_stitching_deadlock_consultation"
+        - "ui_visual_blueprint_prototype"
+        - "major_release_diff_blind_review"
+
+governance:
+  circuit_breaker_max_rejections: 2
+  small_fix_max_lines: 30
+  require_fresh_context_for_review: true
+  require_hydrogen_review_on_schema_change: true
+  pre_circuit_breaker_escalation_agent: "opus"
+  visual_preview_owner: "neon"
+
+module_ownership:
+  schemas_and_governance:
+    primary: "neon"
+    reviewers: ["hydrogen"]
+  cv_and_stitching_algorithms:
+    primary: "hydrogen"
+    reviewers: ["deepseek", "neon"]
+  engineering_io_vlm_export_cli:
+    primary: "deepseek"
+    reviewers: ["hydrogen"]
+  synthetic_benchmarks_and_adversarial_tests:
+    primary: "deepseek"
+    reviewers: ["hydrogen", "neon"]

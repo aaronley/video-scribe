@@ -1,0 +1,35 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+.coverage
+
+# Secrets & local env
+.env
+.env.local
+*.key
+*.pem
+
+# Runtime artifacts & media (never commit raw recordings or large caches)
+work/
+output/
+runs/
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.flv
+*.wmv
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

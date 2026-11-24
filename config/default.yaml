@@ -1,0 +1,53 @@
+# Video-Scribe Default Pipeline Configuration
+
+ingest:
+  scan_fps: 2.0
+  scan_width: 480
+  segment_duration_sec: 900.0        # 15 minutes per logical scan segment
+  segment_overlap_sec: 5.0
+  auto_roi: true
+  roi_sample_frames: 60
+  pixel_diff_threshold: 18
+  static_dhash_threshold: 2
+  static_area_ratio_threshold: 0.004
+  cursor_blob_max_area_ratio: 0.0015
+  scroll_phase_confidence_min: 0.35
+  scroll_max_dx_px: 6.0
+  scroll_min_dy_px: 3.0
+  scroll_stride_ratio: 0.70          # Trigger capture at ~70% viewport height (~30% overlap)
+  scroll_sharpness_window_sec: 0.5
+  page_flip_ssim_diff_min: 0.08
+  page_flip_settle_sec: 0.5
+  keyframe_format: "png"
+  crop_keyframes_to_roi: false       # Keep full frame by default; ROI used for analysis/cropping
+
+recognition:
+  provider: "openai_compatible"
+  base_url: "https://api.openai.com/v1"
+  model: "gpt-4o-mini"
+  stitch_model: ""                   # Optional lighter model for ambiguous boundary arbitration
+  batch_size_scroll: 4
+  batch_size_page: 6
+  max_image_long_edge: 2048
+  concurrency: 4
+  use_sequential_anchor: false
+  request_timeout_sec: 120.0
+  max_retries: 4
+  temperature: 0.0
+  max_tokens: 8192
+  max_cost_usd: 0.0                  # 0 = unlimited
+
+stitching:
+  window_size_blocks: 10
+  dedup_high_threshold: 0.85
+  dedup_low_threshold: 0.55
+  enable_llm_arbiter: true
+  normalize_headings: true
+
+export:
+  formats: ["md"]
+  diagram_mode: "hybrid"             # hybrid | crop | mermaid
+  include_timestamps: false
+  include_provenance_json: true
+  prefer_pandoc: true
+  docx_reference_path: null

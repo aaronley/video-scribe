@@ -1,0 +1,65 @@
+# Video-Scribe
+
+> **High-Fidelity Structured Document Extraction from Arbitrary-Duration Screen Recordings**
+
+**Video-Scribe** 从任意时长（几分钟到数小时）的本地文档录屏视频（MP4 / MKV / MOV / WebM）中，自动适配**翻页式**（PPT、PDF）与**滚动式**（Word、网页、长文档）录屏，完成 O(1) 内存流式关键帧提取、异步微批次 VLM 识别、三级重叠去重无缝拼接，最终导出高保真 **Markdown** 与 **Word (`.docx`)** 文档。
+
+---
+
+## 核心特性
+
+- **任意时长、恒定内存**：两阶段 FFmpeg 流式管道扫描（O(1) 内存）+ 按需精准全分辨率抓帧 + SQLite 原子断点续传，中断续跑不重复消耗 API 额度。
+- **双模式统一识别**：自动定位文档内容视口 ROI、剔除静态边栏/滚动条/鼠标光标噪点，通过 FFT 相位相关精确追踪平滑滚动位移（保留 ~30% 安全重叠带）并结合 SSIM 稳定窗捕获翻页帧。
+- **高保真排版还原**：基于 Pydantic v2 结构化 Document Block IR，精准还原多级标题、GFM 表格、带语言标注代码块、LaTeX 公式，并对复杂示意图提供 `hybrid`（Mermaid 重绘 + 高清裁剪图备份）/ `crop` / `mermaid` 三种模式。
+- **三级重叠去重拼接**：跨屏断裂块缝合（段落/表格/代码块）→ 确定性块级后缀-前缀序列对齐 → 灰区模糊边界轻量 LLM 仲裁 → 全局标题层级归一化。
+- **多格式专业导出**：输出洁净 Markdown + `assets/` + `provenance.json` 时间戳溯源表；Word (`.docx`) 优先通过 **Pandoc** 将 LaTeX 原生转为 Word OMML 可编辑公式，内置 `python-docx` 兜底。
+
+---
+
+## 快速开始
+
+### 1. 安装依赖（`uv`）
+
+```powershell
+uv sync --extra dev
+copy .env.example .env
+# 编辑 .env 填入 VIDEO_SCRIBE_VLM_BASE_URL / API_KEY / MODEL
+```
+
+### 2. 常用命令
+
+```powershell
+# 预检视频（探测元数据、自动 ROI 与关键帧/Token 预估，不消耗 VLM 额度）
+uv run video-scribe inspect demo.mp4 --save-roi-preview
+
+# 提取文档为 Markdown + Word（自动识别翻页/滚动模式）
+uv run video-scribe extract demo.mp4 -o output/demo --format md,docx
+
+# 显式指定滚动模式与图表策略
+uv run video-scribe extract scroll_doc.mp4 --mode scroll --diagram-mode hybrid
+
+# 断点续跑，或复用已缓存识别批次重新拼接导出（零 API 消耗）
+uv run video-scribe resume work/<job_id>
+uv run video-scribe export work/<job_id> -o output/demo_v2 --format md,docx --re-stitch
+```
+
+### 3. 运行检查与三层测试
+
+```powershell
+# 代码风格检查
+.\.venv\Scripts\ruff.exe check src tests
+
+# Windows 稳定运行方式（规避 .venv shim 偶发 0xc0000142）
+$env:PYTHONPATH = "$PWD\.venv\Lib\site-packages;$PWD\src"
+& "C:\Users\123\AppData\Local\Programs\Python\Python312\python.exe" -m pytest tests/unit tests/adversarial tests/integration -v
+```
+
+---
+
+## 工程文档导航
+
+- Agent 行为宪法：[AGENTS.md](AGENTS.md)
+- 核心流水线与算法：[docs/architecture/01-pipeline-and-algorithms.md](docs/architecture/01-pipeline-and-algorithms.md)
+- IR Schema 与模块契约：[docs/architecture/02-ir-schema-contract.md](docs/architecture/02-ir-schema-contract.md)
+- 3+1 多 Agent 协同手册：[docs/governance/01-multi-agent-collaboration.md](docs/governance/01-multi-agent-collaboration.md)
+- 工程标准与验收清单：[docs/governance/02-engineering-standards.md](docs/governance/02-engineering-standards.md)
