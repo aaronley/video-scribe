@@ -43,7 +43,25 @@ uv run video-scribe resume --work-dir work/<job_id>
 uv run video-scribe export --work-dir work/<job_id> -o output/demo_v2 -f md -f docx --diagram-mode hybrid
 ```
 
-### 3. 运行检查与三层测试
+### 3. 离线两段式（零 VLM 扫描 + 外部批次导入）
+
+```powershell
+# 只做探测 / 关键帧扫描 / 批次规划，不调用 VLM；产出 batches_plan.json
+uv run video-scribe scan demo.mp4 --job-id demo_offline --mode auto
+
+# 导入外部识别批次（目录读取全部 *.json，也接受单个批次或 {"batches": [...]}）
+uv run video-scribe import-batches work/demo_offline/external_batches demo_offline -o output/demo
+
+# 仅校验并落盘批次，暂不拼接导出
+uv run video-scribe import-batches batches.json demo_offline --no-export
+
+# 运行合成文档录屏基准（--scenario 可重复；任一场景失败则退出码为 1）
+uv run video-scribe benchmark --work-dir work/benchmarks --json
+```
+
+`batches_plan.json` 包含 `job_id`、`source_video`、`detected_mode`、`total_keyframes` 及 `batches`（每批 `batch_id` / `batch_index` / `frame_ids` / `image_paths` / `timestamps_sec`）。`import-batches` 会校验批次索引连续、`batch_id` 唯一、所有 `frame_id` 均存在于已扫描关键帧，然后原子清空旧批次并重新拼接导出；重复导入会覆盖旧的 `merged_document.json` 与 `stitch_decisions.json`，且只要关键帧图片仍在工作目录中，无需原始视频即可完成。
+
+### 4. 运行检查与三层测试
 
 ```powershell
 # 代码风格检查

@@ -763,3 +763,130 @@ def test_micro_jitter_suppressed_without_blocking_real_content_change() -> None:
         pf_emitted.extend(pf_det.process_frame(idx, idx * 0.5, jitter))
     assert len(pf_emitted) == 1
     assert pf_det.flush() == []
+
+
+def test_large_moving_cursor_suppressed_while_thin_single_line_captured() -> None:
+    roi = ROIBox(x=0, y=0, width=480, height=270)
+    slide = np.full((270, 480), 248, dtype=np.uint8)
+    cv2.putText(slide, "Architecture Slide", (30, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.8, 20, 2)
+    cv2.rectangle(slide, (30, 72), (420, 114), 45, -1)
+    cv2.putText(slide, "Existing item one", (35, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.55, 30, 1)
+
+    # 1. Large 20x20 moving cursor (both solid square and arrow polygon) with 0px and 1-2px shake
+    # must NEVER produce false keyframe captures.
+    cursor_positions = [(80, 160), (260, 190), (140, 210), (350, 150)]
+    for jitter_steps in (
+        [(0, 0), (0, 0), (0, 0), (0, 0)],
+        [(0, 0), (1, 1), (-2, 1), (1, -1)],
+    ):
+        for arrow_mode in (False, True):
+            det = StreamKeyframeDetector(
+                roi_scan=roi,
+                mode=MotionMode.AUTO,
+                config=IngestConfig(scan_fps=2.0, page_flip_settle_sec=0.5),
+            )
+            emitted: list = []
+            for idx, ((cx, cy), (dx, dy)) in enumerate(
+                zip(cursor_positions, jitter_steps, strict=True)
+            ):
+                frame = slide.copy()
+                if arrow_mode:
+                    pts = np.array(
+                        [
+                            [cx, cy],
+                            [cx, cy + 20],
+                            [cx + 6, cy + 15],
+                            [cx + 11, cy + 20],
+                            [cx + 15, cy + 18],
+                            [cx + 10, cy + 12],
+                            [cx + 18, cy + 12],
+                        ],
+                        dtype=np.int32,
+                    )
+                    cv2.fillPoly(frame, [pts], 15)
+                else:
+                    cv2.rectangle(frame, (cx, cy), (cx + 19, cy + 19), 15, -1)
+                if dx or dy:
+                    frame = cv2.warpAffine(
+                        frame,
+                        np.float32([[1, 0, dx], [0, 1, dy]]),
+                        (480, 270),
+                        borderValue=248,
+                    )
+                emitted.extend(det.process_frame(idx, idx * 0.5, frame))
+            assert len(emitted) == 1, (
+                f"20x20 cursor triggered false keyframe (arrow={arrow_mode}, jitter={jitter_steps})"
+            )
+            assert emitted[0].trigger_kind == FrameTriggerKind.INITIAL
+            assert det.flush() == []
+
+    # 2. Thin 1px single-line text update with 0px and 1px shake MUST still be captured promptly.
+    for dx, dy in ((0, 0), (1, 1)):
+        updated = slide.copy()
+        cv2.putText(
+            updated,
+            "- Thin single bullet added",
+            (35, 195),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            25,
+            1,
+        )
+        if dx or dy:
+            updated = cv2.warpAffine(
+                updated,
+                np.float32([[1, 0, dx], [0, 1, dy]]),
+                (480, 270),
+                borderValue=248,
+            )
+        det = StreamKeyframeDetector(
+            roi_scan=roi,
+            mode=MotionMode.AUTO,
+            config=IngestConfig(scan_fps=2.0, page_flip_settle_sec=0.5),
+        )
+        emitted = []
+        for idx in range(3):
+            emitted.extend(det.process_frame(idx, idx * 0.5, slide))
+        for idx in range(3, 7):
+            emitted.extend(det.process_frame(idx, idx * 0.5, updated))
+        assert len(emitted) == 2, f"thin single-line update missed for shake=({dx},{dy})"
+        assert emitted[1].trigger_kind == FrameTriggerKind.PAGE_FLIP
+        assert det.flush() == []
+
+
+def test_benchmark_runner_rss_validation_and_scenarios(tmp_path: Path) -> None:
+    from video_scribe.benchmark import (
+        BENCHMARK_SCENARIOS,
+        measure_peak_rss_mb,
+        run_synthetic_benchmarks,
+    )
+
+    peak_mb = measure_peak_rss_mb()
+    assert isinstance(peak_mb, float)
+    assert peak_mb > 0.0
+
+    with pytest.raises(ValueError) as exc_info:
+        run_synthetic_benchmarks(tmp_path / "invalid", scenarios=["does_not_exist"])
+    for name in BENCHMARK_SCENARIOS:
+        assert name in str(exc_info.value)
+
+    results = run_synthetic_benchmarks(
+        tmp_path / "bench",
+        scenarios=["page_flip_cursor", "scroll_backtrack", "segmented_resume_long"],
+    )
+    assert [m.scenario_name for m in results] == [
+        "page_flip_cursor",
+        "scroll_backtrack",
+        "segmented_resume_long",
+    ]
+    for metric in results:
+        assert metric.passed is True, metric
+        assert metric.keyframe_count > 0
+        assert metric.expected_section_coverage >= 0.95
+        assert metric.text_recall >= 0.90
+        assert metric.duplication_rate <= 0.05
+        assert metric.heading_accuracy >= 0.90
+        assert metric.table_fidelity >= 0.95
+        assert metric.code_fidelity >= 0.95
+        assert metric.latex_fidelity >= 0.95
+        assert metric.peak_rss_mb > 0.0

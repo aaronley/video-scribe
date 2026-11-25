@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import threading
+import types
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,7 +42,7 @@ from video_scribe.ingest.stream import (
     sample_gray_frames,
     stream_gray_frames,
 )
-from video_scribe.pipeline import VideoScribePipeline
+from video_scribe.pipeline import PipelineError, PipelineResult, ScanResult, VideoScribePipeline
 from video_scribe.recognition.base import MockRecognizer
 from video_scribe.recognition.batcher import BatchRecognizer, BudgetExceededError
 from video_scribe.recognition.openai_vlm import (
@@ -53,6 +55,7 @@ from video_scribe.recognition.openai_vlm import (
 from video_scribe.recognition.prompts import build_anchor_context, build_user_prompt
 from video_scribe.schemas import (
     BatchRecognitionResult,
+    BenchmarkMetrics,
     BlockType,
     DetectorCheckpoint,
     DiagramMode,
@@ -61,6 +64,7 @@ from video_scribe.schemas import (
     ExportOptions,
     FigureType,
     FrameTriggerKind,
+    InspectReport,
     JobManifest,
     JobStatus,
     KeyframeRecord,
@@ -1071,6 +1075,418 @@ def test_pipeline_end_to_end_and_resume(page_video: Path, tmp_path: Path) -> Non
     assert offline_resumed.manifest.current_stage == StageName.DONE
     assert len(offline_resumed.batches) == len(result.batches)
     assert (work_dir / "output" / "synthetic-pipeline-document.md").is_file()
+
+
+def _offline_config() -> AppConfig:
+    return AppConfig(
+        ingest=IngestConfig(
+            scan_fps=2.0,
+            scan_width=320,
+            segment_duration_sec=10.0,
+            segment_overlap_sec=1.0,
+            roi_sample_frames=5,
+        ),
+        recognition=RecognitionConfig(
+            batch_size_scroll=2,
+            batch_size_page=2,
+            concurrency=1,
+        ),
+        stitching=StitchingConfig(enable_llm_arbiter=False),
+        export=ExportConfig(
+            formats=[ExportFormat.MARKDOWN],
+            prefer_pandoc=False,
+            include_provenance_json=False,
+        ),
+    )
+
+
+def _offline_pipeline(config: AppConfig, work_root: Path) -> VideoScribePipeline:
+    return VideoScribePipeline(
+        config,
+        work_root=work_root,
+        detector_factory=lambda **kwargs: _FakeDetector(**kwargs),
+        stitcher_factory=lambda stitching_config, *, arbiter_fn=None: _FakeStitcher(
+            stitching_config, arbiter_fn=arbiter_fn
+        ),
+    )
+
+
+def test_pipeline_scan_plan_import_and_reimport(page_video: Path, tmp_path: Path) -> None:
+    config = _offline_config()
+    work_dir = tmp_path / "work" / "job_scan"
+    pipeline = _offline_pipeline(config, tmp_path / "work")
+
+    scan = pipeline.scan(
+        page_video,
+        job_id="job_scan",
+        mode=MotionMode.PAGE_FLIP,
+        work_dir=work_dir,
+    )
+    assert isinstance(scan, ScanResult)
+    assert scan.job_id == "job_scan"
+    assert scan.plan_path == work_dir / "batches_plan.json"
+    assert scan.manifest.current_stage == StageName.EXTRACT_FRAMES
+    assert scan.manifest.status == JobStatus.PAUSED
+    assert scan.manifest.detected_mode == MotionMode.PAGE_FLIP
+    assert scan.manifest.total_batches >= 1
+    assert scan.manifest.total_keyframes == len(scan.keyframes)
+
+    plan = json.loads(scan.plan_path.read_text(encoding="utf-8"))
+    assert plan["job_id"] == "job_scan"
+    assert plan["source_video"] == str(page_video)
+    assert plan["detected_mode"] == "page"
+    assert plan["total_keyframes"] == len(scan.keyframes)
+    assert [batch["batch_index"] for batch in plan["batches"]] == list(range(len(plan["batches"])))
+    assert len({batch["batch_id"] for batch in plan["batches"]}) == len(plan["batches"])
+    flattened = [frame_id for batch in plan["batches"] for frame_id in batch["frame_ids"]]
+    assert flattened == [record.frame_id for record in scan.keyframes]
+    for batch in plan["batches"]:
+        assert set(batch) == {
+            "batch_id",
+            "batch_index",
+            "frame_ids",
+            "image_paths",
+            "timestamps_sec",
+        }
+        assert len(batch["frame_ids"]) == len(batch["image_paths"]) == len(batch["timestamps_sec"])
+        assert all(Path(path).is_file() for path in batch["image_paths"])
+
+    rescan = pipeline.scan(
+        page_video,
+        job_id="job_scan",
+        mode=MotionMode.PAGE_FLIP,
+        work_dir=work_dir,
+    )
+    assert [record.frame_id for record in rescan.keyframes] == [
+        record.frame_id for record in scan.keyframes
+    ]
+    assert json.loads(rescan.plan_path.read_text(encoding="utf-8"))["batches"] == plan["batches"]
+
+    keyframes = {record.frame_id: record for record in scan.keyframes}
+    external = tmp_path / "external"
+    external.mkdir()
+    for batch in plan["batches"]:
+        record = BatchRecognitionResult(
+            batch_id=batch["batch_id"],
+            batch_index=batch["batch_index"],
+            frame_ids=list(batch["frame_ids"]),
+            timestamp_start=batch["timestamps_sec"][0],
+            timestamp_end=batch["timestamps_sec"][-1],
+            blocks=[
+                DocumentBlock(
+                    block_type=BlockType.PARAGRAPH,
+                    text=f"imported {batch['batch_id']}",
+                )
+            ],
+            model_name="offline-fixture",
+        )
+        assert all(frame_id in keyframes for frame_id in record.frame_ids)
+        (external / f"{batch['batch_id']}.json").write_text(
+            record.model_dump_json(indent=2), encoding="utf-8"
+        )
+
+    output_dir = tmp_path / "out"
+    imported = pipeline.import_batches(external, job_id="job_scan", output_dir=output_dir)
+    assert isinstance(imported, PipelineResult)
+    assert imported.manifest.current_stage == StageName.DONE
+    assert imported.manifest.status == JobStatus.COMPLETED
+    assert imported.manifest.total_batches == len(plan["batches"])
+    assert imported.manifest.completed_batches == len(plan["batches"])
+    assert imported.document.total_batches == len(plan["batches"])
+    assert {block.text for block in imported.document.blocks} == {
+        f"imported {batch['batch_id']}" for batch in plan["batches"]
+    }
+    markdown_path = output_dir / "synthetic-pipeline-document.md"
+    assert markdown_path.is_file()
+    assert "imported batch_0000" in markdown_path.read_text(encoding="utf-8")
+    assert (work_dir / "stitch_decisions.json").is_file()
+
+    store = JobStore(work_dir)
+    manifest = store.load_manifest()
+    assert manifest is not None
+    store.update_manifest(
+        video_meta=manifest.video_meta.model_copy(update={"path": str(tmp_path / "gone.mp4")})
+    )
+
+    replacement = tmp_path / "replacement.json"
+    replacement_payload = {
+        "batches": [
+            {
+                "batch_id": batch["batch_id"],
+                "batch_index": batch["batch_index"],
+                "frame_ids": batch["frame_ids"],
+                "timestamp_start": batch["timestamps_sec"][0],
+                "timestamp_end": batch["timestamps_sec"][-1],
+                "blocks": [
+                    {"block_type": "paragraph", "text": f"fresh {batch['batch_id']}"}
+                ],
+            }
+            for batch in plan["batches"]
+        ]
+    }
+    replacement.write_text(
+        json.dumps(replacement_payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+    refreshed = pipeline.import_batches(replacement, job_id="job_scan", output_dir=output_dir)
+    assert isinstance(refreshed, PipelineResult)
+    assert refreshed.manifest.current_stage == StageName.DONE
+    fresh_texts = {block.text for block in refreshed.document.blocks}
+    assert fresh_texts == {f"fresh {batch['batch_id']}" for batch in plan["batches"]}
+    stored = store.load_merged_document()
+    assert stored is not None
+    assert {block.text for block in stored.blocks} == fresh_texts
+
+
+def test_pipeline_import_batches_rejects_bad_payloads(page_video: Path, tmp_path: Path) -> None:
+    config = _offline_config()
+    work_dir = tmp_path / "work" / "job_bad"
+    pipeline = _offline_pipeline(config, tmp_path / "work")
+    scan = pipeline.scan(page_video, job_id="job_bad", work_dir=work_dir)
+    keyframes = scan.keyframes
+    first_id = keyframes[0].frame_id
+    second_id = keyframes[1].frame_id if len(keyframes) > 1 else first_id
+
+    def _write(name: str, payload: object) -> Path:
+        target = tmp_path / name
+        target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return target
+
+    def _batch(index: int, frame_ids: list[str], *, batch_id: str | None = None) -> dict:
+        return {
+            "batch_id": batch_id or f"batch_{index:04d}",
+            "batch_index": index,
+            "frame_ids": frame_ids,
+            "timestamp_start": 0.0,
+            "timestamp_end": 1.0,
+            "blocks": [{"block_type": "paragraph", "text": f"batch {index}"}],
+        }
+
+    with pytest.raises(PipelineError, match="unknown frame_ids"):
+        pipeline.import_batches(_write("unknown.json", [_batch(0, ["kf_99999"])]), job_id="job_bad")
+    with pytest.raises(PipelineError, match="contiguous"):
+        pipeline.import_batches(_write("gap.json", [_batch(1, [first_id])]), job_id="job_bad")
+    with pytest.raises(PipelineError, match="Duplicate batch_id"):
+        pipeline.import_batches(
+            _write(
+                "dupe.json",
+                [_batch(0, [first_id]), _batch(1, [second_id], batch_id="batch_0000")],
+            ),
+            job_id="job_bad",
+        )
+    with pytest.raises(PipelineError, match="Malformed JSON"):
+        bad = tmp_path / "malformed.json"
+        bad.write_text("{not json", encoding="utf-8")
+        pipeline.import_batches(bad, job_id="job_bad")
+    with pytest.raises(PipelineError, match="Invalid batch payload"):
+        pipeline.import_batches(_write("invalid.json", {"batch_index": 0}), job_id="job_bad")
+    empty = tmp_path / "empty-dir"
+    empty.mkdir()
+    with pytest.raises(PipelineError, match="No batch JSON files"):
+        pipeline.import_batches(empty, job_id="job_bad")
+
+    paused = pipeline.import_batches(
+        _write("no-export.json", [_batch(0, [first_id])]),
+        job_id="job_bad",
+        run_stitch_export=False,
+    )
+    assert isinstance(paused, list)
+    assert paused[0].batch_id == "batch_0000"
+    assert JobStore(work_dir).load_manifest().status == JobStatus.PAUSED
+
+
+def test_cli_scan_and_import_batches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"stub")
+    frames = _keyframes(2, tmp_path / "frames")
+    manifest = JobManifest(
+        job_id="job_scan",
+        video_meta=_sample_video_meta(video),
+        current_stage=StageName.EXTRACT_FRAMES,
+        status=JobStatus.PAUSED,
+        total_keyframes=len(frames),
+        total_batches=1,
+        created_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+    plan_path = tmp_path / "batches_plan.json"
+    plan_path.write_text("{}", encoding="utf-8")
+
+    def fake_scan(
+        self: VideoScribePipeline,
+        video_path: Path,
+        *,
+        job_id: str | None = None,
+        mode: MotionMode = MotionMode.AUTO,
+        work_dir: Path | None = None,
+    ) -> ScanResult:
+        assert Path(video_path) == video
+        self._progress("Stage 1-2: probing / scanning keyframes")
+        self._progress("Scan complete: 2 keyframes")
+        return ScanResult(
+            job_id="job_scan",
+            work_dir=tmp_path / "work" / "job_scan",
+            manifest=manifest,
+            keyframes=frames,
+            plan_path=plan_path,
+        )
+
+    monkeypatch.setattr(VideoScribePipeline, "scan", fake_scan)
+    runner = CliRunner()
+    scan_result = runner.invoke(cli_app, ["scan", str(video), "--job-id", "job_scan", "--json"])
+    assert scan_result.exit_code == 0, scan_result.stdout
+    # stdout must be pure JSON even though the pipeline emitted progress messages.
+    assert json.loads(scan_result.stdout)["job_id"] == "job_scan"
+    assert "Scan complete: 2 keyframes" in scan_result.stderr
+    assert "Scan complete" not in scan_result.stdout
+
+    batches_dir = tmp_path / "batches"
+    batches_dir.mkdir()
+    (batches_dir / "batch_0000.json").write_text("[]", encoding="utf-8")
+    imported = [_batch_result("batch_0000", 0)]
+
+    def fake_import(
+        self: VideoScribePipeline,
+        batches_source: Path,
+        job_id: str | None = None,
+        *,
+        work_dir: Path | None = None,
+        output_dir: Path | None = None,
+        run_stitch_export: bool = True,
+    ) -> list[BatchRecognitionResult]:
+        assert Path(batches_source) == batches_dir
+        assert job_id == "job_scan"
+        assert run_stitch_export is False
+        return imported
+
+    monkeypatch.setattr(VideoScribePipeline, "import_batches", fake_import)
+    import_result = runner.invoke(
+        cli_app, ["import-batches", str(batches_dir), "job_scan", "--no-export"]
+    )
+    assert import_result.exit_code == 0, import_result.stdout
+    assert "Imported 1 batches" in import_result.stdout
+
+
+def test_cli_inspect_json_stdout_is_pure_despite_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"stub")
+    report = InspectReport(
+        video_meta=_sample_video_meta(video),
+        roi=ROIBox(x=0, y=0, width=960, height=540, confidence=0.9),
+        detected_mode=MotionMode.PAGE_FLIP,
+        estimated_keyframes=4,
+        estimated_batches=1,
+        estimated_prompt_tokens=1234,
+    )
+
+    def fake_inspect(
+        self: VideoScribePipeline,
+        video_path: Path,
+        *,
+        roi_preview_path: Path | None = None,
+    ) -> InspectReport:
+        assert Path(video_path) == video
+        assert roi_preview_path is None
+        self._progress("Stage 1-2: probing / scanning keyframes")
+        self._progress("Auto-ROI: detected content area (confidence 0.90)")
+        return report
+
+    monkeypatch.setattr(VideoScribePipeline, "inspect", fake_inspect)
+    runner = CliRunner()
+    result = runner.invoke(cli_app, ["inspect", str(video), "--json"])
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(result.stdout)
+    assert payload["estimated_keyframes"] == 4
+    assert payload["video_meta"]["path"] == str(video)
+    assert "Auto-ROI" in result.stderr
+    assert "Auto-ROI" not in result.stdout
+
+
+def test_cli_benchmark_json_stdout_is_pure_despite_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = types.ModuleType("video_scribe.benchmark")
+    module.BENCHMARK_SCENARIOS = ("page_flip_cursor",)
+
+    def run_synthetic_benchmarks(work_root: Path, *, scenarios=None):
+        del work_root, scenarios
+        print("Stage 3: running synthetic scenario page_flip_cursor", file=sys.stderr)
+        return [_benchmark_metric(passed=True)]
+
+    module.run_synthetic_benchmarks = run_synthetic_benchmarks
+    monkeypatch.setitem(sys.modules, "video_scribe.benchmark", module)
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_app,
+        [
+            "benchmark",
+            "--work-dir",
+            str(tmp_path / "benchmarks"),
+            "--scenario",
+            "page_flip_cursor",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(result.stdout)
+    assert payload[0]["scenario_name"] == "page-flip"
+    assert "Stage 3" in result.stderr
+    assert "Stage 3" not in result.stdout
+
+
+def _benchmark_metric(*, passed: bool) -> BenchmarkMetrics:
+    return BenchmarkMetrics(
+        scenario_name="page-flip",
+        keyframe_count=4,
+        expected_section_coverage=1.0,
+        text_recall=1.0,
+        duplication_rate=0.0,
+        heading_accuracy=1.0,
+        table_fidelity=1.0,
+        code_fidelity=1.0,
+        latex_fidelity=1.0,
+        peak_rss_mb=64.0,
+        elapsed_sec=1.5,
+        passed=passed,
+    )
+
+
+def test_cli_benchmark_lazy_module_and_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[Path, list[str] | None]] = []
+    state = {"passed": True}
+
+    module = types.ModuleType("video_scribe.benchmark")
+    module.BENCHMARK_SCENARIOS = ("page-flip",)
+
+    def run_synthetic_benchmarks(work_root: Path, *, scenarios=None):
+        calls.append((Path(work_root), list(scenarios) if scenarios else None))
+        return [_benchmark_metric(passed=state["passed"])]
+
+    module.run_synthetic_benchmarks = run_synthetic_benchmarks
+    monkeypatch.setitem(sys.modules, "video_scribe.benchmark", module)
+    runner = CliRunner()
+
+    work_root = tmp_path / "benchmarks"
+    ok = runner.invoke(
+        cli_app,
+        ["benchmark", "--work-dir", str(work_root), "--scenario", "page-flip", "--json"],
+    )
+    assert ok.exit_code == 0, ok.stdout
+    assert json.loads(ok.stdout)[0]["scenario_name"] == "page-flip"
+    assert calls == [(work_root, ["page-flip"])]
+
+    unknown = runner.invoke(cli_app, ["benchmark", "--scenario", "nope"])
+    assert unknown.exit_code == 2
+    assert "unknown scenario" in unknown.stderr
+    assert "unknown scenario" not in unknown.stdout
+
+    state["passed"] = False
+    failed = runner.invoke(cli_app, ["benchmark", "--scenario", "page-flip"])
+    assert failed.exit_code == 1, failed.stdout
 
 
 def test_cli_version() -> None:

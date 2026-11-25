@@ -181,6 +181,87 @@ def _overlap_ncc(prev: np.ndarray, curr: np.ndarray, dx: float, dy: float) -> fl
     return float(np.sum(patch_a * patch_b) / denom)
 
 
+def _is_cursor_only_change(abs_diff: np.ndarray, pixel_diff_threshold: int) -> bool:
+    """Return True if changed pixels consist solely of 1-2 compact cursor-sized blobs
+    (e.g. a 16x16..28x28 moving pointer), rather than thin text lines or content edits.
+    """
+    h, w = abs_diff.shape
+    total_pixels = h * w
+    if total_pixels <= 0:
+        return True
+
+    mask = (abs_diff > pixel_diff_threshold).astype(np.uint8) * 255
+    changed_px = int(np.count_nonzero(mask))
+    if changed_px == 0:
+        return True
+    if changed_px / total_pixels > 0.025:
+        return False
+
+    # Close small horizontal/vertical glyph gaps so even short 1px text lines bridge
+    # into elongated horizontal bars, while compact cursors remain bounded/isotropic.
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 13), dtype=np.uint8))
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+
+    max_cursor_dim = max(24, int(round(0.052 * max(h, w))))
+    max_merged_span = 2 * max_cursor_dim + 6
+    max_merged_short = int(round(1.25 * max_cursor_dim))
+    significant_count = 0
+    tiny_area = 0
+
+    for label in range(1, num_labels):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        bw = int(stats[label, cv2.CC_STAT_WIDTH])
+        bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+        if area < 6 and bw < 4 and bh < 4:
+            tiny_area += area
+            continue
+
+        significant_count += 1
+        # A single moving cursor between two frames creates at most 2 blobs
+        # (old position + new position), never 3+ independent regions.
+        if significant_count > 2:
+            return False
+
+        x0 = int(stats[label, cv2.CC_STAT_LEFT])
+        y0 = int(stats[label, cv2.CC_STAT_TOP])
+        sub_mask = mask[y0 : y0 + bh, x0 : x0 + bw]
+        n_sub, _, sub_stats, _ = cv2.connectedComponentsWithStats(sub_mask, connectivity=8)
+        non_tiny_sub = 0
+        max_sub_dim = 0
+        for sub_label in range(1, n_sub):
+            sub_area = int(sub_stats[sub_label, cv2.CC_STAT_AREA])
+            sub_w = int(sub_stats[sub_label, cv2.CC_STAT_WIDTH])
+            sub_h = int(sub_stats[sub_label, cv2.CC_STAT_HEIGHT])
+            if sub_area < 6 and sub_w < 4 and sub_h < 4:
+                continue
+            non_tiny_sub += 1
+            max_sub_dim = max(max_sub_dim, sub_w, sub_h)
+
+        # Standard compact cursor silhouette (up to ~25x25 at 480w); reject
+        # multi-glyph short text tokens (e.g. "99%", "[x]", "New") which split
+        # into 3+ raw connected glyph components.
+        if bw <= max_cursor_dim and bh <= max_cursor_dim and non_tiny_sub <= 2:
+            continue
+
+        # Two nearby/overlapping cursor positions bridged horizontally, vertically,
+        # or diagonally during closing (e.g. 20x20..24x24 moving 10-32px between frames).
+        long_side = max(bw, bh)
+        short_side = min(bw, bh)
+        if (
+            long_side <= max_merged_span
+            and short_side >= 10
+            and short_side <= max_merged_short
+            and (long_side / max(1, short_side)) <= 3.0
+            and 1 <= non_tiny_sub <= 2
+            and max_sub_dim <= max_merged_span
+        ):
+            continue
+
+        return False
+
+    return (tiny_area / total_pixels) <= 0.002
+
+
 def estimate_vertical_scroll(
     prev_gray: np.ndarray,
     curr_gray: np.ndarray,
@@ -395,6 +476,9 @@ class StreamKeyframeDetector:
         else:
             patch_b_comp = patch_b
             abs_diff = np.abs(diff_signed)
+
+        if _is_cursor_only_change(abs_diff, self._config.pixel_diff_threshold):
+            return False
 
         denoised_ratio = compute_denoised_diff_ratio(
             patch_a,

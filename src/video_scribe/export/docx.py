@@ -117,42 +117,97 @@ def _line_segments(chars: list[str], protected: list[bool]) -> list[tuple[str, b
     return segments
 
 
+def _is_backslash_escaped(chars: list[str], position: int) -> bool:
+    """True when ``chars[position]`` is preceded by an odd number of backslashes."""
+    backslashes = 0
+    cursor = position - 1
+    while cursor >= 0 and chars[cursor] == "\\":
+        backslashes += 1
+        cursor -= 1
+    return backslashes % 2 == 1
+
+
 def _protect_line(
-    line: str, in_display_math: bool
-) -> tuple[list[tuple[str, bool]], bool]:
+    line: str, display_masks: list[tuple[int, int]]
+) -> list[tuple[str, bool]]:
     chars = list(line)
     protected = [False] * len(chars)
     _mask_inline_code(chars, protected)
+    for start, end in display_masks:
+        _mask_range(protected, start, end)
 
-    cursor = 0
-    if in_display_math:
-        closing = _find_unprotected(chars, protected, "$$", 0)
-        if closing == -1:
-            _mask_range(protected, 0, len(chars))
-            return _line_segments(chars, protected), True
-        _mask_range(protected, 0, closing + 2)
-        cursor = closing + 2
-        in_display_math = False
-
-    while True:
-        opening = _find_unprotected(chars, protected, "$$", cursor)
-        if opening == -1:
-            break
-        closing = _find_unprotected(chars, protected, "$$", opening + 2)
-        if closing == -1:
-            _mask_range(protected, opening, len(chars))
-            return _line_segments(chars, protected), True
-        _mask_range(protected, opening, closing + 2)
-        cursor = closing + 2
-
-    single_dollars = [
+    dollar_positions = [
         position
         for position, char in enumerate(chars)
-        if char == "$" and not protected[position]
+        if char == "$"
+        and not protected[position]
+        and not _is_backslash_escaped(chars, position)
     ]
-    for first, second in zip(single_dollars[0::2], single_dollars[1::2], strict=False):
-        _mask_range(protected, first, second + 1)
-    return _line_segments(chars, protected), False
+    index = 0
+    while index < len(dollar_positions):
+        opening = dollar_positions[index]
+        # Pandoc tex_math_dollars: "$ must not be followed by whitespace".
+        if opening + 1 >= len(chars) or chars[opening + 1].isspace():
+            index += 1
+            continue
+        closing_index: int | None = None
+        for candidate_index in range(index + 1, len(dollar_positions)):
+            candidate = dollar_positions[candidate_index]
+            # Closing "$ must not be preceded by whitespace and must not be
+            # followed by an ASCII digit (which marks a currency span like $5-$10).
+            if candidate == 0 or chars[candidate - 1].isspace():
+                continue
+            following = chars[candidate + 1] if candidate + 1 < len(chars) else ""
+            if following in "0123456789" or following == "$":
+                continue
+            closing_index = candidate_index
+            break
+        if closing_index is None:
+            index += 1
+            continue
+        _mask_range(protected, opening, dollar_positions[closing_index] + 1)
+        index = closing_index + 1
+    return _line_segments(chars, protected)
+
+
+def _scan_display_masks(
+    lines: list[str], is_fence: list[bool], def_lines: set[int]
+) -> dict[int, list[tuple[int, int]]]:
+    """Pair ``$$`` delimiters globally; leave an unmatched ``$$`` as literal text."""
+    masks: dict[int, list[tuple[int, int]]] = {index: [] for index in range(len(lines))}
+    opening: tuple[int, int] | None = None
+    for index, line in enumerate(lines):
+        if not line.strip():
+            # A stray/unclosed ``$$`` must not pair across a paragraph break.
+            opening = None
+            continue
+        if is_fence[index] or index in def_lines:
+            continue
+        chars = list(line)
+        protected = [False] * len(chars)
+        _mask_inline_code(chars, protected)
+        cursor = 0
+        while True:
+            position = _find_unprotected(chars, protected, "$$", cursor)
+            if position == -1:
+                break
+            if opening is None:
+                opening = (index, position)
+            else:
+                open_line, open_position = opening
+                if open_line == index:
+                    masks[index].append((open_position, position + 2))
+                else:
+                    masks[open_line].append((open_position, len(lines[open_line])))
+                    for middle in range(open_line + 1, index):
+                        masks[middle].append((0, len(lines[middle])))
+                    masks[index].append((0, position + 2))
+                opening = None
+            cursor = position + 2
+    if opening is not None:
+        open_line, open_position = opening
+        masks[open_line].append((open_position, open_position + 2))
+    return masks
 
 
 def _escape_note_text(value: str) -> str:
@@ -210,10 +265,27 @@ def _prepare_pandoc_markdown(text: str) -> str:
         scan = index + 1
         while scan < len(lines) and not is_fence[scan]:
             continuation = lines[scan]
-            if not continuation.strip():
-                break
             if _FOOTNOTE_DEF_RE.match(continuation):
                 break
+            if not continuation.strip():
+                lookahead = scan + 1
+                while lookahead < len(lines) and not lines[lookahead].strip():
+                    lookahead += 1
+                indented_continuation = (
+                    lookahead < len(lines)
+                    and not is_fence[lookahead]
+                    and _FOOTNOTE_DEF_RE.match(lines[lookahead]) is None
+                    and (
+                        lines[lookahead].startswith("    ")
+                        or lines[lookahead].startswith("\t")
+                    )
+                )
+                if not indented_continuation:
+                    break
+                body_parts.append("")
+                final = lookahead - 1
+                scan = lookahead
+                continue
             if continuation.startswith("    ") or continuation.startswith("\t"):
                 body_parts.append(continuation.strip())
                 final = scan
@@ -229,9 +301,10 @@ def _prepare_pandoc_markdown(text: str) -> str:
         for position in range(start, end + 1)
     }
 
+    display_masks = _scan_display_masks(lines, is_fence, def_lines)
+
     segments_by_line: list[list[tuple[str, bool]]] = []
     masked_lines: list[str] = []
-    in_display_math = False
     for position, line in enumerate(lines):
         if is_fence[position]:
             segments_by_line.append([(line, True)])
@@ -241,7 +314,7 @@ def _prepare_pandoc_markdown(text: str) -> str:
             segments_by_line.append([])
             masked_lines.append("")
             continue
-        segments, in_display_math = _protect_line(line, in_display_math)
+        segments = _protect_line(line, display_masks[position])
         segments_by_line.append(segments)
         masked_lines.append(
             "".join(_MASK_CHAR if protected else content for content, protected in segments)
@@ -271,7 +344,9 @@ def _prepare_pandoc_markdown(text: str) -> str:
         if index in defs:
             number, body_parts, final = defs[index]
             if number in fallback_numbers:
-                body = " ".join(_escape_note_text(part) for part in body_parts)
+                body = " ".join(
+                    _escape_note_text(part) for part in body_parts if part
+                )
                 output.append(f"[{number}] {body}")
             else:
                 superscript = str(number).translate(_SUPERSCRIPT_MAP)
@@ -279,7 +354,8 @@ def _prepare_pandoc_markdown(text: str) -> str:
                 if first.startswith(superscript):
                     first = first[len(superscript) :].lstrip()
                 output.append(f"[^{number}]: {first}")
-                output.extend(f"    {part}" for part in body_parts[1:])
+                for part in body_parts[1:]:
+                    output.append(f"    {part}" if part else "")
             index = final + 1
             continue
         if is_fence[index]:

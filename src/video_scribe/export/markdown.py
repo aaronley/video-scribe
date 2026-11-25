@@ -289,11 +289,13 @@ def render_markdown(
         elif block.block_type == BlockType.FOOTNOTE:
             footnote_index += 1
             body_lines = block.text.strip().splitlines()
-            if len(body_lines) > 1:
-                body_text = ("\n" + "    ").join(body_lines)
+            if not body_lines:
+                rendered = f"[^{footnote_index}]:"
             else:
-                body_text = body_lines[0] if body_lines else ""
-            rendered = f"[^{footnote_index}]: {body_text}"
+                parts = [body_lines[0].strip()]
+                for line in body_lines[1:]:
+                    parts.append(f"    {line.strip()}" if line.strip() else "")
+                rendered = f"[^{footnote_index}]: " + "\n".join(parts)
         else:  # pragma: no cover - enum is exhaustive
             rendered = block.text.strip()
 

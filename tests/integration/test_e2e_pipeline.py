@@ -34,7 +34,7 @@ from video_scribe.config import (
     RecognitionConfig,
     StitchingConfig,
 )
-from video_scribe.pipeline import VideoScribePipeline
+from video_scribe.pipeline import PipelineResult, VideoScribePipeline
 from video_scribe.recognition.base import MockRecognizer
 from video_scribe.schemas import (
     BatchRecognitionResult,
@@ -50,6 +50,7 @@ from video_scribe.schemas import (
     MotionMode,
     NormBBox,
     ProvenanceRef,
+    StageName,
 )
 from video_scribe.state.store import JobStore
 from video_scribe.stitching.pipeline import DocumentStitcher
@@ -1052,3 +1053,163 @@ def test_streaming_extraction_stays_below_memory_ceiling(
     assert len(result.keyframes) == 6
     assert peak_rss > 0
     assert peak_rss < 300 * 1024 * 1024, f"peak RSS {peak_rss / 1024 / 1024:.1f} MB >= 300 MB"
+
+
+# --------------------------------------------------------------------------- #
+# Offline scan -> external batch import loop
+# --------------------------------------------------------------------------- #
+
+
+def test_offline_scan_and_import_batches_without_vlm(page_video: Path, tmp_path: Path) -> None:
+    config = _config().model_copy(
+        update={
+            "export": ExportConfig(
+                formats=[ExportFormat.MARKDOWN],
+                include_provenance_json=False,
+            )
+        }
+    )
+    work_root = tmp_path / "work"
+    work_dir = work_root / "job_offline"
+    pipeline = VideoScribePipeline(config, work_root=work_root)
+
+    scan = pipeline.scan(
+        page_video,
+        job_id="job_offline",
+        mode=MotionMode.PAGE_FLIP,
+        work_dir=work_dir,
+    )
+    assert scan.job_id == "job_offline"
+    assert scan.manifest.current_stage == StageName.EXTRACT_FRAMES
+    assert scan.manifest.status == JobStatus.PAUSED
+    assert scan.manifest.detected_mode == MotionMode.PAGE_FLIP
+    assert len(scan.keyframes) == 6
+    assert scan.manifest.total_keyframes == 6
+    assert scan.plan_path == work_dir / "batches_plan.json"
+
+    plan = json.loads(scan.plan_path.read_text(encoding="utf-8"))
+    assert plan["job_id"] == "job_offline"
+    assert plan["source_video"] == str(page_video)
+    assert plan["detected_mode"] == "page"
+    assert plan["total_keyframes"] == 6
+    assert [batch["batch_index"] for batch in plan["batches"]] == [0, 1]
+    flattened = [frame_id for batch in plan["batches"] for frame_id in batch["frame_ids"]]
+    assert flattened == [record.frame_id for record in scan.keyframes]
+    for batch in plan["batches"]:
+        assert len(batch["frame_ids"]) == 3
+        assert all(Path(path).is_file() for path in batch["image_paths"])
+
+    rescan = pipeline.scan(
+        page_video,
+        job_id="job_offline",
+        mode=MotionMode.PAGE_FLIP,
+        work_dir=work_dir,
+    )
+    assert [record.frame_id for record in rescan.keyframes] == [
+        record.frame_id for record in scan.keyframes
+    ]
+    assert json.loads(rescan.plan_path.read_text(encoding="utf-8"))["batches"] == plan["batches"]
+
+    keyframes = {record.frame_id: record for record in scan.keyframes}
+    external = tmp_path / "external_batches"
+    external.mkdir()
+    for batch in plan["batches"]:
+        frames = tuple(keyframes[frame_id] for frame_id in batch["frame_ids"])
+        blocks = []
+        if batch["batch_index"] == 0:
+            blocks.append(
+                _block(
+                    BlockType.HEADING,
+                    batch_id=batch["batch_id"],
+                    frame=frames[0],
+                    text="Offline Import",
+                    heading_level=1,
+                )
+            )
+        for offset, frame in enumerate(frames):
+            blocks.append(
+                _block(
+                    BlockType.PARAGRAPH,
+                    batch_id=batch["batch_id"],
+                    frame=frame,
+                    text=f"External paragraph {batch['batch_index']}-{offset}.",
+                )
+            )
+        result = _result(
+            batch_id=batch["batch_id"],
+            batch_index=batch["batch_index"],
+            keyframes=frames,
+            blocks=blocks,
+            model_name="external-json",
+        )
+        (external / f"{batch['batch_id']}.json").write_text(
+            result.model_dump_json(indent=2), encoding="utf-8"
+        )
+
+    output_dir = tmp_path / "out"
+    imported = pipeline.import_batches(
+        external,
+        job_id="job_offline",
+        output_dir=output_dir,
+    )
+    assert isinstance(imported, PipelineResult)
+    assert imported.manifest.current_stage == StageName.DONE
+    assert imported.manifest.status == JobStatus.COMPLETED
+    assert imported.manifest.total_batches == 2
+    assert imported.manifest.completed_batches == 2
+    imported_texts = {block.text for block in imported.document.blocks}
+    assert "External paragraph 0-0." in imported_texts
+    assert "External paragraph 1-2." in imported_texts
+    markdown_artifact = _artifact(imported, ExportFormat.MARKDOWN)
+    markdown_path = Path(markdown_artifact.path)
+    assert markdown_path.is_file()
+    assert "External paragraph 0-0." in markdown_path.read_text(encoding="utf-8")
+
+    store = JobStore(work_dir)
+    manifest = store.load_manifest()
+    assert manifest is not None
+    store.update_manifest(
+        video_meta=manifest.video_meta.model_copy(update={"path": str(tmp_path / "gone.mp4")})
+    )
+
+    replacement = tmp_path / "replacement.json"
+    first_batch = plan["batches"][0]
+    replacement.write_text(
+        json.dumps(
+            {
+                "batches": [
+                    {
+                        "batch_id": "batch_0000",
+                        "batch_index": 0,
+                        "frame_ids": first_batch["frame_ids"],
+                        "timestamp_start": first_batch["timestamps_sec"][0],
+                        "timestamp_end": first_batch["timestamps_sec"][-1],
+                        "blocks": [
+                            {
+                                "block_type": "paragraph",
+                                "text": "Freshly imported paragraph.",
+                            }
+                        ],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    refreshed = pipeline.import_batches(
+        replacement,
+        job_id="job_offline",
+        output_dir=output_dir,
+    )
+    assert isinstance(refreshed, PipelineResult)
+    assert refreshed.manifest.current_stage == StageName.DONE
+    assert {block.text for block in refreshed.document.blocks} == {"Freshly imported paragraph."}
+    stored = store.load_merged_document()
+    assert stored is not None
+    assert {block.text for block in stored.blocks} == {"Freshly imported paragraph."}
+    refreshed_markdown = Path(_artifact(refreshed, ExportFormat.MARKDOWN).path)
+    refreshed_text = refreshed_markdown.read_text(encoding="utf-8")
+    assert "Freshly imported paragraph." in refreshed_text
+    assert "External paragraph" not in refreshed_text

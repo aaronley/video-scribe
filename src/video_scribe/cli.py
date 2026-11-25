@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated
 
@@ -11,10 +12,15 @@ from rich.table import Table
 
 from video_scribe import __version__
 from video_scribe.config import AppConfig, load_config
-from video_scribe.pipeline import PipelineResult, VideoScribePipeline
+from video_scribe.pipeline import (
+    PipelineError,
+    PipelineResult,
+    ScanResult,
+    VideoScribePipeline,
+)
 from video_scribe.schemas.document_ir import DiagramMode
 from video_scribe.schemas.export import ExportFormat, ExportResult
-from video_scribe.schemas.pipeline import InspectReport
+from video_scribe.schemas.pipeline import BenchmarkMetrics, InspectReport
 from video_scribe.schemas.video import MotionMode
 
 app = typer.Typer(
@@ -23,6 +29,7 @@ app = typer.Typer(
     help="High-fidelity structured document extraction from screen recordings.",
 )
 console = Console()
+stderr_console = Console(stderr=True)
 
 
 def _load_config(config_path: Path | None) -> AppConfig:
@@ -33,16 +40,23 @@ def _load_config(config_path: Path | None) -> AppConfig:
         raise typer.Exit(code=1) from exc
 
 
-def _pipeline(config_path: Path | None, *, work_root: Path | None = None) -> VideoScribePipeline:
+def _pipeline(
+    config_path: Path | None,
+    *,
+    work_root: Path | None = None,
+    progress_to_stderr: bool = False,
+) -> VideoScribePipeline:
+    """Build a pipeline whose progress lines stay off stdout when JSON is requested."""
+    progress_console = stderr_console if progress_to_stderr else console
     return VideoScribePipeline(
         _load_config(config_path),
         work_root=work_root,
-        progress=lambda message: console.print(f"[dim]{message}[/dim]"),
+        progress=lambda message: progress_console.print(f"[dim]{message}[/dim]"),
     )
 
 
 def _fail(exc: Exception) -> None:
-    console.print(f"[bold red]Error:[/bold red] {exc}")
+    stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
     raise typer.Exit(code=1) from exc
 
 
@@ -110,6 +124,62 @@ def _print_inspect(report: InspectReport) -> None:
     console.print(table)
 
 
+def _print_scan(result: ScanResult) -> None:
+    manifest = result.manifest
+    console.print(
+        f"[bold green]Scan complete[/bold green] {result.job_id} "
+        f"({manifest.detected_mode} mode)"
+    )
+    console.print(
+        f"Keyframes: {len(result.keyframes)} | Planned batches: {manifest.total_batches}"
+    )
+    console.print(f"Work directory: {result.work_dir}")
+    console.print(f"Batch plan: {result.plan_path}")
+
+
+def _scan_payload(result: ScanResult) -> dict[str, object]:
+    return {
+        "job_id": result.job_id,
+        "work_dir": str(result.work_dir),
+        "plan_path": str(result.plan_path),
+        "keyframe_count": len(result.keyframes),
+        "batch_count": result.manifest.total_batches,
+        "manifest": result.manifest.model_dump(mode="json"),
+    }
+
+
+def _print_benchmarks(metrics: list[BenchmarkMetrics]) -> None:
+    table = Table(title="Synthetic benchmarks", show_lines=False)
+    table.add_column("Scenario")
+    table.add_column("Passed")
+    table.add_column("Keyframes", justify="right")
+    table.add_column("Coverage", justify="right")
+    table.add_column("Recall", justify="right")
+    table.add_column("Dup", justify="right")
+    table.add_column("Headings", justify="right")
+    table.add_column("Table", justify="right")
+    table.add_column("Code", justify="right")
+    table.add_column("LaTeX", justify="right")
+    table.add_column("Peak MB", justify="right")
+    table.add_column("Secs", justify="right")
+    for metric in metrics:
+        table.add_row(
+            metric.scenario_name,
+            "[green]yes[/green]" if metric.passed else "[red]no[/red]",
+            str(metric.keyframe_count),
+            f"{metric.expected_section_coverage:.2f}",
+            f"{metric.text_recall:.2f}",
+            f"{metric.duplication_rate:.2f}",
+            f"{metric.heading_accuracy:.2f}",
+            f"{metric.table_fidelity:.2f}",
+            f"{metric.code_fidelity:.2f}",
+            f"{metric.latex_fidelity:.2f}",
+            f"{metric.peak_rss_mb:.1f}",
+            f"{metric.elapsed_sec:.2f}",
+        )
+    console.print(table)
+
+
 @app.command()
 def inspect(
     video: Annotated[
@@ -128,14 +198,14 @@ def inspect(
     ] = False,
 ) -> None:
     """Probe metadata, detect ROI, and estimate keyframe/batch/token counts."""
-    pipeline = _pipeline(config)
+    pipeline = _pipeline(config, progress_to_stderr=as_json)
     try:
         report = pipeline.inspect(video, roi_preview_path=roi_preview)
     except Exception as exc:
         _fail(exc)
         return
     if as_json:
-        console.print_json(report.model_dump_json())
+        typer.echo(report.model_dump_json(indent=2))
     else:
         _print_inspect(report)
 
@@ -167,7 +237,9 @@ def extract(
     try:
         requested_mode = MotionMode(mode)
     except ValueError:
-        console.print(f"[bold red]Error:[/bold red] invalid mode {mode!r}; use auto/page/scroll")
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid mode {mode!r}; use auto/page/scroll"
+        )
         raise typer.Exit(code=2) from None
     pipeline = _pipeline(config)
     try:
@@ -182,6 +254,54 @@ def extract(
         _fail(exc)
         return
     _print_result(result)
+
+
+@app.command()
+def scan(
+    video: Annotated[
+        Path,
+        typer.Argument(exists=True, dir_okay=False, help="Screen-recording video to scan"),
+    ],
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="Motion mode: auto, page, or scroll"),
+    ] = "auto",
+    job_id: Annotated[
+        str | None, typer.Option("--job-id", help="Explicit job id (default: timestamped)")
+    ] = None,
+    work_dir: Annotated[
+        Path | None, typer.Option("--work-dir", help="Job state directory override")
+    ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the scan result as JSON")
+    ] = False,
+) -> None:
+    """Scan keyframes offline and write ``batches_plan.json`` (no VLM calls)."""
+    try:
+        requested_mode = MotionMode(mode)
+    except ValueError:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid mode {mode!r}; use auto/page/scroll"
+        )
+        raise typer.Exit(code=2) from None
+    pipeline = _pipeline(config, progress_to_stderr=as_json)
+    try:
+        result = pipeline.scan(
+            video,
+            job_id=job_id,
+            mode=requested_mode,
+            work_dir=work_dir,
+        )
+    except Exception as exc:
+        _fail(exc)
+        return
+    if as_json:
+        typer.echo(json.dumps(_scan_payload(result), ensure_ascii=False, indent=2))
+    else:
+        _print_scan(result)
 
 
 @app.command()
@@ -215,6 +335,50 @@ def resume(
         _fail(exc)
         return
     _print_result(result)
+
+
+@app.command("import-batches")
+def import_batches_command(
+    batches_path: Annotated[
+        Path, typer.Argument(exists=True, help="Batch JSON file or directory of JSON files")
+    ],
+    job_id: Annotated[
+        str | None, typer.Argument(help="Job id under the work root (or use --work-dir)")
+    ] = None,
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    work_dir: Annotated[
+        Path | None, typer.Option("--work-dir", help="Existing job state directory")
+    ] = None,
+    output_dir: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Export output directory")
+    ] = None,
+    no_export: Annotated[
+        bool,
+        typer.Option("--no-export", help="Import batches only; skip stitching and export"),
+    ] = False,
+) -> None:
+    """Import externally recognized batches and stitch/export without a VLM."""
+    pipeline = _pipeline(config)
+    try:
+        result = pipeline.import_batches(
+            batches_path,
+            job_id,
+            work_dir=work_dir,
+            output_dir=output_dir,
+            run_stitch_export=not no_export,
+        )
+    except Exception as exc:
+        _fail(exc)
+        return
+    if isinstance(result, PipelineResult):
+        _print_result(result)
+    else:
+        console.print(
+            f"[bold green]Imported[/bold green] {len(result)} batches "
+            f"(stitch/export skipped)"
+        )
 
 
 @app.command("export")
@@ -274,6 +438,50 @@ def export_command(
     console.print(_artifact_table(result))
     if result.provenance_path:
         console.print(f"Provenance: {result.provenance_path}")
+
+
+@app.command()
+def benchmark(
+    work_dir: Annotated[
+        Path | None,
+        typer.Option("--work-dir", help="Benchmark scratch root (default: work/benchmarks)"),
+    ] = None,
+    scenario: Annotated[
+        list[str] | None,
+        typer.Option("--scenario", help="Benchmark scenario name (repeatable)"),
+    ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print BenchmarkMetrics as JSON")
+    ] = False,
+) -> None:
+    """Run synthetic end-to-end benchmarks (Track A scenarios, zero real VLM calls)."""
+    try:
+        from video_scribe.benchmark import BENCHMARK_SCENARIOS, run_synthetic_benchmarks
+    except ImportError as exc:
+        _fail(PipelineError(f"Synthetic benchmark module is unavailable: {exc}"))
+        return
+    available = set(BENCHMARK_SCENARIOS)
+    if scenario:
+        unknown = [name for name in scenario if name not in available]
+        if unknown:
+            stderr_console.print(
+                f"[bold red]Error:[/bold red] unknown scenario(s) {', '.join(unknown)}; "
+                f"available: {', '.join(sorted(available))}"
+            )
+            raise typer.Exit(code=2)
+    work_root = Path(work_dir) if work_dir is not None else Path("work") / "benchmarks"
+    try:
+        metrics = run_synthetic_benchmarks(work_root, scenarios=scenario)
+    except Exception as exc:
+        _fail(exc)
+        return
+    if as_json:
+        payload = [metric.model_dump(mode="json") for metric in metrics]
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        _print_benchmarks(metrics)
+    if any(not metric.passed for metric in metrics):
+        raise typer.Exit(code=1)
 
 
 @app.command()

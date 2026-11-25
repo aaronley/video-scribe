@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from pydantic import ValidationError
 
 from video_scribe.config import AppConfig, RecognitionConfig
 from video_scribe.export import export_document
@@ -21,7 +24,7 @@ from video_scribe.ingest.extractor import (
 )
 from video_scribe.ingest.probe import probe_video
 from video_scribe.recognition.base import RecognizerBackend
-from video_scribe.recognition.batcher import BatchRecognizer
+from video_scribe.recognition.batcher import BatchRecognizer, plan_batches
 from video_scribe.recognition.openai_vlm import OpenAIVLMRecognizer, SyncOpenAIBoundaryArbiter
 from video_scribe.schemas.document_ir import BatchRecognitionResult, MergedDocument
 from video_scribe.schemas.export import ExportOptions, ExportResult
@@ -52,6 +55,50 @@ class PipelineResult:
     batches: list[BatchRecognitionResult]
     document: MergedDocument
     export_result: ExportResult
+
+
+@dataclass(slots=True)
+class ScanResult:
+    job_id: str
+    work_dir: Path
+    manifest: JobManifest
+    keyframes: list[KeyframeRecord]
+    plan_path: Path
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    """Write JSON via a unique temp file + ``os.replace`` to avoid torn plans."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{id(payload)}.tmp")
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        for attempt in range(3):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                # Windows readers (antivirus/indexers) can briefly lock the target.
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _coerce_batch_entries(raw: Any, source: Path) -> list[Any]:
+    """Normalize a JSON document into a list of batch payload objects."""
+    if isinstance(raw, dict) and "batches" in raw:
+        raw = raw["batches"]
+    if isinstance(raw, dict):
+        entries: list[Any] = [raw]
+    elif isinstance(raw, list):
+        entries = raw
+    else:
+        raise PipelineError(f"Unsupported batch JSON structure in {source}")
+    if not entries:
+        raise PipelineError(f"No batches found in {source}")
+    return entries
 
 
 def make_job_id(meta: VideoMeta) -> str:
@@ -146,6 +193,238 @@ class VideoScribePipeline:
         store.save_manifest(manifest)
         return self._continue(store, manifest, path, output_dir=output_dir)
 
+    def scan(
+        self,
+        video_path: Path,
+        *,
+        job_id: str | None = None,
+        mode: MotionMode = MotionMode.AUTO,
+        work_dir: Path | None = None,
+    ) -> ScanResult:
+        """Run Stages 1-2 only and write a batch plan for an external VLM run."""
+        path = Path(video_path)
+        meta = probe_video(path)
+        resolved_job_id = job_id or make_job_id(meta)
+        resolved_work_dir = (
+            Path(work_dir) if work_dir is not None else self.work_root / resolved_job_id
+        )
+        store = JobStore(resolved_work_dir)
+        manifest = store.load_manifest()
+        if manifest is not None:
+            previous_sha = manifest.video_meta.sha256_head
+            if previous_sha and meta.sha256_head and previous_sha != meta.sha256_head:
+                raise PipelineError(
+                    f"Work directory {resolved_work_dir} belongs to a different video "
+                    f"(sha256_head mismatch); choose a new --job-id/--work-dir"
+                )
+            manifest = manifest.model_copy(
+                update={
+                    "video_meta": meta,
+                    "requested_mode": mode,
+                    "status": JobStatus.RUNNING,
+                    "error_message": None,
+                    "updated_at": utc_now_iso(),
+                }
+            )
+        else:
+            now = utc_now_iso()
+            manifest = JobManifest(
+                job_id=resolved_job_id,
+                video_meta=meta,
+                requested_mode=mode,
+                detected_mode=MotionMode.AUTO,
+                current_stage=StageName.PROBE,
+                status=JobStatus.RUNNING,
+                created_at=now,
+                updated_at=now,
+            )
+        store.save_manifest(manifest)
+
+        try:
+            keyframes, manifest = self._ensure_keyframes(store, manifest, path)
+            detected_mode = manifest.detected_mode
+            batch_size = (
+                self.config.recognition.batch_size_scroll
+                if detected_mode == MotionMode.SCROLL
+                else self.config.recognition.batch_size_page
+            )
+            planned = plan_batches(keyframes, batch_size=batch_size)
+            payload = {
+                "job_id": manifest.job_id,
+                "source_video": str(path),
+                "detected_mode": detected_mode.value,
+                "total_keyframes": len(keyframes),
+                "batches": [
+                    {
+                        "batch_id": batch.batch_id,
+                        "batch_index": batch.batch_index,
+                        "frame_ids": [record.frame_id for record in batch.keyframes],
+                        "image_paths": [record.image_path for record in batch.keyframes],
+                        "timestamps_sec": [
+                            record.timestamp_sec for record in batch.keyframes
+                        ],
+                    }
+                    for batch in planned
+                ],
+            }
+            plan_path = store.work_dir / "batches_plan.json"
+            _write_json_atomic(plan_path, payload)
+            refreshed = store.update_manifest(
+                current_stage=StageName.EXTRACT_FRAMES,
+                status=JobStatus.PAUSED,
+                total_keyframes=len(keyframes),
+                total_batches=len(planned),
+                roi=manifest.roi,
+                detected_mode=detected_mode,
+            )
+            if refreshed is not None:
+                manifest = refreshed
+        except Exception as exc:
+            store.update_manifest(
+                status=JobStatus.FAILED,
+                error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
+            )
+            raise
+
+        self._progress(
+            f"Scan complete: {len(keyframes)} keyframes -> "
+            f"{len(planned)} batches ({plan_path})"
+        )
+        return ScanResult(
+            job_id=manifest.job_id,
+            work_dir=store.work_dir,
+            manifest=manifest,
+            keyframes=keyframes,
+            plan_path=plan_path,
+        )
+
+    def import_batches(
+        self,
+        batches_source: Path,
+        job_id: str | None = None,
+        *,
+        work_dir: Path | None = None,
+        output_dir: Path | None = None,
+        run_stitch_export: bool = True,
+    ) -> PipelineResult | list[BatchRecognitionResult]:
+        """Import externally recognized batches, then stitch/export offline."""
+        source = Path(batches_source)
+        store = JobStore(self._resolve_work_dir(job_id, work_dir))
+        manifest = store.load_manifest()
+        if manifest is None:
+            raise PipelineError(f"No job manifest found in {store.work_dir}; run scan first")
+        keyframes = store.load_keyframes()
+        if not keyframes:
+            raise PipelineError(
+                f"No keyframes found in {store.work_dir}; run scan/extract first"
+            )
+
+        batches = self._validate_batches(
+            self._load_batches(source), {record.frame_id for record in keyframes}
+        )
+
+        try:
+            # Invalidate any COMPLETED manifest before touching the batch cache so a
+            # crash or stitch failure can never advertise a stale merged document.
+            refreshed = store.update_manifest(
+                current_stage=StageName.RECOGNIZE,
+                status=JobStatus.RUNNING,
+                error_message=None,
+            )
+            if refreshed is not None:
+                manifest = refreshed
+
+            store.delete_batches_from_index(0)
+            for batch in batches:
+                store.save_batch(batch)
+            refreshed = store.update_manifest(
+                current_stage=StageName.RECOGNIZE,
+                status=JobStatus.RUNNING,
+                total_batches=len(batches),
+                completed_batches=len(batches),
+                error_message=None,
+            )
+            if refreshed is not None:
+                manifest = refreshed
+
+            if not run_stitch_export:
+                refreshed = store.update_manifest(
+                    current_stage=StageName.RECOGNIZE,
+                    status=JobStatus.PAUSED,
+                    total_batches=len(batches),
+                    completed_batches=len(batches),
+                )
+                if refreshed is not None:
+                    manifest = refreshed
+                self._progress(f"Imported {len(batches)} batches; stitch/export skipped")
+                return batches
+
+            self._progress("Stage 4: stitching imported batches")
+            try:
+                # Imported batches are stitched offline: never construct a network arbiter.
+                stitcher = self._build_stitcher(allow_llm_arbiter=False)
+                stitched = stitcher.stitch(
+                    batches,
+                    job_id=manifest.job_id,
+                    source_video=manifest.video_meta.path,
+                    detected_mode=manifest.detected_mode,
+                    keyframes_by_id={record.frame_id: record for record in keyframes},
+                    assets_dir=store.assets_dir,
+                    diagram_mode=self.config.export.diagram_mode,
+                )
+            finally:
+                if self._active_arbiter is not None:
+                    self._active_arbiter.close()
+                    self._active_arbiter = None
+            decisions: list[Any] = []
+            if isinstance(stitched, tuple):
+                document, decisions = stitched
+            else:
+                document = stitched
+            store.save_merged_document(document)
+            self._write_stitch_decisions(store, decisions)
+            refreshed = store.update_manifest(current_stage=StageName.STITCH)
+            if refreshed is not None:
+                manifest = refreshed
+
+            self._progress("Stage 5: exporting Markdown/Word/JSON")
+            target = (
+                Path(output_dir) if output_dir is not None else store.work_dir / "output"
+            )
+            export_result = export_document(
+                document,
+                target,
+                self.config.export,
+                source_assets_dir=store.assets_dir,
+            )
+            refreshed = store.update_manifest(
+                current_stage=StageName.DONE,
+                status=JobStatus.COMPLETED,
+                error_message=None,
+                total_keyframes=len(keyframes),
+                total_batches=len(batches),
+                completed_batches=len(batches),
+            )
+            if refreshed is not None:
+                manifest = refreshed
+        except Exception as exc:
+            store.update_manifest(
+                status=JobStatus.FAILED,
+                error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
+            )
+            raise
+
+        self._progress(f"Done: {len(document.blocks)} blocks -> {target}")
+        return PipelineResult(
+            job_id=manifest.job_id,
+            work_dir=store.work_dir,
+            manifest=manifest,
+            keyframes=keyframes,
+            batches=batches,
+            document=document,
+            export_result=export_result,
+        )
+
     def resume(
         self,
         job_id: str | None = None,
@@ -187,6 +466,17 @@ class VideoScribePipeline:
         options: ExportOptions | None = None,
     ) -> ExportResult:
         store = JobStore(self._resolve_work_dir(job_id, work_dir))
+        manifest = store.load_manifest()
+        if (
+            manifest is not None
+            and manifest.current_stage
+            not in {StageName.STITCH, StageName.EXPORT, StageName.DONE}
+        ):
+            raise PipelineError(
+                f"Merged document in {store.work_dir} is stale for stage "
+                f"{manifest.current_stage}; run resume or import-batches without "
+                "--no-export first"
+            )
         document = store.load_merged_document()
         if document is None:
             raise PipelineError(
@@ -202,6 +492,115 @@ class VideoScribePipeline:
         )
 
     # ------------------------------------------------------------------ internals
+    @staticmethod
+    def _load_batches(source: Path) -> list[BatchRecognitionResult]:
+        if not source.exists():
+            raise PipelineError(f"Batches source does not exist: {source}")
+        if source.is_dir():
+            files = sorted(path for path in source.glob("*.json") if path.is_file())
+            if not files:
+                raise PipelineError(f"No batch JSON files found in directory: {source}")
+        else:
+            files = [source]
+
+        raw_entries: list[Any] = []
+        for path in files:
+            try:
+                text = path.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise PipelineError(f"Could not read batch file {path}: {exc}") from exc
+            try:
+                raw = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise PipelineError(f"Malformed JSON in batch file {path}: {exc}") from exc
+            raw_entries.extend(_coerce_batch_entries(raw, path))
+
+        batches: list[BatchRecognitionResult] = []
+        for entry in raw_entries:
+            try:
+                batches.append(BatchRecognitionResult.model_validate(entry))
+            except ValidationError as exc:
+                raise PipelineError(f"Invalid batch payload: {exc}") from exc
+        return batches
+
+    @staticmethod
+    def _validate_batches(
+        batches: list[BatchRecognitionResult], keyframe_ids: set[str]
+    ) -> list[BatchRecognitionResult]:
+        if not batches:
+            raise PipelineError("No batches to import")
+        ordered = sorted(batches, key=lambda batch: batch.batch_index)
+        indexes = [batch.batch_index for batch in ordered]
+        if indexes != list(range(len(ordered))):
+            raise PipelineError(
+                f"Batch indexes must be contiguous 0..{len(ordered) - 1}; got {indexes}"
+            )
+        batch_ids = [batch.batch_id for batch in ordered]
+        duplicates = sorted({batch_id for batch_id in batch_ids if batch_ids.count(batch_id) > 1})
+        if duplicates:
+            raise PipelineError(f"Duplicate batch_id values: {', '.join(duplicates)}")
+        unknown = sorted(
+            {
+                frame_id
+                for batch in ordered
+                for frame_id in batch.frame_ids
+                if frame_id not in keyframe_ids
+            }
+        )
+        if unknown:
+            raise PipelineError(
+                "Batches reference unknown frame_ids: " + ", ".join(unknown[:20])
+            )
+        return ordered
+
+    def _needs_scan(self, manifest: JobManifest, keyframes: list[KeyframeRecord]) -> bool:
+        plans = plan_segments(
+            manifest.video_meta.duration_sec,
+            segment_duration_sec=self.config.ingest.segment_duration_sec,
+            segment_overlap_sec=self.config.ingest.segment_overlap_sec,
+        )
+        final_segment = plans[-1].index if plans else -1
+        return (
+            not keyframes
+            or manifest.current_stage in {StageName.INIT, StageName.PROBE, StageName.SCAN}
+            or manifest.last_completed_segment < final_segment
+        )
+
+    def _ensure_keyframes(
+        self,
+        store: JobStore,
+        manifest: JobManifest,
+        video_path: Path,
+    ) -> tuple[list[KeyframeRecord], JobManifest]:
+        keyframes = store.load_keyframes()
+        if self._needs_scan(manifest, keyframes):
+            self._progress("Stage 1-2: probing / scanning keyframes")
+            store.set_stage(StageName.SCAN, status=JobStatus.RUNNING)
+            outcome: ExtractionOutcome = extract_keyframes(
+                video_path,
+                store.work_dir,
+                store,
+                config=self.config.ingest,
+                meta=manifest.video_meta,
+                roi=manifest.roi,
+                requested_mode=manifest.requested_mode,
+                detector_factory=self.detector_factory,
+                roi_detector=self.roi_detector,
+                progress=self._progress,
+            )
+            keyframes = outcome.keyframes
+            refreshed = store.update_manifest(
+                current_stage=StageName.EXTRACT_FRAMES,
+                detected_mode=outcome.detected_mode,
+                total_keyframes=len(keyframes),
+                roi=outcome.roi,
+            )
+            if refreshed is not None:
+                manifest = refreshed
+        if not keyframes:
+            raise PipelineError("No keyframes were extracted; nothing to recognize")
+        return keyframes, manifest
+
     def _resolve_work_dir(self, job_id: str | None, work_dir: Path | None) -> Path:
         if work_dir is not None:
             return Path(work_dir)
@@ -233,9 +632,9 @@ class VideoScribePipeline:
             )
         return OpenAIVLMRecognizer(effective)
 
-    def _build_stitcher(self) -> Any:
+    def _build_stitcher(self, *, allow_llm_arbiter: bool = True) -> Any:
         arbiter = None
-        if self.config.stitching.enable_llm_arbiter:
+        if allow_llm_arbiter and self.config.stitching.enable_llm_arbiter:
             effective = self._effective_recognition_config()
             if effective.api_key:
                 arbiter = SyncOpenAIBoundaryArbiter(effective)
@@ -251,16 +650,13 @@ class VideoScribePipeline:
         return DocumentStitcher(self.config.stitching, arbiter_fn=arbiter)
 
     def _write_stitch_decisions(self, store: JobStore, decisions: list[Any]) -> None:
-        if not decisions:
-            return
         serialized = [
             decision.model_dump(mode="json")
             if hasattr(decision, "model_dump")
             else decision
             for decision in decisions
         ]
-        path = store.work_dir / "stitch_decisions.json"
-        path.write_text(json.dumps(serialized, ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_json_atomic(store.work_dir / "stitch_decisions.json", serialized)
 
     def _continue(
         self,
@@ -271,45 +667,7 @@ class VideoScribePipeline:
         output_dir: Path | None,
     ) -> PipelineResult:
         try:
-            keyframes = store.load_keyframes()
-            plans = plan_segments(
-                manifest.video_meta.duration_sec,
-                segment_duration_sec=self.config.ingest.segment_duration_sec,
-                segment_overlap_sec=self.config.ingest.segment_overlap_sec,
-            )
-            final_segment = plans[-1].index if plans else -1
-            needs_scan = (
-                not keyframes
-                or manifest.current_stage in {StageName.INIT, StageName.PROBE, StageName.SCAN}
-                or manifest.last_completed_segment < final_segment
-            )
-            if needs_scan:
-                self._progress("Stage 1-2: probing / scanning keyframes")
-                store.set_stage(StageName.SCAN, status=JobStatus.RUNNING)
-                outcome: ExtractionOutcome = extract_keyframes(
-                    video_path,
-                    store.work_dir,
-                    store,
-                    config=self.config.ingest,
-                    meta=manifest.video_meta,
-                    roi=manifest.roi,
-                    requested_mode=manifest.requested_mode,
-                    detector_factory=self.detector_factory,
-                    roi_detector=self.roi_detector,
-                    progress=self._progress,
-                )
-                keyframes = outcome.keyframes
-                refreshed = store.update_manifest(
-                    current_stage=StageName.EXTRACT_FRAMES,
-                    detected_mode=outcome.detected_mode,
-                    total_keyframes=len(keyframes),
-                    roi=outcome.roi,
-                )
-                if refreshed is not None:
-                    manifest = refreshed
-
-            if not keyframes:
-                raise PipelineError("No keyframes were extracted; nothing to recognize")
+            keyframes, manifest = self._ensure_keyframes(store, manifest, video_path)
 
             self._progress("Stage 3: preparing keyframe batches")
             cached_batches = sorted(store.load_batches(), key=lambda batch: batch.batch_index)
