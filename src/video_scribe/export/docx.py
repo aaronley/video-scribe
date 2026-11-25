@@ -19,6 +19,7 @@ from video_scribe.export.markdown import (
     _render_list,
     output_stem,
     render_markdown,
+    should_prepend_title,
     sync_assets,
 )
 from video_scribe.schemas.document_ir import (
@@ -32,6 +33,78 @@ from video_scribe.schemas.export import ExportArtifact, ExportFormat, ExportOpti
 _PANDOC_TIMEOUT_SEC = 300.0
 _PANDOC_FORMAT = "markdown+tex_math_dollars+pipe_tables+fenced_code_blocks"
 _LIST_MARKER_RE = re.compile(r"^(?:(?P<number>\d{1,3})[.)]|[-*+•·–—])\s+")
+_FOOTNOTE_DEF_RE = re.compile(r"^\[\^(?P<num>\d+)\]:\s*(?P<body>.+)$")
+_SUPERSCRIPT_MAP = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def _prepare_pandoc_markdown(text: str) -> str:
+    """Ensure Markdown footnotes survive Pandoc docx conversion.
+
+    Pandoc drops ``[^N]: ...`` definitions that have no ``[^N]`` citation in the
+    document body. For each unreferenced footnote definition:
+    - If the matching Unicode superscript (e.g. ``¹``) appears in the body, link
+      it to ``[^N]`` so Word generates a native bottom-of-page footnote.
+    - Otherwise render the definition as a visible italicized note paragraph so
+      the footnote text is never silently lost.
+    """
+    lines = text.splitlines()
+    def_indices: dict[int, tuple[int, str]] = {}
+    for idx, line in enumerate(lines):
+        match = _FOOTNOTE_DEF_RE.match(line)
+        if match:
+            def_indices[idx] = (int(match.group("num")), match.group("body"))
+
+    if not def_indices:
+        return text
+
+    body_text = "\n".join(line for idx, line in enumerate(lines) if idx not in def_indices)
+    linked_superscripts: dict[str, int] = {}
+    fallback_defs: set[int] = set()
+
+    for idx, (num, _body) in def_indices.items():
+        if re.search(rf"\[\^{num}\](?!:)", body_text):
+            continue
+        sup = str(num).translate(_SUPERSCRIPT_MAP)
+        if sup in body_text:
+            linked_superscripts[sup] = num
+        else:
+            fallback_defs.add(idx)
+
+    if not linked_superscripts and not fallback_defs:
+        return text
+
+    updated_lines: list[str] = []
+    in_fence = False
+    for idx, line in enumerate(lines):
+        if idx in def_indices:
+            num, body = def_indices[idx]
+            if idx in fallback_defs:
+                updated_lines.append(f"*[{num}] {body}*")
+            else:
+                sup = str(num).translate(_SUPERSCRIPT_MAP)
+                cleaned = body
+                if sup in linked_superscripts and cleaned.startswith(sup):
+                    cleaned = cleaned[len(sup) :].lstrip()
+                updated_lines.append(f"[^{num}]: {cleaned}")
+            continue
+
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            updated_lines.append(line)
+            continue
+
+        if not in_fence and linked_superscripts:
+            new_line = line
+            for sup, num in linked_superscripts.items():
+                if sup in new_line:
+                    new_line = new_line.replace(sup, f"[^{num}]")
+            updated_lines.append(new_line)
+        else:
+            updated_lines.append(line)
+
+    trailing = "\n" if text.endswith("\n") else ""
+    return "\n".join(updated_lines) + trailing
 
 
 def _pandoc_executable() -> str | None:
@@ -47,8 +120,9 @@ def _write_pandoc_input(
     asset_names = _assets_exist(output)
     text, markdown_warnings = render_markdown(document, options, asset_names=asset_names)
     warnings.extend(markdown_warnings)
+    prepared = _prepare_pandoc_markdown(text)
     path = output / f".{output_stem(document)}.pandoc-input.md"
-    path.write_text(text, encoding="utf-8")
+    path.write_text(prepared, encoding="utf-8")
     return path
 
 
@@ -244,15 +318,7 @@ def _build_python_docx(
     _configure_styles(document)
 
     title = " ".join(document_ir.title.split())
-    first_h1 = next(
-        (
-            block
-            for block in document_ir.blocks
-            if block.block_type == BlockType.HEADING and (block.heading_level or 2) == 1
-        ),
-        None,
-    )
-    if title and not (first_h1 is not None and first_h1.text.strip() == title):
+    if should_prepend_title(document_ir):
         document.add_heading(title, level=1)
 
     footnote_index = 0
@@ -335,7 +401,14 @@ def export_docx(
         temporary_input: Path | None = None
         try:
             if markdown_path is not None and Path(markdown_path).is_file():
-                pandoc_input = Path(markdown_path)
+                raw_markdown = Path(markdown_path).read_text(encoding="utf-8")
+                prepared_markdown = _prepare_pandoc_markdown(raw_markdown)
+                if prepared_markdown != raw_markdown:
+                    pandoc_input = output / f".{output_stem(doc)}.pandoc-input.md"
+                    pandoc_input.write_text(prepared_markdown, encoding="utf-8")
+                    temporary_input = pandoc_input
+                else:
+                    pandoc_input = Path(markdown_path)
             else:
                 pandoc_input = _write_pandoc_input(doc, options, output, warnings)
                 temporary_input = pandoc_input

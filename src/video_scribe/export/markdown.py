@@ -44,14 +44,42 @@ _MERMAID_KEYWORDS = {
     "treemap-beta",
 }
 _LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
-_INVALID_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_INVALID_STEM_RE = re.compile(r"[^\w.-]+")
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
 
 
 def output_stem(document: MergedDocument) -> str:
     """Stable, filesystem-safe output stem derived from the document title."""
     candidate = document.title.strip() or Path(document.source_video).stem or "document"
     slug = _INVALID_STEM_RE.sub("-", candidate).strip("-._")
-    return (slug[:60] or "document").lower()
+    slug = slug[:60].rstrip("-._").lower() or "document"
+    if slug in _WINDOWS_RESERVED_STEMS:
+        slug = f"{slug}_doc"
+    return slug
+
+
+def should_prepend_title(document: MergedDocument) -> bool:
+    """Return True if an explicit top-level H1 title should be prepended."""
+    title = " ".join(document.title.split())
+    if not title:
+        return False
+    first_heading = next(
+        (block for block in document.blocks if block.block_type == BlockType.HEADING),
+        None,
+    )
+    if first_heading is None:
+        return True
+    heading_text = " ".join(first_heading.text.split())
+    numbered_text = (
+        f"{first_heading.heading_numbering.strip()} {heading_text}"
+        if first_heading.heading_numbering
+        else heading_text
+    )
+    return title not in {heading_text, numbered_text}
 
 
 def sync_assets(
@@ -229,15 +257,7 @@ def render_markdown(
     sections: list[str] = []
 
     title = " ".join(document.title.split())
-    first_h1 = next(
-        (
-            block
-            for block in document.blocks
-            if block.block_type == BlockType.HEADING and (block.heading_level or 2) == 1
-        ),
-        None,
-    )
-    if title and not (first_h1 is not None and first_h1.text.strip() == title):
+    if should_prepend_title(document):
         sections.append(f"# {title}")
 
     footnote_index = 0

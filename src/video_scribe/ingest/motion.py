@@ -135,13 +135,18 @@ def compute_ssim(img_a: np.ndarray, img_b: np.ndarray) -> float:
     return float(np.clip(np.mean(ssim_map), -1.0, 1.0))
 
 
-def _overlap_ncc(prev: np.ndarray, curr: np.ndarray, dx: float, dy: float) -> float:
-    """Compute zero-mean normalized cross-correlation on the spatial overlap region."""
+def _extract_aligned_overlap(
+    prev: np.ndarray,
+    curr: np.ndarray,
+    dx: float,
+    dy: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return overlapping slices of (prev, curr) aligned by integer shift (dx, dy)."""
     h, w = prev.shape
     sx = int(round(dx))
     sy = int(round(dy))
     if abs(sx) >= w or abs(sy) >= h:
-        return -1.0
+        return None
 
     if sy >= 0:
         py0, py1, cy0, cy1 = sy, h, 0, h - sy
@@ -154,10 +159,20 @@ def _overlap_ncc(prev: np.ndarray, curr: np.ndarray, dx: float, dy: float) -> fl
         px0, px1, cx0, cx1 = 0, w + sx, -sx, w
 
     if py1 - py0 < 4 or px1 - px0 < 4:
+        return None
+
+    return prev[py0:py1, px0:px1], curr[cy0:cy1, cx0:cx1]
+
+
+def _overlap_ncc(prev: np.ndarray, curr: np.ndarray, dx: float, dy: float) -> float:
+    """Compute zero-mean normalized cross-correlation on the spatial overlap region."""
+    overlap = _extract_aligned_overlap(prev, curr, dx, dy)
+    if overlap is None:
         return -1.0
 
-    patch_a = prev[py0:py1, px0:px1].astype(np.float32)
-    patch_b = curr[cy0:cy1, cx0:cx1].astype(np.float32)
+    slice_a, slice_b = overlap
+    patch_a = slice_a.astype(np.float32)
+    patch_b = slice_b.astype(np.float32)
     patch_a -= float(patch_a.mean())
     patch_b -= float(patch_b.mean())
     denom = math.sqrt(float(np.sum(patch_a * patch_a)) * float(np.sum(patch_b * patch_b)))
@@ -529,6 +544,39 @@ class StreamKeyframeDetector:
         ssim = compute_ssim(self._anchor_frame.content_gray, curr.content_gray)
         ssim_diff = 1.0 - ssim
         if ssim_diff >= self._config.page_flip_ssim_diff_min:
+            # Guard against false page-flips from small camera/recording micro-shake:
+            # pixel-aligned SSIM drops sharply under 1-5px shift even for identical pages.
+            if allow_scroll:
+                a_dx, a_dy, a_conf = estimate_vertical_scroll(
+                    self._anchor_frame.content_gray,
+                    curr.content_gray,
+                )
+                if (
+                    a_conf >= self._config.scroll_phase_confidence_min
+                    and abs(a_dx) <= self._config.scroll_max_dx_px
+                    and abs(a_dy) < self._config.scroll_min_dy_px
+                ):
+                    overlap = _extract_aligned_overlap(
+                        self._anchor_frame.content_gray, curr.content_gray, a_dx, a_dy
+                    )
+                    if overlap is not None:
+                        patch_a, patch_b = overlap
+                        aligned_diff = compute_denoised_diff_ratio(
+                            patch_a,
+                            patch_b,
+                            pixel_diff_threshold=self._config.pixel_diff_threshold,
+                            cursor_blob_max_area_ratio=self._config.cursor_blob_max_area_ratio,
+                        )
+                        ncc = _overlap_ncc(
+                            self._anchor_frame.content_gray, curr.content_gray, a_dx, a_dy
+                        )
+                        if (
+                            aligned_diff < self._config.static_area_ratio_threshold
+                            and ncc >= 0.70
+                        ):
+                            self._prev_frame = curr
+                            return []
+
             trigger = (
                 FrameTriggerKind.SCENE_JUMP
                 if (

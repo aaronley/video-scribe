@@ -670,3 +670,32 @@ def test_aligner_preserves_templated_numbered_blocks_while_deduping_ocr_typos() 
     assert len(doc_ocr.blocks) == 1
     assert doc_ocr.deduplicated_blocks == 1
     assert decisions_ocr[0].kind == StitchDecisionKind.FUZZY_DEDUP
+
+
+def test_micro_jitter_suppressed_without_blocking_real_content_change() -> None:
+    canvas = _make_document_canvas(height=400, width=520)
+    base = canvas[40:310, 20:500].copy()  # 270x480
+    # 3px horizontal + 1px vertical camera micro-shake of the exact same page
+    shaken = canvas[41:311, 23:503].copy()
+
+    roi = ROIBox(x=0, y=0, width=480, height=270)
+    detector = StreamKeyframeDetector(
+        roi_scan=roi,
+        mode=MotionMode.AUTO,
+        config=IngestConfig(scan_fps=2.0, page_flip_settle_sec=0.5),
+    )
+    emitted: list = []
+    emitted.extend(detector.process_frame(0, 0.0, base))
+    for i in range(1, 6):
+        emitted.extend(detector.process_frame(i, i * 0.5, shaken))
+    assert len(emitted) == 1
+    assert emitted[0].trigger_kind == FrameTriggerKind.INITIAL
+
+    # A genuine in-place content addition (e.g. a new bullet band) must STILL trigger capture
+    edited = base.copy()
+    edited[180:230, 40:440] = 30
+    for i in range(6, 10):
+        emitted.extend(detector.process_frame(i, i * 0.5, edited))
+    emitted.extend(detector.flush())
+    assert len(emitted) == 2
+    assert emitted[1].trigger_kind in {FrameTriggerKind.PAGE_FLIP, FrameTriggerKind.FINAL}

@@ -1482,3 +1482,98 @@ def test_pipeline_resume_skips_auto_roi_after_crash(tmp_path: Path) -> None:
     assert roi_calls == [5]
     assert resumed.manifest.current_stage == StageName.DONE
     assert resumed.manifest.roi is not None
+
+
+def test_output_stem_preserves_cjk_and_guards_reserved_names() -> None:
+    from video_scribe.export.markdown import output_stem
+
+    cjk_doc = MergedDocument(
+        job_id="j1",
+        title="现代 Agent = LLM + 上下文 + 工具",
+        source_video="demo.mp4",
+    )
+    assert output_stem(cjk_doc) == "现代-agent-llm-上下文-工具"
+
+    pure_cjk = MergedDocument(job_id="j2", title="第一章：系统架构设计", source_video="demo.mp4")
+    assert output_stem(pure_cjk) == "第一章-系统架构设计"
+
+    reserved = MergedDocument(job_id="j3", title="CON", source_video="demo.mp4")
+    assert output_stem(reserved) == "con_doc"
+
+
+def test_render_markdown_and_docx_avoid_duplicate_h1_for_matching_h2(tmp_path: Path) -> None:
+    document = MergedDocument(
+        job_id="j_h2",
+        title="现代 Agent = LLM + 上下文 + 工具",
+        source_video=str(tmp_path / "demo.mp4"),
+        blocks=[
+            DocumentBlock(
+                block_type=BlockType.HEADING,
+                text="现代 Agent = LLM + 上下文 + 工具",
+                heading_level=2,
+                heading_numbering="1.1",
+            ),
+            DocumentBlock(block_type=BlockType.PARAGRAPH, text="正文内容。"),
+        ],
+    )
+    markdown, _ = render_markdown(document, ExportOptions())
+    assert markdown.startswith("## 1.1 现代 Agent = LLM + 上下文 + 工具\n")
+    assert "# 现代 Agent = LLM + 上下文 + 工具" not in markdown
+
+    out_dir = tmp_path / "docx_h2"
+    result = export_document(
+        document,
+        out_dir,
+        ExportOptions(formats=[ExportFormat.DOCX], prefer_pandoc=False),
+    )
+    rendered = DocxDocument(result.artifacts[0].path)
+    texts = [p.text for p in rendered.paragraphs if p.text.strip()]
+    assert texts == ["1.1 现代 Agent = LLM + 上下文 + 工具", "正文内容。"]
+
+
+@pytest.mark.skipif(shutil.which("pandoc") is None, reason="pandoc not installed")
+def test_docx_pandoc_preserves_superscript_and_unreferenced_footnotes(tmp_path: Path) -> None:
+    import zipfile
+
+    # Case 1: body uses Unicode superscript '¹' -> linked into native Word footnote
+    linked_doc = MergedDocument(
+        job_id="j_fn_linked",
+        title="脚注测试",
+        source_video=str(tmp_path / "demo.mp4"),
+        blocks=[
+            DocumentBlock(block_type=BlockType.HEADING, text="脚注测试", heading_level=2),
+            DocumentBlock(block_type=BlockType.PARAGRAPH, text="产品能力的演进就是接口的演进¹。"),
+            DocumentBlock(block_type=BlockType.FOOTNOTE, text="¹ 官方说明与参考链接。"),
+        ],
+    )
+    out_linked = tmp_path / "out_linked"
+    res_linked = export_document(
+        linked_doc,
+        out_linked,
+        ExportOptions(formats=[ExportFormat.MARKDOWN, ExportFormat.DOCX], prefer_pandoc=True),
+    )
+    docx_linked = next(a.path for a in res_linked.artifacts if a.format == ExportFormat.DOCX)
+    with zipfile.ZipFile(docx_linked) as zf:
+        assert "word/footnotes.xml" in zf.namelist()
+        fn_xml = zf.read("word/footnotes.xml").decode("utf-8")
+        assert "官方说明与参考链接。" in fn_xml
+        assert "¹ 官方说明" not in fn_xml  # no duplicated superscript inside native footnote
+
+    # Case 2: body has NO citation marker -> fallback visible note survives in docx body
+    unlinked_doc = MergedDocument(
+        job_id="j_fn_unlinked",
+        title="Unlinked Note",
+        source_video=str(tmp_path / "demo.mp4"),
+        blocks=[
+            DocumentBlock(block_type=BlockType.PARAGRAPH, text="Body without marker."),
+            DocumentBlock(block_type=BlockType.FOOTNOTE, text="Standalone footnote text."),
+        ],
+    )
+    out_unlinked = tmp_path / "out_unlinked"
+    res_unlinked = export_document(
+        unlinked_doc,
+        out_unlinked,
+        ExportOptions(formats=[ExportFormat.DOCX], prefer_pandoc=True),
+    )
+    rendered = DocxDocument(res_unlinked.artifacts[0].path)
+    assert any("Standalone footnote text." in p.text for p in rendered.paragraphs)

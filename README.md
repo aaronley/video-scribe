@@ -30,17 +30,17 @@ copy .env.example .env
 
 ```powershell
 # 预检视频（探测元数据、自动 ROI 与关键帧/Token 预估，不消耗 VLM 额度）
-uv run video-scribe inspect demo.mp4 --save-roi-preview
+uv run video-scribe inspect demo.mp4 --roi-preview roi.png
 
 # 提取文档为 Markdown + Word（自动识别翻页/滚动模式）
-uv run video-scribe extract demo.mp4 -o output/demo --format md,docx
+uv run video-scribe extract demo.mp4 -o output/demo
 
-# 显式指定滚动模式与图表策略
-uv run video-scribe extract scroll_doc.mp4 --mode scroll --diagram-mode hybrid
+# 显式指定滚动模式与配置文件
+uv run video-scribe extract scroll_doc.mp4 --mode scroll -c config/default.yaml
 
-# 断点续跑，或复用已缓存识别批次重新拼接导出（零 API 消耗）
-uv run video-scribe resume work/<job_id>
-uv run video-scribe export work/<job_id> -o output/demo_v2 --format md,docx --re-stitch
+# 断点续跑，或离线重新导出已有合并文档（零 API 消耗）
+uv run video-scribe resume --work-dir work/<job_id>
+uv run video-scribe export --work-dir work/<job_id> -o output/demo_v2 -f md -f docx --diagram-mode hybrid
 ```
 
 ### 3. 运行检查与三层测试
