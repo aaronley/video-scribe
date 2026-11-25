@@ -57,8 +57,10 @@ def output_stem(document: MergedDocument) -> str:
     candidate = document.title.strip() or Path(document.source_video).stem or "document"
     slug = _INVALID_STEM_RE.sub("-", candidate).strip("-._")
     slug = slug[:60].rstrip("-._").lower() or "document"
-    if slug in _WINDOWS_RESERVED_STEMS:
-        slug = f"{slug}_doc"
+    base, separator, suffix = slug.partition(".")
+    if base in _WINDOWS_RESERVED_STEMS:
+        slug = f"{base}_doc{separator}{suffix}"
+        slug = slug[:60].rstrip("-._") or "document"
     return slug
 
 
@@ -286,7 +288,12 @@ def render_markdown(
             )
         elif block.block_type == BlockType.FOOTNOTE:
             footnote_index += 1
-            rendered = f"[^{footnote_index}]: {block.text.strip()}"
+            body_lines = block.text.strip().splitlines()
+            if len(body_lines) > 1:
+                body_text = ("\n" + "    ").join(body_lines)
+            else:
+                body_text = body_lines[0] if body_lines else ""
+            rendered = f"[^{footnote_index}]: {body_text}"
         else:  # pragma: no cover - enum is exhaustive
             rendered = block.text.strip()
 

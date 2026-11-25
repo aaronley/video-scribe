@@ -691,11 +691,75 @@ def test_micro_jitter_suppressed_without_blocking_real_content_change() -> None:
     assert len(emitted) == 1
     assert emitted[0].trigger_kind == FrameTriggerKind.INITIAL
 
-    # A genuine in-place content addition (e.g. a new bullet band) must STILL trigger capture
+    # A genuine in-place content addition (e.g. a new bullet band) must trigger during process_frame
     edited = base.copy()
     edited[180:230, 40:440] = 30
     for i in range(6, 10):
         emitted.extend(detector.process_frame(i, i * 0.5, edited))
-    emitted.extend(detector.flush())
     assert len(emitted) == 2
-    assert emitted[1].trigger_kind in {FrameTriggerKind.PAGE_FLIP, FrameTriggerKind.FINAL}
+    assert emitted[1].trigger_kind == FrameTriggerKind.PAGE_FLIP
+    assert detector.flush() == []
+
+    # Thin 1px cv2.putText bullet additions (with and without 1px shake) must ALSO
+    # trigger during process_frame (before flush), never erased by morphological opening.
+    for dx, dy in ((0, 0), (1, 1)):
+        slide = np.full((270, 480), 248, dtype=np.uint8)
+        cv2.putText(slide, "Slide Heading", (30, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.8, 20, 2)
+        cv2.rectangle(slide, (30, 70), (420, 110), 40, -1)
+
+        updated_slide = slide.copy()
+        cv2.putText(
+            updated_slide,
+            "- Thin bullet line one",
+            (35, 165),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            25,
+            1,
+        )
+        cv2.putText(
+            updated_slide,
+            "- Thin bullet line two",
+            (35, 195),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            25,
+            1,
+        )
+        if dx or dy:
+            updated_slide = cv2.warpAffine(
+                updated_slide,
+                np.float32([[1, 0, dx], [0, 1, dy]]),
+                (480, 270),
+                borderValue=248,
+            )
+
+        thin_det = StreamKeyframeDetector(
+            roi_scan=roi,
+            mode=MotionMode.AUTO,
+            config=IngestConfig(scan_fps=2.0, page_flip_settle_sec=0.5),
+        )
+        thin_emitted: list = []
+        for idx in range(3):
+            thin_emitted.extend(thin_det.process_frame(idx, idx * 0.5, slide))
+        for idx in range(3, 8):
+            thin_emitted.extend(thin_det.process_frame(idx, idx * 0.5, updated_slide))
+        assert len(thin_emitted) == 2, f"thin text capture failed for shake=({dx},{dy})"
+        assert thin_emitted[1].trigger_kind == FrameTriggerKind.PAGE_FLIP
+        assert thin_det.flush() == []
+
+    # Micro-jitter guard must remain active even in MotionMode.PAGE_FLIP (with flicker).
+    pf_det = StreamKeyframeDetector(
+        roi_scan=roi,
+        mode=MotionMode.PAGE_FLIP,
+        config=IngestConfig(scan_fps=2.0, page_flip_settle_sec=0.5),
+    )
+    pf_emitted = list(pf_det.process_frame(0, 0.0, base))
+    for idx, (dx, dy, flk) in enumerate([(4, -3, 7), (-5, 4, -8), (3, 5, 6)], start=1):
+        jitter = cv2.warpAffine(
+            base, np.float32([[1, 0, dx], [0, 1, dy]]), (480, 270), borderValue=248
+        )
+        jitter = np.clip(jitter.astype(np.int16) + flk, 0, 255).astype(np.uint8)
+        pf_emitted.extend(pf_det.process_frame(idx, idx * 0.5, jitter))
+    assert len(pf_emitted) == 1
+    assert pf_det.flush() == []

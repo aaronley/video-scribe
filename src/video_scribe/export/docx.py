@@ -35,6 +35,128 @@ _PANDOC_FORMAT = "markdown+tex_math_dollars+pipe_tables+fenced_code_blocks"
 _LIST_MARKER_RE = re.compile(r"^(?:(?P<number>\d{1,3})[.)]|[-*+•·–—])\s+")
 _FOOTNOTE_DEF_RE = re.compile(r"^\[\^(?P<num>\d+)\]:\s*(?P<body>.+)$")
 _SUPERSCRIPT_MAP = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+_SUPERSCRIPT_CHARS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+_SUPERSCRIPT_RUN_RE = re.compile(
+    rf"(?<![{_SUPERSCRIPT_CHARS}])([{_SUPERSCRIPT_CHARS}]+)(?![{_SUPERSCRIPT_CHARS}])"
+)
+_MASK_CHAR = "\x00"
+
+
+def _fence_opening(line: str) -> tuple[str, int] | None:
+    stripped = line.lstrip(" \t")
+    if not stripped or stripped[0] not in "`~":
+        return None
+    fence_char = stripped[0]
+    run = len(stripped) - len(stripped.lstrip(fence_char))
+    if run < 3:
+        return None
+    return fence_char, run
+
+
+def _fence_closes(line: str, fence_char: str, fence_length: int) -> bool:
+    stripped = line.strip()
+    if len(stripped) < fence_length or stripped[0] != fence_char:
+        return False
+    run = len(stripped) - len(stripped.lstrip(fence_char))
+    return run >= fence_length and not stripped.strip(fence_char)
+
+
+def _mask_range(protected: list[bool], start: int, end: int) -> None:
+    for position in range(start, min(end, len(protected))):
+        protected[position] = True
+
+
+def _mask_inline_code(chars: list[str], protected: list[bool]) -> None:
+    index = 0
+    while index < len(chars):
+        if chars[index] != "`":
+            index += 1
+            continue
+        run = 1
+        while index + run < len(chars) and chars[index + run] == "`":
+            run += 1
+        search = index + run
+        closing = -1
+        while search < len(chars):
+            if chars[search] != "`":
+                search += 1
+                continue
+            close_run = 1
+            while search + close_run < len(chars) and chars[search + close_run] == "`":
+                close_run += 1
+            if close_run == run:
+                closing = search
+                break
+            search += close_run
+        if closing == -1:
+            _mask_range(protected, index, len(chars))
+            break
+        _mask_range(protected, index, closing + run)
+        index = closing + run
+
+
+def _find_unprotected(
+    chars: list[str], protected: list[bool], token: str, start: int
+) -> int:
+    width = len(token)
+    for position in range(start, len(chars) - width + 1):
+        if any(protected[position : position + width]):
+            continue
+        if "".join(chars[position : position + width]) == token:
+            return position
+    return -1
+
+
+def _line_segments(chars: list[str], protected: list[bool]) -> list[tuple[str, bool]]:
+    segments: list[tuple[str, bool]] = []
+    start = 0
+    for position in range(1, len(chars) + 1):
+        if position == len(chars) or protected[position] != protected[start]:
+            segments.append(("".join(chars[start:position]), protected[start]))
+            start = position
+    return segments
+
+
+def _protect_line(
+    line: str, in_display_math: bool
+) -> tuple[list[tuple[str, bool]], bool]:
+    chars = list(line)
+    protected = [False] * len(chars)
+    _mask_inline_code(chars, protected)
+
+    cursor = 0
+    if in_display_math:
+        closing = _find_unprotected(chars, protected, "$$", 0)
+        if closing == -1:
+            _mask_range(protected, 0, len(chars))
+            return _line_segments(chars, protected), True
+        _mask_range(protected, 0, closing + 2)
+        cursor = closing + 2
+        in_display_math = False
+
+    while True:
+        opening = _find_unprotected(chars, protected, "$$", cursor)
+        if opening == -1:
+            break
+        closing = _find_unprotected(chars, protected, "$$", opening + 2)
+        if closing == -1:
+            _mask_range(protected, opening, len(chars))
+            return _line_segments(chars, protected), True
+        _mask_range(protected, opening, closing + 2)
+        cursor = closing + 2
+
+    single_dollars = [
+        position
+        for position, char in enumerate(chars)
+        if char == "$" and not protected[position]
+    ]
+    for first, second in zip(single_dollars[0::2], single_dollars[1::2], strict=False):
+        _mask_range(protected, first, second + 1)
+    return _line_segments(chars, protected), False
+
+
+def _escape_note_text(value: str) -> str:
+    return value.replace("*", r"\*").replace("_", r"\_")
 
 
 def _prepare_pandoc_markdown(text: str) -> str:
@@ -42,69 +164,139 @@ def _prepare_pandoc_markdown(text: str) -> str:
 
     Pandoc drops ``[^N]: ...`` definitions that have no ``[^N]`` citation in the
     document body. For each unreferenced footnote definition:
-    - If the matching Unicode superscript (e.g. ``¹``) appears in the body, link
-      it to ``[^N]`` so Word generates a native bottom-of-page footnote.
-    - Otherwise render the definition as a visible italicized note paragraph so
-      the footnote text is never silently lost.
+    - If the exact matching Unicode superscript run (e.g. ``¹`` but never ``¹``
+      inside ``¹⁰``) appears in prose, link it to ``[^N]`` so Word generates a
+      native bottom-of-page footnote.
+    - Otherwise render the definition as a visible plain note paragraph so the
+      footnote text is never silently lost.
+
+    Fenced code blocks (with exact fence character and length), inline code
+    spans, and LaTeX math are masked before citations and superscripts are
+    scanned or rewritten.
     """
     lines = text.splitlines()
-    def_indices: dict[int, tuple[int, str]] = {}
-    for idx, line in enumerate(lines):
-        match = _FOOTNOTE_DEF_RE.match(line)
-        if match:
-            def_indices[idx] = (int(match.group("num")), match.group("body"))
-
-    if not def_indices:
+    if not lines:
         return text
 
-    body_text = "\n".join(line for idx, line in enumerate(lines) if idx not in def_indices)
-    linked_superscripts: dict[str, int] = {}
-    fallback_defs: set[int] = set()
-
-    for idx, (num, _body) in def_indices.items():
-        if re.search(rf"\[\^{num}\](?!:)", body_text):
-            continue
-        sup = str(num).translate(_SUPERSCRIPT_MAP)
-        if sup in body_text:
-            linked_superscripts[sup] = num
-        else:
-            fallback_defs.add(idx)
-
-    if not linked_superscripts and not fallback_defs:
-        return text
-
-    updated_lines: list[str] = []
+    is_fence = [False] * len(lines)
     in_fence = False
-    for idx, line in enumerate(lines):
-        if idx in def_indices:
-            num, body = def_indices[idx]
-            if idx in fallback_defs:
-                updated_lines.append(f"*[{num}] {body}*")
-            else:
-                sup = str(num).translate(_SUPERSCRIPT_MAP)
-                cleaned = body
-                if sup in linked_superscripts and cleaned.startswith(sup):
-                    cleaned = cleaned[len(sup) :].lstrip()
-                updated_lines.append(f"[^{num}]: {cleaned}")
+    fence_char = ""
+    fence_length = 0
+    for index, line in enumerate(lines):
+        if in_fence:
+            is_fence[index] = True
+            if _fence_closes(line, fence_char, fence_length):
+                in_fence = False
             continue
+        opening = _fence_opening(line)
+        if opening is not None:
+            in_fence = True
+            fence_char, fence_length = opening
+            is_fence[index] = True
 
-        stripped = line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            updated_lines.append(line)
+    defs: dict[int, tuple[int, list[str], int]] = {}
+    index = 0
+    while index < len(lines):
+        if is_fence[index]:
+            index += 1
             continue
+        match = _FOOTNOTE_DEF_RE.match(lines[index])
+        if match is None:
+            index += 1
+            continue
+        number = int(match.group("num"))
+        body_parts = [match.group("body")]
+        final = index
+        scan = index + 1
+        while scan < len(lines) and not is_fence[scan]:
+            continuation = lines[scan]
+            if not continuation.strip():
+                break
+            if _FOOTNOTE_DEF_RE.match(continuation):
+                break
+            if continuation.startswith("    ") or continuation.startswith("\t"):
+                body_parts.append(continuation.strip())
+                final = scan
+                scan += 1
+                continue
+            break
+        defs[index] = (number, body_parts, final)
+        index = final + 1
 
-        if not in_fence and linked_superscripts:
-            new_line = line
-            for sup, num in linked_superscripts.items():
-                if sup in new_line:
-                    new_line = new_line.replace(sup, f"[^{num}]")
-            updated_lines.append(new_line)
+    def_lines = {
+        position
+        for start, (_, _, end) in defs.items()
+        for position in range(start, end + 1)
+    }
+
+    segments_by_line: list[list[tuple[str, bool]]] = []
+    masked_lines: list[str] = []
+    in_display_math = False
+    for position, line in enumerate(lines):
+        if is_fence[position]:
+            segments_by_line.append([(line, True)])
+            masked_lines.append(_MASK_CHAR)
+            continue
+        if position in def_lines:
+            segments_by_line.append([])
+            masked_lines.append("")
+            continue
+        segments, in_display_math = _protect_line(line, in_display_math)
+        segments_by_line.append(segments)
+        masked_lines.append(
+            "".join(_MASK_CHAR if protected else content for content, protected in segments)
+        )
+
+    prose = "\n".join(masked_lines)
+    superscript_runs = set(_SUPERSCRIPT_RUN_RE.findall(prose))
+    linked_superscripts: dict[str, int] = {}
+    fallback_numbers: set[int] = set()
+    for number, _, _ in defs.values():
+        if re.search(rf"\[\^{number}\](?!:)", prose):
+            continue
+        superscript = str(number).translate(_SUPERSCRIPT_MAP)
+        if superscript in superscript_runs:
+            linked_superscripts[superscript] = number
         else:
-            updated_lines.append(line)
+            fallback_numbers.add(number)
+
+    def replace_superscripts(match: re.Match[str]) -> str:
+        run = match.group(1)
+        number = linked_superscripts.get(run)
+        return f"[^{number}]" if number is not None else run
+
+    output: list[str] = []
+    index = 0
+    while index < len(lines):
+        if index in defs:
+            number, body_parts, final = defs[index]
+            if number in fallback_numbers:
+                body = " ".join(_escape_note_text(part) for part in body_parts)
+                output.append(f"[{number}] {body}")
+            else:
+                superscript = str(number).translate(_SUPERSCRIPT_MAP)
+                first = body_parts[0]
+                if first.startswith(superscript):
+                    first = first[len(superscript) :].lstrip()
+                output.append(f"[^{number}]: {first}")
+                output.extend(f"    {part}" for part in body_parts[1:])
+            index = final + 1
+            continue
+        if is_fence[index]:
+            output.append(lines[index])
+        else:
+            output.append(
+                "".join(
+                    content
+                    if protected
+                    else _SUPERSCRIPT_RUN_RE.sub(replace_superscripts, content)
+                    for content, protected in segments_by_line[index]
+                )
+            )
+        index += 1
 
     trailing = "\n" if text.endswith("\n") else ""
-    return "\n".join(updated_lines) + trailing
+    return "\n".join(output) + trailing
 
 
 def _pandoc_executable() -> str | None:

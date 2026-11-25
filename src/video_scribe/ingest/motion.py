@@ -367,17 +367,92 @@ class StreamKeyframeDetector:
         self._has_emitted_any = True
         return self._make_candidate(frame, trigger_kind=trigger_kind, scroll_dy=scroll_dy)
 
+    def _has_real_content_change(
+        self,
+        ref_gray: np.ndarray,
+        curr_gray: np.ndarray,
+        dx: float = 0.0,
+        dy: float = 0.0,
+    ) -> bool:
+        """Check whether aligned overlap exhibits real content change beyond cursor/flicker.
+
+        Uses both morphologically denoised diff (for cursor/clock suppression) and
+        flicker-compensated un-eroded pixel diff + local 4x4 patch SSIM so thin 1px
+        text strokes are never erased by 3x3 morphological opening.
+        """
+        overlap = _extract_aligned_overlap(ref_gray, curr_gray, dx, dy)
+        if overlap is None:
+            return True
+
+        patch_a, patch_b = overlap
+        diff_signed = patch_b.astype(np.int16) - patch_a.astype(np.int16)
+        flicker = int(round(float(np.median(diff_signed))))
+        if 0 < abs(flicker) <= 20:
+            patch_b_comp = np.clip(patch_b.astype(np.int16) - flicker, 0, 255).astype(
+                np.uint8
+            )
+            abs_diff = np.abs(diff_signed - flicker)
+        else:
+            patch_b_comp = patch_b
+            abs_diff = np.abs(diff_signed)
+
+        denoised_ratio = compute_denoised_diff_ratio(
+            patch_a,
+            patch_b_comp,
+            pixel_diff_threshold=self._config.pixel_diff_threshold,
+            cursor_blob_max_area_ratio=self._config.cursor_blob_max_area_ratio,
+        )
+        if denoised_ratio >= self._config.static_area_ratio_threshold:
+            return True
+
+        raw_ratio = float(np.mean(abs_diff > self._config.pixel_diff_threshold))
+        if raw_ratio >= self._config.static_area_ratio_threshold:
+            return True
+
+        h, w = patch_a.shape
+        if h >= 32 and w >= 32:
+            min_patch_ssim = 1.0
+            max_patch_raw = 0.0
+            for r in range(4):
+                y0, y1 = (r * h) // 4, ((r + 1) * h) // 4
+                for c in range(4):
+                    x0, x1 = (c * w) // 4, ((c + 1) * w) // 4
+                    tile_ssim = compute_ssim(patch_a[y0:y1, x0:x1], patch_b_comp[y0:y1, x0:x1])
+                    tile_raw = float(
+                        np.mean(abs_diff[y0:y1, x0:x1] > self._config.pixel_diff_threshold)
+                    )
+                    if tile_ssim < min_patch_ssim:
+                        min_patch_ssim = tile_ssim
+                    if tile_raw > max_patch_raw:
+                        max_patch_raw = tile_raw
+            if min_patch_ssim < 0.93 and max_patch_raw >= 0.015:
+                return True
+
+        return False
+
+    def _is_aligned_jitter(
+        self,
+        ref_gray: np.ndarray,
+        curr_gray: np.ndarray,
+        max_shift_px: float,
+    ) -> bool:
+        """Return True if curr is purely a small translation (+/- flicker) of ref."""
+        dx, dy, conf = estimate_vertical_scroll(ref_gray, curr_gray)
+        if (
+            conf < self._config.scroll_phase_confidence_min
+            or abs(dx) > max_shift_px
+            or abs(dy) > max_shift_px
+        ):
+            return False
+        if _overlap_ncc(ref_gray, curr_gray, dx, dy) < 0.70:
+            return False
+        return not self._has_real_content_change(ref_gray, curr_gray, dx, dy)
+
     def _is_static_pair(self, ref: _BufferedFrame, curr: _BufferedFrame) -> bool:
         dhash_dist = hamming_distance(ref.dhash, curr.dhash)
         if dhash_dist > self._config.static_dhash_threshold:
             return False
-        diff_ratio = compute_denoised_diff_ratio(
-            ref.content_gray,
-            curr.content_gray,
-            pixel_diff_threshold=self._config.pixel_diff_threshold,
-            cursor_blob_max_area_ratio=self._config.cursor_blob_max_area_ratio,
-        )
-        return diff_ratio < self._config.static_area_ratio_threshold
+        return not self._has_real_content_change(ref.content_gray, curr.content_gray)
 
     def _select_best_scroll_frame(
         self,
@@ -472,10 +547,16 @@ class StreamKeyframeDetector:
 
         emitted: list[SelectedKeyframeCandidate] = []
 
+        jitter_limit = max(self._config.scroll_max_dx_px, self._config.scroll_min_dy_px)
+
         # Handle active page-flip settle window first.
         if self._pending_flip is not None:
             pending = self._pending_flip
-            if not self._is_static_pair(self._prev_frame, curr):
+            if not self._is_static_pair(self._prev_frame, curr) and not self._is_aligned_jitter(
+                self._prev_frame.content_gray,
+                curr.content_gray,
+                jitter_limit,
+            ):
                 pending.last_moving_ts = curr.timestamp_sec
                 pending.best_frame = curr
             elif curr.sharpness >= pending.best_frame.sharpness:
@@ -500,6 +581,14 @@ class StreamKeyframeDetector:
 
         # Normal steady evaluation against motion reference frame.
         if self._is_static_pair(self._motion_ref_frame, curr):
+            self._prev_frame = curr
+            return []
+
+        # Guard against oscillatory handheld micro-jitter (+/- flicker) relative to anchor
+        # regardless of MotionMode (including PAGE_FLIP).
+        if self._is_aligned_jitter(
+            self._anchor_frame.content_gray, curr.content_gray, jitter_limit
+        ):
             self._prev_frame = curr
             return []
 
@@ -540,43 +629,33 @@ class StreamKeyframeDetector:
                     self._acc_dy = max(0.0, self._max_covered_y - best.virtual_y)
                 return emitted
 
-        # Check page-flip or scene-jump via SSIM relative to anchor frame.
+            # Continuous sub-threshold scroll (e.g. 1.0-2.0 px/frame): wait without
+            # updating motion_ref so displacement accumulates above scroll_min_dy_px
+            # rather than triggering bogus page_flip / scene_jump captures.
+            if (
+                phase_conf >= self._config.scroll_phase_confidence_min
+                and abs(dx) <= self._config.scroll_max_dx_px
+                and abs(dy) < self._config.scroll_min_dy_px
+                and not (self._acc_dy > 0.0 and dy < 0.0)
+                and _overlap_ncc(
+                    self._motion_ref_frame.content_gray, curr.content_gray, dx, dy
+                )
+                >= 0.70
+                and not self._has_real_content_change(
+                    self._motion_ref_frame.content_gray, curr.content_gray, dx, dy
+                )
+            ):
+                self._prev_frame = curr
+                return []
+
+        # Check page-flip, scene-jump, or localized thin-text slide update relative to anchor.
         ssim = compute_ssim(self._anchor_frame.content_gray, curr.content_gray)
         ssim_diff = 1.0 - ssim
-        if ssim_diff >= self._config.page_flip_ssim_diff_min:
-            # Guard against false page-flips from small camera/recording micro-shake:
-            # pixel-aligned SSIM drops sharply under 1-5px shift even for identical pages.
-            if allow_scroll:
-                a_dx, a_dy, a_conf = estimate_vertical_scroll(
-                    self._anchor_frame.content_gray,
-                    curr.content_gray,
-                )
-                if (
-                    a_conf >= self._config.scroll_phase_confidence_min
-                    and abs(a_dx) <= self._config.scroll_max_dx_px
-                    and abs(a_dy) < self._config.scroll_min_dy_px
-                ):
-                    overlap = _extract_aligned_overlap(
-                        self._anchor_frame.content_gray, curr.content_gray, a_dx, a_dy
-                    )
-                    if overlap is not None:
-                        patch_a, patch_b = overlap
-                        aligned_diff = compute_denoised_diff_ratio(
-                            patch_a,
-                            patch_b,
-                            pixel_diff_threshold=self._config.pixel_diff_threshold,
-                            cursor_blob_max_area_ratio=self._config.cursor_blob_max_area_ratio,
-                        )
-                        ncc = _overlap_ncc(
-                            self._anchor_frame.content_gray, curr.content_gray, a_dx, a_dy
-                        )
-                        if (
-                            aligned_diff < self._config.static_area_ratio_threshold
-                            and ncc >= 0.70
-                        ):
-                            self._prev_frame = curr
-                            return []
-
+        has_content_update = ssim_diff >= self._config.page_flip_ssim_diff_min or (
+            not self._is_static_pair(self._anchor_frame, curr)
+            and self._has_real_content_change(self._anchor_frame.content_gray, curr.content_gray)
+        )
+        if has_content_update:
             trigger = (
                 FrameTriggerKind.SCENE_JUMP
                 if (
@@ -641,11 +720,18 @@ class StreamKeyframeDetector:
         )
         has_unseen_content = False
         if not has_unseen_scroll:
-            if not self._is_static_pair(self._anchor_frame, tail_candidate):
+            jitter_limit = max(self._config.scroll_max_dx_px, self._config.scroll_min_dy_px)
+            if not self._is_static_pair(
+                self._anchor_frame, tail_candidate
+            ) and not self._is_aligned_jitter(
+                self._anchor_frame.content_gray, tail_candidate.content_gray, jitter_limit
+            ):
                 ssim_diff = 1.0 - compute_ssim(
                     self._anchor_frame.content_gray, tail_candidate.content_gray
                 )
-                has_unseen_content = ssim_diff >= 0.03
+                has_unseen_content = ssim_diff >= 0.03 or self._has_real_content_change(
+                    self._anchor_frame.content_gray, tail_candidate.content_gray
+                )
 
         if not (has_unseen_scroll or has_unseen_content):
             return []
