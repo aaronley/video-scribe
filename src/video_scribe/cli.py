@@ -440,6 +440,77 @@ def export_command(
         console.print(f"Provenance: {result.provenance_path}")
 
 
+@app.command("report")
+def report_command(
+    job_id: Annotated[
+        str | None, typer.Argument(help="Job id under the work root (or use --work-dir)")
+    ] = None,
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    work_dir: Annotated[
+        Path | None, typer.Option("--work-dir", help="Existing job state directory")
+    ] = None,
+    output_dir: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Report output directory")
+    ] = None,
+    embed_keyframes: Annotated[
+        bool,
+        typer.Option(
+            "--embed-keyframes",
+            help="Inline keyframes and figures as base64 data URIs (single self-contained file)",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the report summary as pure JSON on stdout")
+    ] = False,
+) -> None:
+    """Render the offline interactive HTML inspection report (no video or VLM calls)."""
+    pipeline = _pipeline(config, progress_to_stderr=as_json)
+    try:
+        artifact = pipeline.generate_report(
+            job_id,
+            work_dir=work_dir,
+            output_dir=output_dir,
+            embed_keyframes=embed_keyframes,
+        )
+    except Exception as exc:
+        _fail(exc)
+        return
+
+    if as_json:
+        payload = {
+            "path": str(artifact.path),
+            "size_bytes": artifact.size_bytes,
+            "keyframe_count": artifact.keyframe_count,
+            "block_count": artifact.block_count,
+            "seam_count": artifact.seam_count,
+            "warning_count": artifact.warning_count,
+            "thumbs_dir": str(artifact.thumbs_dir) if artifact.thumbs_dir else None,
+            "embedded_keyframes": artifact.embedded_keyframes,
+            "warnings": list(artifact.warnings),
+        }
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    table = Table(title="Inspection report", show_header=False)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Report", str(artifact.path))
+    table.add_row("Size", f"{artifact.size_bytes:,} B")
+    table.add_row("Keyframes", str(artifact.keyframe_count))
+    table.add_row("Blocks", str(artifact.block_count))
+    table.add_row("Seams", str(artifact.seam_count))
+    table.add_row("Warnings", str(artifact.warning_count))
+    table.add_row(
+        "Thumbnails",
+        "embedded data URIs" if artifact.embedded_keyframes else str(artifact.thumbs_dir or "none"),
+    )
+    console.print(table)
+    for warning in artifact.warnings:
+        stderr_console.print(f"[yellow]Warning:[/yellow] {warning}")
+
+
 @app.command()
 def benchmark(
     work_dir: Annotated[

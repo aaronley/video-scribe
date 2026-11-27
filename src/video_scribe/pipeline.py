@@ -14,7 +14,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from video_scribe.config import AppConfig, RecognitionConfig
-from video_scribe.export import export_document
+from video_scribe.export import (
+    ReportArtifact,
+    export_document,
+    export_inspection_report,
+)
 from video_scribe.ingest.extractor import (
     ExtractionOutcome,
     RoiDetectorFn,
@@ -33,6 +37,7 @@ from video_scribe.schemas.pipeline import (
     JobManifest,
     JobStatus,
     StageName,
+    StitchDecision,
 )
 from video_scribe.schemas.video import KeyframeRecord, MotionMode, VideoMeta
 from video_scribe.state.store import JobStore, utc_now_iso
@@ -489,6 +494,62 @@ class VideoScribePipeline:
             target,
             export_options,
             source_assets_dir=store.assets_dir,
+        )
+
+    def generate_report(
+        self,
+        job_id: str | None = None,
+        *,
+        work_dir: Path | None = None,
+        output_dir: Path | None = None,
+        embed_keyframes: bool = False,
+        report_filename: str = "inspection_report.html",
+    ) -> ReportArtifact:
+        """Render the offline interactive inspection report for a stored job."""
+        store = JobStore(self._resolve_work_dir(job_id, work_dir))
+        manifest = store.load_manifest()
+        if (
+            manifest is not None
+            and manifest.current_stage
+            not in {StageName.STITCH, StageName.EXPORT, StageName.DONE}
+        ):
+            raise PipelineError(
+                f"Merged document in {store.work_dir} is stale for stage "
+                f"{manifest.current_stage}; run resume or import-batches without "
+                "--no-export first"
+            )
+        document = store.load_merged_document()
+        if document is None:
+            raise PipelineError(
+                f"No merged document found in {store.work_dir}; run extract/resume first"
+            )
+        keyframes = store.load_keyframes()
+        decisions: list[StitchDecision] = []
+        decisions_path = store.work_dir / "stitch_decisions.json"
+        if decisions_path.is_file():
+            try:
+                raw = json.loads(decisions_path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise PipelineError(
+                    f"Could not read stitch decisions from {decisions_path}: {exc}"
+                ) from exc
+            entries = raw.get("decisions") if isinstance(raw, dict) else raw
+            if isinstance(entries, list):
+                for entry in entries:
+                    try:
+                        decisions.append(StitchDecision.model_validate(entry))
+                    except ValidationError:
+                        continue
+        target = Path(output_dir) if output_dir is not None else store.work_dir / "output"
+        return export_inspection_report(
+            document,
+            target,
+            manifest=manifest,
+            keyframes=keyframes,
+            stitch_decisions=decisions,
+            source_assets_dir=store.assets_dir,
+            embed_keyframes=embed_keyframes,
+            report_filename=report_filename,
         )
 
     # ------------------------------------------------------------------ internals

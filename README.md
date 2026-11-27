@@ -41,7 +41,13 @@ uv run video-scribe extract scroll_doc.mp4 --mode scroll -c config/default.yaml
 # 断点续跑，或离线重新导出已有合并文档（零 API 消耗）
 uv run video-scribe resume --work-dir work/<job_id>
 uv run video-scribe export --work-dir work/<job_id> -o output/demo_v2 -f md -f docx --diagram-mode hybrid
+
+# 生成 100% 离线可交互 HTML 抽检报告（零 VLM 调用、无需源视频）
+uv run video-scribe report --work-dir work/<job_id> -o output/demo_report
+uv run video-scribe report --work-dir work/<job_id> --embed-keyframes --json
 ```
+
+`video-scribe report` 直接读取工作目录中的 `merged_document.json`、关键帧与 `stitch_decisions.json`，输出 `inspection_report.html`（默认附带 `report_thumbs/` JPEG 缩略图与 `assets/` 图片副本）。报告支持左右联动抽检、跨批次接缝定位、风险标签过滤、键盘快捷键（`J`/`K` 跳转、`V` 校验、`F` 标记、`R` ROI 叠加）以及基于 `localStorage` 的验收进度导出；`--embed-keyframes` 会把关键帧与图表内联为 base64，生成单个完全自包含的 HTML 文件，`--json` 仅向 stdout 输出纯 JSON 摘要。
 
 ### 3. 离线两段式（零 VLM 扫描 + 外部批次导入）
 

@@ -12,6 +12,12 @@ from video_scribe.export.markdown import (
     render_markdown,
     write_provenance,
 )
+from video_scribe.export.report import (
+    ReportArtifact,
+    build_report_payload,
+    export_inspection_report,
+    format_timestamp_label,
+)
 from video_scribe.schemas.document_ir import MergedDocument
 from video_scribe.schemas.export import (
     ExportArtifact,
@@ -81,10 +87,14 @@ def export_document(
 
 
 __all__ = [
+    "ReportArtifact",
+    "build_report_payload",
     "export_document",
     "export_docx",
+    "export_inspection_report",
     "export_json_ir",
     "export_markdown",
+    "format_timestamp_label",
     "output_stem",
     "render_markdown",
     "write_provenance",
