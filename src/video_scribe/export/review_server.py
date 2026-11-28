@@ -160,6 +160,8 @@ class ReviewSyncServer:
         self._thread: threading.Thread | None = None
         self._serving_main = False
         self._closed = False
+        self._shutdown_requested = False
+        self._stopped_by_client = False
 
         handler_cls = self._build_handler_class()
         self._httpd = _LoopbackThreadingHTTPServer(("127.0.0.1", port), handler_cls)
@@ -196,6 +198,37 @@ class ReviewSyncServer:
     @property
     def report_path(self) -> Path:
         return self._report_path
+
+    @property
+    def stopped_by_client(self) -> bool:
+        return self._stopped_by_client
+
+    def _schedule_client_shutdown(self) -> None:
+        """Stop ``serve_forever()`` asynchronously after replying to ``POST /api/shutdown``."""
+        with self._state_lock:
+            self._stopped_by_client = True
+            if self._shutdown_requested or self._closed:
+                return
+            self._shutdown_requested = True
+            active = self._serving_main or (
+                self._thread is not None and self._thread.is_alive()
+            )
+        if not active:
+            return
+
+        def _do_shutdown() -> None:
+            # Brief yield so the HTTP 200 response flushes before shutdown begins.
+            time.sleep(0.03)
+            try:
+                self._httpd.shutdown()
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_do_shutdown,
+            name=f"vs-review-shutdown-{self._port}",
+            daemon=True,
+        ).start()
 
     def start(self) -> None:
         """Start serving in a background daemon thread."""
@@ -507,6 +540,14 @@ class ReviewSyncServer:
                             head_only=head_only,
                         )
                         return
+                    if raw_path == "/api/shutdown":
+                        self._send_json(
+                            HTTPStatus.METHOD_NOT_ALLOWED,
+                            {"error": "method_not_allowed"},
+                            head_only=head_only,
+                            close=True,
+                        )
+                        return
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
                         {"error": "not_found"},
@@ -573,6 +614,48 @@ class ReviewSyncServer:
                         {"error": "method_not_allowed"},
                         close=True,
                     )
+                    return
+                if raw_path == "/api/shutdown":
+                    if self.headers.get_all("Transfer-Encoding"):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "transfer_encoding_not_supported"},
+                            close=True,
+                        )
+                        return
+                    cl_headers = self.headers.get_all("Content-Length") or []
+                    if len(cl_headers) > 1:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "invalid_content_length"},
+                            close=True,
+                        )
+                        return
+                    if len(cl_headers) == 1:
+                        raw_cl = cl_headers[0].strip()
+                        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST,
+                                {"error": "invalid_content_length"},
+                                close=True,
+                            )
+                            return
+                        content_length = int(raw_cl)
+                        if content_length > 4096:
+                            self._send_json(
+                                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                {"error": "payload_too_large"},
+                                close=True,
+                            )
+                            return
+                        if content_length > 0:
+                            self.rfile.read(content_length)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "stopping": True},
+                        close=True,
+                    )
+                    owner._schedule_client_shutdown()
                     return
                 if raw_path != "/api/review":
                     self._send_json(

@@ -423,3 +423,44 @@ def test_cli_report_serve_lifecycle_and_no_open(
     assert res_open.exit_code == 0, res_open.output
     assert len(opened_urls) == 1
     assert opened_urls[0].startswith("http://127.0.0.1:")
+
+
+def test_api_shutdown_stops_serve_forever_cleanly(tmp_path: Path) -> None:
+    import threading
+
+    work_dir, _ = _seed_job(tmp_path)
+    pipeline = VideoScribePipeline(AppConfig(), work_root=tmp_path)
+    artifact = pipeline.generate_report("live_job")
+
+    server = ReviewSyncServer(
+        job_id="live_job",
+        work_dir=work_dir,
+        report_path=artifact.path,
+    )
+    exited = threading.Event()
+
+    def _run_foreground() -> None:
+        try:
+            server.serve_forever()
+        finally:
+            exited.set()
+
+    worker = threading.Thread(target=_run_foreground, daemon=True)
+    worker.start()
+    time.sleep(0.05)
+
+    try:
+        status, _, body = _http_request(
+            f"{server.url}api/shutdown",
+            method="POST",
+            headers={"X-VS-Token": server.token},
+            body=b"",
+        )
+        assert status == 200
+        assert json.loads(body) == {"ok": True, "stopping": True}
+        assert exited.wait(timeout=3.0)
+        assert server.stopped_by_client is True
+    finally:
+        server.stop()
+        worker.join(timeout=2.0)
+

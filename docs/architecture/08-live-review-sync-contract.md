@@ -128,7 +128,10 @@
        "review_mtime_ns": 1795932900000000000
      }
      ```
-5. Static assets (`GET`/`HEAD` `/<allowlisted_dir>/<relpath>`, requires valid `Host`):
+5. `POST /api/shutdown` (requires valid `Host` + `X-VS-Token`; `GET`/`HEAD` rejected with `405`):
+   - Rejects `Transfer-Encoding` (`400`); if `Content-Length` is provided, requires valid unsigned base-10 digits `<= 4096` and drains body.
+   - Replies `200 {"ok": true, "stopping": true}` with `Connection: close`, `Cache-Control: no-store`, and schedules `self._httpd.shutdown()` asynchronously from a detached daemon thread (idempotent, deadlock-free) so `serve_forever()` exits cleanly with code `0`.
+6. Static assets (`GET`/`HEAD` `/<allowlisted_dir>/<relpath>`, requires valid `Host`):
    - Serves files strictly matching §4.1.6 with accurate MIME types (`.js`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`, `.json`, `.css`, `.html`).
 
 ### 4.3 Python API & Lifecycle (`ReviewSyncServer`)

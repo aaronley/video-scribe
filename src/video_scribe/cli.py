@@ -910,6 +910,11 @@ def report_command(
                 )
         try:
             server.serve_forever()
+            if server.stopped_by_client:
+                console.print(
+                    "\n[bold green]Review finished:[/bold green] "
+                    f"live sync server stopped from browser ({server.review_path})."
+                )
         except KeyboardInterrupt:
             console.print("\n[dim]Live review sync server stopped.[/dim]")
         finally:

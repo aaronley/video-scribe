@@ -263,12 +263,44 @@ def test_api_auth_and_framing_dos_matrix(tmp_path: Path) -> None:
             assert _raw_http(server.port, req)[0] == 400
 
         # Unsupported methods -> 405
-        for method, path in (("PUT", "/api/review"), ("DELETE", "/"), ("POST", "/api/status")):
+        for method, path in (
+            ("PUT", "/api/review"),
+            ("DELETE", "/"),
+            ("POST", "/api/status"),
+            ("GET", "/api/shutdown"),
+        ):
             req = (
                 f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nX-VS-Token: {tok}\r\n"
                 f"Connection: close\r\n\r\n"
             )
             assert _raw_http(server.port, req.encode("ascii"))[0] == 405
+
+        # POST /api/shutdown without token -> 403; with bad Host -> 403; with TE -> 400
+        no_tok_shutdown = (
+            f"POST /api/shutdown HTTP/1.1\r\nHost: {host}\r\n"
+            "Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ).encode("ascii")
+        assert _raw_http(server.port, no_tok_shutdown)[0] == 403
+        assert (
+            _raw_http(
+                server.port,
+                (
+                    f"POST /api/shutdown HTTP/1.1\r\nHost: evil.com:{server.port}\r\n"
+                    f"X-VS-Token: {tok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ).encode("ascii"),
+            )[0]
+            == 403
+        )
+        assert (
+            _raw_http(
+                server.port,
+                (
+                    f"POST /api/shutdown HTTP/1.1\r\nHost: {host}\r\nX-VS-Token: {tok}\r\n"
+                    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                ).encode("ascii"),
+            )[0]
+            == 400
+        )
 
 
 def test_windows_static_path_containment_and_encoded_filenames(tmp_path: Path) -> None:
@@ -427,7 +459,10 @@ def test_offline_html_invariants_and_layout_placement(tmp_path: Path) -> None:
     banner_pos = html.index('id="updateBanner"')
     doc_head_pos = html.index('<div class="doc-head">')
     assert doc_inner_pos < banner_pos < doc_head_pos
-    assert '#syncPill[hidden], #updateBanner[hidden] { display: none; }' in html
+    assert (
+        "#syncPill[hidden], #stopServeBtn[hidden], #updateBanner[hidden] { display: none; }"
+        in html
+    )
 
 
 _HEADLESS_BROWSERS = (

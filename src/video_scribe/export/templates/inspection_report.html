@@ -106,7 +106,7 @@ kbd { font: 600 10.5px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--
 .btn-mini { height: 22px; padding: 0 8px; font: 600 11px/1 var(--sans); border-radius: var(--r-sm); border: 1px solid var(--line-2); background: var(--paper); cursor: pointer; color: var(--ink-2); }
 .btn-mini:hover { color: var(--ink); border-color: var(--ink-4); }
 .btn-mini[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
-#syncPill[hidden], #updateBanner[hidden] { display: none; }
+#syncPill[hidden], #stopServeBtn[hidden], #updateBanner[hidden] { display: none; }
 .sync-pill { gap: 6px; padding: 0 10px; font-size: 12px; }
 .sync-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-4); flex: none; }
 .sync-pill.is-synced { border-color: color-mix(in srgb, var(--emerald) 40%, transparent); color: var(--emerald); background: var(--emerald-soft); }
@@ -115,6 +115,10 @@ kbd { font: 600 10.5px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--
 .sync-pill.is-saving .sync-dot { background: var(--amber); }
 .sync-pill.is-error { border-color: color-mix(in srgb, var(--rose) 40%, transparent); color: var(--rose); background: var(--rose-soft); }
 .sync-pill.is-error .sync-dot { background: var(--rose); }
+.sync-pill.is-stopped { border-color: var(--line-2); color: var(--ink-3); background: var(--panel); cursor: default; }
+.sync-pill.is-stopped .sync-dot { background: var(--ink-4); }
+.stop-serve-btn { font-size: 12px; color: var(--ink-2); }
+.stop-serve-btn:hover { border-color: var(--rose); color: var(--rose); background: var(--rose-soft); }
 .update-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   margin: 0 0 16px; padding: 10px 14px; border-radius: var(--r);
@@ -608,6 +612,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       <span class="sync-dot" aria-hidden="true"></span>
       <span id="syncPillLabel">Auto-synced</span>
     </button>
+    <button class="btn stop-serve-btn" id="stopServeBtn" type="button" title="Finish review and stop local sync server" hidden>
+      <span id="stopServeLabel">Done &amp; Stop</span>
+    </button>
     <button class="btn" id="importBtn" type="button" title="Import offline review JSON">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V9M7 14l5-5 5 5M5 4h14"/></svg>
       <span id="importLabel">Import</span>
@@ -939,10 +946,17 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       syncSynced: "已自动同步",
       syncSaving: "同步中…",
       syncError: "同步断开",
+      syncStopped: "服务已关闭",
       syncTitle: "自动实时同步到本地 review.json（点击立即同步）",
+      syncStoppedTitle: "本地同步服务已关闭，当前页面仍可离线阅读",
       syncSavedToast: "已同步至 review.json，可直接通知 Agent 执行修订",
       syncErrorToast: "同步失败，请确认 video-scribe report --serve 仍在运行",
       syncHydrateWarn: "磁盘 review.json 无法读取或与当前任务不匹配，未覆盖本地状态",
+      stopServeLabel: "结束审阅",
+      stopServeTitle: "完成审阅：先保存最新批注，再关闭本地 --serve 服务",
+      stopServeConfirm: "确认完成审阅并关闭本地同步服务？（会先自动保存最新批注，关闭后仍可离线查看报告）",
+      stopServeDoneToast: "已保存批注并关闭本地服务，现在可直接关闭此标签页",
+      stopServeFailToast: "关闭服务失败，服务可能已停止",
       updateReadyRev: "检测到新修订（{rev}），点击刷新查看改动 Diff",
       updateReadyGeneric: "检测到报告已更新，点击刷新查看最新内容",
       updateReload: "立即刷新",
@@ -1111,10 +1125,17 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       syncSynced: "Auto-synced",
       syncSaving: "Syncing…",
       syncError: "Sync offline",
+      syncStopped: "Server stopped",
       syncTitle: "Auto-syncing to local review.json (click to sync now)",
+      syncStoppedTitle: "Local sync server has stopped; you can keep reading offline",
       syncSavedToast: "Synced to review.json — you can now tell your Agent to revise",
       syncErrorToast: "Sync failed; check that video-scribe report --serve is running",
       syncHydrateWarn: "Disk review.json is unreadable or belongs to another job; local state kept",
+      stopServeLabel: "Done & Stop",
+      stopServeTitle: "Finish review: save latest marks and stop local --serve process",
+      stopServeConfirm: "Finish review and stop the local sync server? (Latest marks will be saved first.)",
+      stopServeDoneToast: "Marks saved and local server stopped — you may close this tab",
+      stopServeFailToast: "Could not stop server; it may already be closed",
       updateReadyRev: "New revision ({rev}) ready — click to reload and view Diff",
       updateReadyGeneric: "Report updated on disk — click to reload",
       updateReload: "Reload now",
@@ -1587,12 +1608,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   let review = loadReview();
   let liveConfig = null;
   let liveActive = false;
+  let liveStopped = false;
   let hydrated = false;
   let localEditedBeforeHydration = false;
   let syncState = "synced";
   let syncVersion = 0;
   let syncedVersion = 0;
   let syncTimer = 0;
+  let pollTimer = 0;
   let syncInFlight = false;
   let syncPromise = null;
   let baselineReportMtimeNs = null;
@@ -1623,13 +1646,20 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   function renderLiveChrome() {
     const pill = $("#syncPill"), pillLabel = $("#syncPillLabel");
     if (pill && pillLabel) {
-      pill.hidden = !liveActive;
-      pill.classList.toggle("is-synced", syncState === "synced");
-      pill.classList.toggle("is-saving", syncState === "saving");
-      pill.classList.toggle("is-error", syncState === "error");
-      pill.setAttribute("title", t("syncTitle"));
-      const key = syncState === "saving" ? "syncSaving" : syncState === "error" ? "syncError" : "syncSynced";
+      pill.hidden = !(liveActive || liveStopped);
+      pill.classList.toggle("is-synced", !liveStopped && syncState === "synced");
+      pill.classList.toggle("is-saving", !liveStopped && syncState === "saving");
+      pill.classList.toggle("is-error", !liveStopped && syncState === "error");
+      pill.classList.toggle("is-stopped", liveStopped);
+      pill.setAttribute("title", liveStopped ? t("syncStoppedTitle") : t("syncTitle"));
+      const key = liveStopped ? "syncStopped" : syncState === "saving" ? "syncSaving" : syncState === "error" ? "syncError" : "syncSynced";
       pillLabel.textContent = t(key);
+    }
+    const stopBtn = $("#stopServeBtn"), stopLbl = $("#stopServeLabel");
+    if (stopBtn && stopLbl) {
+      stopBtn.hidden = !liveActive;
+      stopBtn.setAttribute("title", t("stopServeTitle"));
+      stopLbl.textContent = t("stopServeLabel");
     }
     const banner = $("#updateBanner"), txt = $("#updateBannerTxt"), reloadLbl = $("#updateReloadLabel");
     if (banner && txt && reloadLbl) {
@@ -1791,6 +1821,34 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       setSyncState("error");
     }
   }
+  async function stopLiveServer() {
+    if (!liveActive || !liveConfig) return;
+    if (!confirm(t("stopServeConfirm"))) return;
+    const stopBtn = $("#stopServeBtn");
+    if (stopBtn) stopBtn.disabled = true;
+    try {
+      await flushLiveSync({ unload: false, showToast: false });
+      const res = await fetch("/api/shutdown", {
+        method: "POST",
+        headers: { "X-VS-Token": liveConfig.token },
+      });
+      if (!res.ok) {
+        if (stopBtn) stopBtn.disabled = false;
+        toast(t("stopServeFailToast"));
+        return;
+      }
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; }
+      if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
+      liveActive = false;
+      liveStopped = true;
+      updateVisible = false;
+      renderLiveChrome();
+      toast(t("stopServeDoneToast"));
+    } catch {
+      if (stopBtn) stopBtn.disabled = false;
+      toast(t("stopServeFailToast"));
+    }
+  }
   function initLiveSync() {
     liveConfig = parseLiveConfig();
     liveActive = liveConfig !== null;
@@ -1798,7 +1856,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     renderLiveChrome();
     if (!liveActive || !liveConfig) return;
     const pill = $("#syncPill");
-    if (pill) pill.addEventListener("click", () => { flushLiveSync({ unload: false, showToast: true }); });
+    if (pill) pill.addEventListener("click", () => { if (liveActive) flushLiveSync({ unload: false, showToast: true }); });
+    const stopBtn = $("#stopServeBtn");
+    if (stopBtn) stopBtn.addEventListener("click", stopLiveServer);
     const reloadBtn = $("#updateReloadBtn");
     if (reloadBtn) {
       reloadBtn.addEventListener("click", async () => {
@@ -1811,7 +1871,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       if (document.visibilityState === "hidden") flushLiveSync({ unload: true });
     });
     hydrateLiveReview();
-    setInterval(pollLiveStatus, liveConfig.poll_ms);
+    pollTimer = setInterval(pollLiveStatus, liveConfig.poll_ms);
   }
   function saveReview(opts) {
     try { localStorage.setItem(RKEY, JSON.stringify(review)); }
