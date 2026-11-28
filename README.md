@@ -54,7 +54,7 @@ uv run video-scribe report --work-dir work/<job_id> --embed-keyframes --json
 
 报告顶栏还提供 **`导入审阅`**：把离线导出的 review JSON（`1.0` / `1.1`）合并回当前页面，校验 `schema` 与 `job_id`、拒绝 `__proto__` 等原型污染键与未知 `block_id`，单文件上限 16 MB；导入会清空未落盘的批注定时器并立即刷新状态、进度与筛选计数。导入结果可通过 `window.__VIDEO_SCRIBE_IMPORT_REVIEW__(payloadOrJson)` 以编程方式触发（永不抛异常，返回 `{ok, error?, verified, flagged, noted, ignored}`）。
 
-若工作目录存在 `revision_history.json`，报告会为每个最近被修订的块显示青色 **`刚修订` / `Revised`** 徽标、内联修订横幅（原因 + 变更字段）以及仅在确有修订时出现的 `刚修订` 筛选胶囊；块搜索也会命中修订原因与审阅批注。所有修订文本仅通过 `textContent` 写入，不引入任何 XSS 或外部网络请求。
+若工作目录存在 `revision_history.json`，报告会为每个最近被修订的块显示青色 **`刚修订` / `Revised`** 徽标、内联修订横幅（原因 + 变更字段）以及仅在确有修订时出现的 `刚修订` 筛选胶囊；块搜索也会命中修订原因与审阅批注。修订记录现在同时保存**改动前/后字段快照**（仅变更字段、结构化坐标与枚举自动转为 JSON 安全值、单个字符串超 8000 字符截断），横幅据此提供 **`查看改动` / `View Diff`** 折叠面板：多行 `text` / `mermaid_code` 使用带 250 行上限的纯 JS 行级 LCS 差异高亮，`figure_bbox` 等结构化字段以 `修订前 → 修订后` 色块对照；同一块多次修订时显示 `×N` 计数，展开状态在 `中 / EN` 切换后保持。左侧栏在确有修订时新增**修订历史**折叠抽屉（按最新优先列出 `revision_id`、时间、补丁/VLM 来源与逐条 entry，删除项标注 `已删除` 并提供快照预览，更新项点击可跳转到对应块并自动展开差异），无修订的报告保持原有布局不变。所有修订文本仅通过 `textContent` 写入，不引入任何 XSS 或外部网络请求；旧版无快照的 `revision_history.json` 仍可正常加载，而 `job_id` 与文档不一致的历史会在任何资产/文档写入前直接报错。
 
 
 图表块支持 **100% 离线 Mermaid 渲染 + 原图裁剪旁路对照**：内置 MIT `mermaid@11.17.2` 运行时随报告复制到 `report_vendor/mermaid.min.js`（不内联进 HTML，`--embed-keyframes` 下同样保持外置），图表卡片提供 `并排对照 / 原图 / Mermaid / 源码` 四档视图（缺裁剪图时自动降级为 `Mermaid / 源码` 两档），渲染出的 SVG 经 `DOMParser` 白名单净化后挂载（严格禁用 `innerHTML`，剔除脚本类节点与 `on*`/`javascript:` 属性），点击可放大；切换明暗主题会自动重绘全部图表，运行库缺失时页面优雅降级为琥珀色提示并保留原图与源码。

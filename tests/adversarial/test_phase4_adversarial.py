@@ -18,10 +18,15 @@ from video_scribe.cli import app
 from video_scribe.export.report import build_report_payload
 from video_scribe.pipeline import PipelineError, VideoScribePipeline
 from video_scribe.revision import (
+    REVISION_HISTORY_SCHEMA,
     BlockPatch,
     RevisionCache,
     RevisionError,
+    RevisionHistory,
+    RevisionHistoryEntry,
+    RevisionRecord,
     cache_key,
+    save_revision_history,
 )
 from video_scribe.schemas.document_ir import (
     BlockType,
@@ -341,6 +346,97 @@ def test_corrupt_history_fails_before_any_partial_write(tmp_path: Path) -> None:
     assert {block.block_id: block.text for block in document.blocks}["b2"] == (
         "Body text from the recording"
     )
+
+
+def test_foreign_history_job_id_fails_before_any_write(tmp_path: Path) -> None:
+    work_root, work, _ = _make_job(tmp_path, history=False)
+    document_before = (work / "merged_document.json").read_bytes()
+    asset_before = (work / "assets" / "fig_001.png").read_bytes()
+    foreign = {
+        "schema": REVISION_HISTORY_SCHEMA,
+        "job_id": "job_other",
+        "revisions": [],
+    }
+    history_path = work / "revision_history.json"
+    history_text = json.dumps(foreign)
+    history_path.write_text(history_text, encoding="utf-8")
+    patch = {
+        "schema": "video-scribe-revision-patch/1.0",
+        "job_id": JOB_ID,
+        "edits": [
+            {"block_id": "b2", "fields": {"text": "Should not persist"}},
+            {
+                "block_id": "b3",
+                "fields": {"figure_bbox": {"x1": 0.1, "y1": 0.1, "x2": 0.6, "y2": 0.6}},
+            },
+        ],
+    }
+    patch_path = tmp_path / "patch.json"
+    patch_path.write_text(json.dumps(patch), encoding="utf-8")
+    pipeline = VideoScribePipeline(work_root=work_root)
+    with pytest.raises(RevisionError, match="belongs to job"):
+        pipeline.apply_revision_patch(
+            patch_path, JOB_ID, work_dir=work, run_export=False, generate_report=False
+        )
+    assert (work / "merged_document.json").read_bytes() == document_before
+    assert (work / "assets" / "fig_001.png").read_bytes() == asset_before
+    assert sorted(path.name for path in (work / "assets").iterdir()) == ["fig_001.png"]
+    assert history_path.read_text(encoding="utf-8") == history_text
+
+
+def test_applied_revision_records_field_snapshots(tmp_path: Path) -> None:
+    _, work, _ = _make_job(tmp_path)
+    history = json.loads((work / "revision_history.json").read_text(encoding="utf-8"))
+    entries = {entry["block_id"]: entry for entry in history["revisions"][0]["entries"]}
+    assert entries["b2"]["before"] == {"text": "Body text from the recording"}
+    assert entries["b2"]["after"] == {"text": "Body text, revised"}
+    assert entries["b3"]["before"] == {"figure_bbox": None}
+    assert entries["b3"]["after"] == {"figure_bbox": {"x1": 0.1, "y1": 0.1, "x2": 0.7, "y2": 0.9}}
+
+    payload = _report_payload(
+        VideoScribePipeline(work_root=tmp_path / "work").generate_report(JOB_ID, work_dir=work).path
+    )
+    revisions = {block["block_id"]: block["revision"] for block in payload["blocks"]}
+    assert revisions["b2"]["before"] == {"text": "Body text from the recording"}
+    assert revisions["b2"]["after"] == {"text": "Body text, revised"}
+    assert revisions["b2"]["history_count"] == 1
+    assert revisions["b2"]["source"] == "patch"
+    assert payload["revisions"][0]["entries"][1]["before"] == {"text": "Body text from the recording"}
+
+
+def test_report_renders_legacy_history_without_snapshots(tmp_path: Path) -> None:
+    work_root, work, _ = _make_job(tmp_path, history=False)
+    legacy = {
+        "schema": REVISION_HISTORY_SCHEMA,
+        "job_id": JOB_ID,
+        "revisions": [
+            {
+                "revision_id": "rev_0001",
+                "applied_at": "2026-01-01T00:00:00+00:00",
+                "source": "patch",
+                "review_path": None,
+                "entries": [
+                    {
+                        "block_id": "b2",
+                        "action": "update",
+                        "changed_fields": ["text"],
+                        "reason": "legacy",
+                    }
+                ],
+            }
+        ],
+    }
+    (work / "revision_history.json").write_text(json.dumps(legacy), encoding="utf-8")
+    artifact = VideoScribePipeline(work_root=work_root).generate_report(JOB_ID, work_dir=work)
+    assert artifact.path.is_file()
+    assert not any("revision history" in warning for warning in artifact.warnings)
+    payload = _report_payload(artifact.path)
+    revisions = {block["block_id"]: block["revision"] for block in payload["blocks"]}
+    assert revisions["b2"]["before"] == {}
+    assert revisions["b2"]["after"] == {}
+    assert revisions["b2"]["history_count"] == 1
+    assert revisions["b2"]["source"] == "patch"
+    assert payload["revisions"][0]["entries"][0]["before"] == {}
 
 
 def test_apply_infers_job_from_review_and_refuses_foreign_assets(tmp_path: Path) -> None:
@@ -688,6 +784,84 @@ def _build_report(tmp_path: Path) -> Path:
     return artifact.path
 
 
+def _build_revision_diff_report(tmp_path: Path) -> Path:
+    work_root, work, _ = _make_job(tmp_path, history=False)
+    short_before = "# Guide\nkeep alpha\nkeep beta\nold line\ntail shared"
+    short_after = "# Guide\nkeep alpha\nkeep beta\nnew line\ntail shared"
+    long_before = "\n".join(f"before line {i}" for i in range(300))
+    long_after = "\n".join(
+        [f"after line {i}" for i in range(298)]
+        + ['<script>alert(1)</script>', '<img src=x onerror="window.__xss=2">']
+    )
+    hostile_reason = 'repaired <img src=x onerror="window.__xss=3"> text'
+    history = RevisionHistory(
+        schema=REVISION_HISTORY_SCHEMA,
+        job_id=JOB_ID,
+        revisions=[
+            RevisionRecord(
+                revision_id="rev_0001",
+                applied_at="2026-02-01T10:00:00+00:00",
+                source="patch",
+                entries=[
+                    RevisionHistoryEntry(
+                        block_id="b1",
+                        action="update",
+                        changed_fields=["text"],
+                        reason="merge fix",
+                        before={"text": short_before},
+                        after={"text": short_after},
+                    ),
+                    RevisionHistoryEntry(
+                        block_id="b2",
+                        action="update",
+                        changed_fields=["text"],
+                        reason=hostile_reason,
+                        before={"text": "Body text from the recording"},
+                        after={"text": "Body text, revised"},
+                    ),
+                    RevisionHistoryEntry(
+                        block_id="b3",
+                        action="update",
+                        changed_fields=["figure_bbox"],
+                        reason="crop",
+                        before={"figure_bbox": {"x1": 0.2, "y1": 0.2, "x2": 0.8, "y2": 0.8}},
+                        after={"figure_bbox": {"x1": 0.1, "y1": 0.1, "x2": 0.7, "y2": 0.9}},
+                    ),
+                ],
+            ),
+            RevisionRecord(
+                revision_id="rev_0002",
+                applied_at="2026-02-02T10:00:00+00:00",
+                source="vlm",
+                entries=[
+                    RevisionHistoryEntry(
+                        block_id="b2",
+                        action="update",
+                        changed_fields=["text"],
+                        reason="vlm rewrite",
+                        before={"text": long_before},
+                        after={"text": long_after},
+                    ),
+                    RevisionHistoryEntry(
+                        block_id="b9",
+                        action="delete",
+                        changed_fields=[],
+                        reason='deleted <img src=x onerror="window.__xss=4">',
+                        before={
+                            "block_type": "paragraph",
+                            "text": 'Deleted hostile <img src=x onerror="window.__xss=4">',
+                        },
+                        after={},
+                    ),
+                ],
+            ),
+        ],
+    )
+    save_revision_history(work, history)
+    pipeline = VideoScribePipeline(work_root=work_root)
+    return pipeline.generate_report(JOB_ID, work_dir=work).path
+
+
 _JS_CHECKS = r"""
 (() => {
   "use strict";
@@ -841,3 +1015,174 @@ def test_report_has_no_external_requests_or_unsafe_html(tmp_path: Path) -> None:
     assert "eval(" not in text
     assert "<img src=x onerror" not in text
     assert "16 * 1024 * 1024" in text
+    assert 'data-act="toggle-diff"' in text
+    assert 'id="revDrawer"' in text
+    assert "computeLineDiff" in text
+
+
+_JS_REVISION_CHECKS = r"""
+(() => {
+  "use strict";
+  const results = [];
+  const check = (name, cond, detail) => results.push({ name, ok: !!cond, detail: detail == null ? "" : String(detail) });
+  const q = (sel) => document.querySelector(sel);
+
+  const drawer = q("#revDrawer");
+  check("rev-drawer-visible", !!drawer && drawer.hidden === false);
+  check("rev-drawer-title", /修订历史/.test(q("#revDrawerTitle").textContent), q("#revDrawerTitle").textContent);
+  const recs = [...document.querySelectorAll("#revList > .rev-rec")];
+  check("rev-drawer-records", recs.length === 2, String(recs.length));
+  check("rev-drawer-newest-first", !!recs[0] && recs[0].querySelector(".rev-rec-id").textContent === "rev_0002",
+    recs[0] && recs[0].querySelector(".rev-rec-id").textContent);
+  check("rev-drawer-source-badges", !!recs[0] && recs[0].querySelector(".badge").textContent === "VLM" &&
+    !!recs[1] && recs[1].querySelector(".badge").textContent === "补丁");
+
+  const del = q("#revList .rev-entry.is-delete");
+  check("rev-delete-badge", !!del && del.querySelector(".badge.rev-del").textContent === "已删除");
+  check("rev-delete-excerpt", !!del && del.querySelector(".rev-entry-before").textContent.includes("Deleted hostile"));
+  check("rev-drawer-inert", q("#revList script") === null && q("#revList img") === null && window.__xss === undefined);
+
+  const b2 = q("#b-b2");
+  const countBadge = b2.querySelector(".rev-banner .badge.rev-count");
+  check("rev-count-badge", !!countBadge && countBadge.textContent.includes("2"), countBadge && countBadge.textContent);
+  check("rev-b3-single-count", q("#b-b3 .rev-banner .badge.rev-count") === null);
+  check("rev-reason-inert", b2.querySelector(".rev-banner script") === null && window.__xss === undefined);
+
+  /* P1-1: a normal (<=250 line) LCS diff must yield is-eq / is-del / is-add lines. */
+  const b1 = q("#b-b1");
+  const toggle1 = b1 && b1.querySelector('[data-act="toggle-diff"]');
+  check("rev-lcs-toggle", !!toggle1 && toggle1.getAttribute("aria-expanded") === "false");
+  if (toggle1) toggle1.click();
+  const diff1 = b1 && b1.querySelector(".rev-diff");
+  const eqTexts = diff1 ? [...diff1.querySelectorAll(".diff-line.is-eq .diff-txt")].map((el) => el.textContent) : [];
+  const delTexts = diff1 ? [...diff1.querySelectorAll(".diff-line.is-del .diff-txt")].map((el) => el.textContent) : [];
+  const addTexts = diff1 ? [...diff1.querySelectorAll(".diff-line.is-add .diff-txt")].map((el) => el.textContent) : [];
+  check("rev-lcs-expanded", !!diff1 && diff1.hidden === false);
+  check("rev-lcs-eq", eqTexts.includes("keep alpha") && eqTexts.includes("tail shared"), eqTexts.join(" | "));
+  check("rev-lcs-del", delTexts.includes("old line"), delTexts.join(" | "));
+  check("rev-lcs-add", addTexts.includes("new line"), addTexts.join(" | "));
+  check("rev-lcs-small", eqTexts.length >= 3 && delTexts.length === 1 && addTexts.length === 1,
+    eqTexts.length + "/" + delTexts.length + "/" + addTexts.length);
+
+  const toggle = b2.querySelector('[data-act="toggle-diff"]');
+  const diff = b2.querySelector(".rev-diff");
+  check("rev-toggle-visible", !!toggle && toggle.textContent.trim() === "查看改动" && toggle.getAttribute("aria-expanded") === "false");
+  check("rev-diff-collapsed", !!diff && diff.hidden === true);
+  if (toggle) toggle.click();
+  check("rev-diff-expanded", !!diff && diff.hidden === false && toggle.getAttribute("aria-expanded") === "true" &&
+    toggle.textContent.trim() === "收起改动");
+  const delLines = b2.querySelectorAll(".rev-diff .diff-line.is-del").length;
+  const addLines = b2.querySelectorAll(".rev-diff .diff-line.is-add").length;
+  check("rev-diff-bounded-fallback", delLines === 300 && addLines === 300, delLines + "/" + addLines);
+  check("rev-diff-inert", b2.querySelector(".rev-diff script") === null && b2.querySelector(".rev-diff img") === null &&
+    window.__xss === undefined);
+  check("rev-diff-literal", b2.querySelector(".rev-diff").textContent.includes("<scr" + "ipt>alert(1)</scr" + "ipt>"));
+
+  const b3 = q("#b-b3");
+  const toggle3 = b3.querySelector('[data-act="toggle-diff"]');
+  check("rev-bbox-toggle", !!toggle3);
+  if (toggle3) toggle3.click();
+  const diff3 = b3.querySelector(".rev-diff");
+  const beforeChip = diff3 && diff3.querySelector(".rev-chip.is-before");
+  const afterChip = diff3 && diff3.querySelector(".rev-chip.is-after");
+  check("rev-bbox-before", !!beforeChip && /x1: 0\.20/.test(beforeChip.textContent), beforeChip && beforeChip.textContent);
+  check("rev-bbox-after", !!afterChip && /x1: 0\.10/.test(afterChip.textContent), afterChip && afterChip.textContent);
+  check("rev-bbox-arrow", !!diff3 && diff3.querySelector(".rev-arrow").textContent === "→");
+
+  /* P1-2: make the target genuinely collapsed before testing the drawer jump. */
+  if (toggle3) toggle3.click();
+  check("rev-bbox-collapsed-first", !!diff3 && diff3.hidden === true &&
+    toggle3.getAttribute("aria-expanded") === "false");
+  const flaggedFilter = q('[data-filter="flagged"]');
+  check("rev-filter-pill", !!flaggedFilter);
+  if (flaggedFilter) flaggedFilter.click();
+  check("rev-drawer-jump-filter-active", q("#b-b3").hidden === true);
+
+  const b3Btn = [...document.querySelectorAll("#revList [data-rev-target]")]
+    .find((el) => el.dataset.revTarget === "b3");
+  check("rev-drawer-update-entry", !!b3Btn);
+  if (b3Btn) b3Btn.click();
+  check("rev-drawer-jump", q("#b-b3").classList.contains("is-active") && q("#b-b3").hidden === false);
+  check("rev-drawer-jump-clears-filter", q("#b-b3").hidden === false);
+  check("rev-drawer-auto-expand", b3.querySelector(".rev-diff").hidden === false &&
+    b3.querySelector('[data-act="toggle-diff"]').getAttribute("aria-expanded") === "true");
+
+  q("#langBtn").click();
+  const b2en = q("#b-b2"), b3en = q("#b-b3");
+  check("rev-lang-preserves-b2", b2en.querySelector(".rev-diff").hidden === false &&
+    b2en.querySelector('[data-act="toggle-diff"]').textContent.trim() === "Hide Diff");
+  check("rev-lang-preserves-b3", b3en.querySelector(".rev-diff").hidden === false);
+  check("rev-lang-diff-field", b2en.querySelector(".rev-diff .rev-diff-f").textContent.trim() === "text");
+  check("rev-lang-drawer", /Revision History/.test(q("#revDrawerTitle").textContent) &&
+    /Deleted/.test(q("#revList .badge.rev-del").textContent), q("#revDrawerTitle").textContent);
+
+  const out = document.createElement("pre");
+  out.id = "vs-results";
+  out.textContent = JSON.stringify(results);
+  document.body.appendChild(out);
+})();
+"""
+
+
+@pytest.mark.skipif(_headless_browser() is None, reason="no headless Chromium/Edge available")
+def test_report_revision_diff_and_drawer_dom(tmp_path: Path) -> None:
+    report = _build_revision_diff_report(tmp_path)
+    results = _run_headless(report, _JS_REVISION_CHECKS, tmp_path)
+    failures = [entry for entry in results if not entry["ok"]]
+    assert not failures, failures
+    assert {
+        "rev-drawer-visible",
+        "rev-drawer-records",
+        "rev-drawer-newest-first",
+        "rev-delete-badge",
+        "rev-delete-excerpt",
+        "rev-drawer-inert",
+        "rev-count-badge",
+        "rev-toggle-visible",
+        "rev-diff-expanded",
+        "rev-diff-bounded-fallback",
+        "rev-diff-inert",
+        "rev-diff-literal",
+        "rev-lcs-toggle",
+        "rev-lcs-expanded",
+        "rev-lcs-eq",
+        "rev-lcs-del",
+        "rev-lcs-add",
+        "rev-lcs-small",
+        "rev-bbox-before",
+        "rev-bbox-after",
+        "rev-bbox-collapsed-first",
+        "rev-drawer-jump-filter-active",
+        "rev-drawer-jump",
+        "rev-drawer-jump-clears-filter",
+        "rev-drawer-auto-expand",
+        "rev-lang-preserves-b2",
+        "rev-lang-preserves-b3",
+        "rev-lang-drawer",
+    } <= {entry["name"] for entry in results}
+
+
+_UNREVISED_JS = r"""
+(() => {
+  "use strict";
+  const results = [];
+  const check = (name, cond) => results.push({ name, ok: !!cond, detail: "" });
+  check("rev-drawer-hidden", document.querySelector("#revDrawer").hidden === true);
+  check("rev-drawer-empty", document.querySelector("#revList").children.length === 0);
+  check("rev-no-banner", document.querySelector(".rev-banner") === null);
+  const out = document.createElement("pre");
+  out.id = "vs-results";
+  out.textContent = JSON.stringify(results);
+  document.body.appendChild(out);
+})();
+"""
+
+
+@pytest.mark.skipif(_headless_browser() is None, reason="no headless Chromium/Edge available")
+def test_unrevised_report_hides_revision_drawer(tmp_path: Path) -> None:
+    work_root, work, _ = _make_job(tmp_path, history=False)
+    report = VideoScribePipeline(work_root=work_root).generate_report(JOB_ID, work_dir=work).path
+    results = _run_headless(report, _UNREVISED_JS, tmp_path)
+    failures = [entry for entry in results if not entry["ok"]]
+    assert not failures, failures
+    assert {entry["name"] for entry in results} == {"rev-drawer-hidden", "rev-drawer-empty", "rev-no-banner"}

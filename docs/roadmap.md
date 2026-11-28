@@ -10,14 +10,13 @@
 - **Phase 1**：核心流水线 MVP — FFmpeg O(1) 内存流式扫描、自动 ROI/光标去噪、FFT 相位相关滚动追踪、翻页稳定帧检测、异步微批次 VLM 识别、SQLite 原子断点续传、三级去重拼接、Markdown + Pandoc/python-docx 导出。
 - **Phase 2**：离线两段式工作流（`scan` / `import-batches`）、合成录屏基准测试（`benchmark`）、防抖/去重/路径安全加固。
 - **Phase 3 – 3.3**：100% 离线可交互 HTML 抽检报告（`report`）— 左右联动与接缝定位、原生中文 UI 与即时 `中/EN` 切换、离线 Mermaid 11 渲染与原图/Mermaid 四档并排对照、块级修订批注与 `video-scribe-review/1.1` 导出。
+- **Phase 4 – 4.1（提案 A）**：审阅回修闭环 — `video-scribe revise`（`--plan-only` / `--apply-patch` / `--vlm` 断点缓存 + 一键级联重导出）、离线报告审阅 JSON 导入、“刚修订”高亮筛选、**块内修订前后 Diff 对比视图**与**左侧修订历史时间轴面板**。
 
 ---
 
 ## 进行中（Active）
 
-### Phase 4（提案 A）：审阅回修闭环 — `video-scribe revise` + 报告导入/修订复核
-- 架构与接口契约见：[docs/architecture/03-revision-loop-contract.md](architecture/03-revision-loop-contract.md)
-- 目标：打通 `审阅 JSON → 修订计划 / 原子打补丁 / 可选局部 VLM 返工 → 一键级联重导出 (md/docx/json/report) → 报告导入历史审阅 &“刚修订”高亮复核` 的端到端闭环。
+> 当前无进行中的新阶段；Phase 4.1 收尾后按需从下方待办提案立项。
 
 ---
 

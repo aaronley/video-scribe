@@ -822,3 +822,126 @@ def test_reviser_wraps_malformed_responses(body: object, needle: str) -> None:
     with pytest.raises(RevisionError, match=needle):
         reviser(_revision_request())
 
+
+# ------------------------------------------------- revision field snapshots (4.1)
+def test_outcome_snapshots_only_changed_update_fields(tmp_path: Path) -> None:
+    document = _document(_block("b1", text="Old body"), _block("b2", text="Keep"))
+    outcome = apply_patch_to_document(
+        document,
+        _patch({"block_id": "b1", "fields": {"text": "New body"}, "reason": "fix"}),
+        work_dir=tmp_path,
+    )
+    assert outcome.before_snapshots == {"b1": {"text": "Old body"}}
+    assert outcome.after_snapshots == {"b1": {"text": "New body"}}
+
+
+def test_outcome_snapshots_structured_figure_fields(tmp_path: Path) -> None:
+    frame = _keyframe(tmp_path, 1)
+    document = _document(
+        _block(
+            "b1",
+            BlockType.FIGURE,
+            figure_type=FigureType.DIAGRAM,
+            figure_frame_id=frame.frame_id,
+            figure_bbox={"x1": 0.2, "y1": 0.2, "x2": 0.8, "y2": 0.8},
+            provenance=ProvenanceRef(frame_ids=[frame.frame_id]),
+        )
+    )
+    outcome = apply_patch_to_document(
+        document,
+        _patch(
+            {
+                "block_id": "b1",
+                "fields": {"figure_bbox": {"x1": 0.1, "y1": 0.1, "x2": 0.7, "y2": 0.9}},
+            }
+        ),
+        work_dir=tmp_path,
+        keyframes=[frame],
+    )
+    assert outcome.before_snapshots["b1"]["figure_bbox"]["x1"] == 0.2
+    assert outcome.after_snapshots["b1"]["figure_bbox"]["x1"] == 0.1
+    assert set(outcome.after_snapshots["b1"]["figure_bbox"]) == {"x1", "y1", "x2", "y2"}
+
+
+def test_outcome_delete_snapshot_uses_compact_summary(tmp_path: Path) -> None:
+    document = _document(
+        _block(
+            "b1",
+            text="Gone body",
+            provenance=ProvenanceRef(frame_ids=["kf_00001"], batch_id="batch_0001"),
+        )
+    )
+    outcome = apply_patch_to_document(
+        document, _patch({"block_id": "b1", "action": "delete"}), work_dir=tmp_path
+    )
+    assert outcome.before_snapshots == {
+        "b1": {
+            "block_type": "paragraph",
+            "text": "Gone body",
+            "batch_id": "batch_0001",
+            "frame_ids": ["kf_00001"],
+        }
+    }
+    assert outcome.after_snapshots == {"b1": {}}
+
+
+def test_snapshot_truncates_oversized_strings(tmp_path: Path) -> None:
+    oversized = "A" * 9000
+    document = _document(_block("b1", text="short"))
+    outcome = apply_patch_to_document(
+        document,
+        _patch({"block_id": "b1", "fields": {"text": oversized}}),
+        work_dir=tmp_path,
+    )
+    snapshot = outcome.after_snapshots["b1"]["text"]
+    assert len(snapshot) <= 8000
+    assert snapshot.endswith("…[truncated]")
+
+
+def test_record_revision_persists_before_after_snapshots(tmp_path: Path) -> None:
+    history = RevisionHistory(schema=REVISION_HISTORY_SCHEMA, job_id="job_test")
+    history = record_revision(
+        history,
+        job_id="job_test",
+        source="patch",
+        review_path=None,
+        entries=[RevisionHistoryEntry(block_id="b1", action="update", changed_fields=["text"])],
+        before_snapshots={"b1": {"text": "old"}},
+        after_snapshots={"b1": {"text": "new"}},
+    )
+    save_revision_history(tmp_path, history)
+    loaded = load_revision_history(tmp_path)
+    assert loaded is not None
+    entry = loaded.revisions[0].entries[0]
+    assert entry.before == {"text": "old"}
+    assert entry.after == {"text": "new"}
+
+
+def test_legacy_history_without_snapshots_loads_with_empty_defaults(tmp_path: Path) -> None:
+    payload = {
+        "schema": REVISION_HISTORY_SCHEMA,
+        "job_id": "job_test",
+        "revisions": [
+            {
+                "revision_id": "rev_0001",
+                "applied_at": "2026-01-01T00:00:00+00:00",
+                "source": "patch",
+                "review_path": None,
+                "entries": [
+                    {
+                        "block_id": "b1",
+                        "action": "update",
+                        "changed_fields": ["text"],
+                        "reason": "legacy",
+                    }
+                ],
+            }
+        ],
+    }
+    (tmp_path / "revision_history.json").write_text(json.dumps(payload), encoding="utf-8")
+    loaded = load_revision_history(tmp_path)
+    assert loaded is not None
+    entry = loaded.revisions[0].entries[0]
+    assert entry.before == {}
+    assert entry.after == {}
+

@@ -201,12 +201,48 @@ body.resizing { cursor: col-resize; user-select: none; }
 .tr-content_change, .tr-scroll_settle { --k: var(--amber); }
 .badge.rev { --k: var(--teal); }
 .rev-banner {
-  display: flex; align-items: flex-start; gap: 8px; margin: 0 0 10px; padding: 7px 10px;
+  display: flex; flex-direction: column; align-items: stretch; gap: 6px; margin: 0 0 10px; padding: 7px 10px;
   border-radius: var(--r-sm); border: 1px solid color-mix(in srgb, var(--teal) 34%, transparent);
   background: color-mix(in srgb, var(--teal) 9%, transparent); color: var(--ink-2); font-size: 11.5px;
 }
 .rev-banner b { flex: none; color: var(--teal); font: 650 10.5px/1.6 var(--mono); letter-spacing: .02em; }
 .rev-banner .rev-fields { font: 10.5px/1.6 var(--mono); color: var(--ink-3); }
+.rev-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.rev-reason { color: var(--ink-2); overflow-wrap: anywhere; }
+.badge.rev-count { --k: var(--teal); }
+.rev-toggle {
+  align-self: flex-start; border: 1px solid color-mix(in srgb, var(--teal) 40%, transparent);
+  border-radius: 6px; padding: 2px 8px; background: color-mix(in srgb, var(--teal) 10%, transparent);
+  color: var(--teal); font: 650 10.5px var(--sans); cursor: pointer;
+}
+.rev-toggle:hover { background: color-mix(in srgb, var(--teal) 18%, transparent); }
+.rev-toggle:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+.rev-diff { margin-top: 2px; border-top: 1px dashed color-mix(in srgb, var(--teal) 32%, transparent); padding-top: 6px; }
+.rev-diff[hidden], details.drawer[hidden] { display: none; }
+.rev-diff-row { padding: 3px 0 5px; }
+.rev-diff-f { font: 650 9.5px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 3px; }
+.rev-diff-lines { background: var(--sunk); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 8px; max-height: 280px; overflow: auto; }
+.diff-line { display: flex; gap: 6px; font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 3px; }
+.diff-sig { flex: none; width: 10px; user-select: none; color: var(--ink-3); }
+.diff-line.is-del { color: var(--rose); background: color-mix(in srgb, var(--rose) 10%, transparent); }
+.diff-line.is-add { color: var(--emerald); background: color-mix(in srgb, var(--emerald) 10%, transparent); }
+.diff-line.is-eq { color: var(--ink-2); }
+.diff-txt { white-space: pre-wrap; overflow-wrap: anywhere; }
+.rev-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.rev-chip {
+  display: inline-flex; gap: 6px; align-items: baseline; padding: 3px 8px; border-radius: 6px;
+  font: 10.5px/1.5 var(--mono); max-width: 100%; overflow-wrap: anywhere;
+}
+.rev-chip em { font-style: normal; font-size: 9px; letter-spacing: .04em; text-transform: uppercase; opacity: .78; }
+.rev-chip.is-before { color: var(--ink); background: var(--rose-soft); border: 1px solid color-mix(in srgb, var(--rose) 30%, transparent); }
+.rev-chip.is-after { color: var(--ink); background: var(--emerald-soft); border: 1px solid color-mix(in srgb, var(--emerald) 30%, transparent); }
+.rev-arrow { color: var(--ink-3); font: 600 12px var(--mono); }
+[data-theme="dark"] .rev-diff-lines { background: color-mix(in srgb, var(--teal) 6%, var(--sunk)); }
+[data-theme="dark"] .rev-chip.is-before { background: color-mix(in srgb, var(--rose) 18%, transparent); }
+[data-theme="dark"] .rev-chip.is-after { background: color-mix(in srgb, var(--emerald) 18%, transparent); }
+[data-theme="dark"] .diff-line.is-del { background: color-mix(in srgb, var(--rose) 16%, transparent); }
+[data-theme="dark"] .diff-line.is-add { background: color-mix(in srgb, var(--emerald) 16%, transparent); }
+
 
 /* ---------- Timeline + filmstrip ---------- */
 .timeline { position: relative; height: 30px; margin: 10px 14px 4px; }
@@ -267,6 +303,30 @@ details.drawer[open] > summary .chev { transform: rotate(90deg); }
 .warn-list li:not(.empty-note) { display: flex; gap: 8px; padding: 8px; margin: 2px 0; border-radius: var(--r); background: var(--rose-soft); color: var(--ink); font-size: 12px; line-height: 1.45; }
 .warn-list li:not(.empty-note)::before { content: "!"; flex: none; width: 16px; height: 16px; border-radius: 50%; background: var(--rose); color: #fff; font: 800 11px/16px var(--sans); text-align: center; }
 .empty-note { padding: 8px; color: var(--ink-3); font-size: 12px; }
+
+/* ---------- Revision history drawer ---------- */
+.rev-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.rev-drawer { margin-top: 10px; }
+[data-theme="dark"] .rev-drawer { border-color: color-mix(in srgb, var(--teal) 18%, var(--line)); }
+.rev-rec { padding: 6px; border: 1px solid var(--line); border-radius: var(--r); background: var(--paper); }
+.rev-rec-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 2px 4px 6px; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+.rev-rec-id { font: 650 11px var(--mono); color: var(--ink); }
+.rev-rec-time { font: 10px var(--mono); color: var(--ink-3); }
+.rev-entry { margin: 2px 0; padding: 5px 6px; border-radius: var(--r-sm); }
+.rev-entry-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.rev-entry.is-delete { background: color-mix(in srgb, var(--rose) 8%, transparent); }
+.rev-entry-btn {
+  width: 100%; display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; border: 0; padding: 0;
+  background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.rev-entry-btn:hover .rev-block-id { color: var(--primary); text-decoration: underline; }
+.rev-block-id { font: 650 10.5px var(--mono); color: var(--ink); }
+.rev-entry-fields { font: 10.5px var(--mono); color: var(--teal); overflow-wrap: anywhere; }
+.rev-entry-note { flex-basis: 100%; font-size: 11px; color: var(--ink-2); overflow-wrap: anywhere; }
+.rev-entry-before { margin-top: 3px; font: 10.5px/1.5 var(--mono); color: var(--ink-3); overflow-wrap: anywhere; }
+.badge.rev-del { --k: var(--rose); }
+.badge.src-patch { --k: var(--primary); }
+.badge.src-vlm { --k: var(--violet); }
 
 /* ---------- Document pane ---------- */
 .doc-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 14px; margin-bottom: 18px; border-bottom: 1px solid var(--line); }
@@ -580,6 +640,16 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
         <ul class="seam-list" id="seamList"></ul>
       </div>
     </details>
+
+    <details class="card drawer rev-drawer" id="revDrawer" hidden open>
+      <summary class="card-h">
+        <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg>
+        <h2 id="revDrawerTitle">Revision History</h2>
+      </summary>
+      <div class="drawer-body">
+        <ol class="rev-list" id="revList"></ol>
+      </div>
+    </details>
   </section>
 
   <div class="split" id="split" role="separator" aria-orientation="vertical" aria-label="Resize panes" tabindex="0"></div>
@@ -773,6 +843,20 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       seamKind: { healed_split: "断裂缝合", exact_dedup: "精确去重", fuzzy_dedup: "模糊去重", llm_arbitrated: "模型仲裁", no_overlap: "无重叠" },
       kpi: { duration: "时长", keyframes: "关键帧", blocks: "块", deduped: "去重", healed: "缝合", seams: "接缝", risks: "风险", warnings: "告警" },
       filter: { all: "全部", risk: "风险与接缝", figures: "图表", tablecode: "表格与代码", footnotes: "脚注", flagged: "已标问题", unreviewed: "待核对", revised: "刚修订" },
+      viewDiff: "查看改动",
+      hideDiff: "收起改动",
+      revBadge: "×{n}",
+      revisionsTitle: "修订历史 ({m} 次 · {n} 项)",
+      revisionsTitleOne: "修订历史 ({m} 次 · {n} 项)",
+      deleted: "已删除",
+      srcPatch: "补丁",
+      srcVlm: "VLM",
+      beforeLabel: "修订前",
+      afterLabel: "修订后",
+      field: { text: "正文", mermaid_code: "Mermaid 源码", figure_bbox: "图表坐标", figure_frame_id: "图表帧",
+        figure_asset_path: "图表文件", heading_level: "标题级别", table_headers: "表头", table_rows: "表格行",
+        code_language: "代码语言", block_type: "块类型", figure_type: "图表类型", figure_caption: "图表说明",
+        reason: "原因", review_note: "批注" },
     },
     en: {
       titleSuffix: "Video-Scribe Inspection",
@@ -913,6 +997,20 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       seamKind: { healed_split: "healed_split", exact_dedup: "exact_dedup", fuzzy_dedup: "fuzzy_dedup", llm_arbitrated: "llm_arbitrated", no_overlap: "no_overlap" },
       kpi: { duration: "duration", keyframes: "keyframes", blocks: "blocks", deduped: "deduped", healed: "healed", seams: "seams", risks: "risks", warnings: "warnings" },
       filter: { all: "All", risk: "Risk & Seams", figures: "Figures", tablecode: "Tables & Code", footnotes: "Footnotes", flagged: "Flagged", unreviewed: "Unreviewed", revised: "Revised" },
+      viewDiff: "View Diff",
+      hideDiff: "Hide Diff",
+      revBadge: "×{n}",
+      revisionsTitle: "Revision History ({m} · {n} items)",
+      revisionsTitleOne: "Revision History ({m} · {n} item)",
+      deleted: "Deleted",
+      srcPatch: "Patch",
+      srcVlm: "VLM",
+      beforeLabel: "Before",
+      afterLabel: "After",
+      field: { text: "text", mermaid_code: "mermaid code", figure_bbox: "figure bbox", figure_frame_id: "figure frame",
+        figure_asset_path: "figure asset", heading_level: "heading level", table_headers: "table headers", table_rows: "table rows",
+        code_language: "code language", block_type: "block type", figure_type: "figure type", figure_caption: "figure caption",
+        reason: "reason", review_note: "review note" },
     },
   };
   let lang = "zh";
@@ -1330,6 +1428,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   const BL = (Array.isArray(D.blocks) ? D.blocks.slice() : []).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   const SEAMS = Array.isArray(D.seams) ? D.seams : [];
   const WARN = Array.isArray(D.warnings) ? D.warnings.filter(Boolean) : [];
+  const REVS = Array.isArray(D.revisions) ? D.revisions.slice() : [];
   const jobId = String(job.job_id || "unknown_job");
   const [resW, resH] = String(job.resolution || "1920x1080").split("x").map(Number);
 
@@ -1389,6 +1488,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   let filter = "all", query = "", visible = [], activeBlockId = null, activeFrameId = null, roiOn = true;
   const blockEls = new Map(), frameEls = new Map(), tickEls = new Map(), seamEls = new Map(), anchorSeamEls = new Map();
   const haystack = new Map();
+  const revDiffOpen = new Set();
   let linkedNodes = [], fromFrameNodes = [];
 
   const FILTERS = [
@@ -1614,19 +1714,125 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       h("button", { type: "button", class: "rv rv-f", "data-act": "flagged", "aria-pressed": "false", title: t("flagTitle") }, "⚑ " + t("flag")),
       h("button", { type: "button", class: "rv rv-n", "data-act": "note", "aria-pressed": "false", title: t("noteTitle") }, "✎ " + t("note")));
   }
-  function revBanner(rev) {
-    const fields = ((rev && rev.changed_fields) || []).join(", ") || "—";
-    const parts = [t("changedFields", { fields })];
-    if (rev && rev.reason) parts.push(String(rev.reason));
-    return h("div", { class: "rev-banner", role: "note" },
+  function formatDiffVal(val) {
+    if (val == null) return "—";
+    if (typeof val === "string") return val;
+    if (typeof val === "number" || typeof val === "boolean") return String(val);
+    if (Array.isArray(val)) return val.map((v) => formatDiffVal(v)).join(", ");
+    if (typeof val === "object") {
+      if ("x1" in val && "y1" in val && "x2" in val && "y2" in val) {
+        return `x1: ${fmtNum(val.x1, 2)}, y1: ${fmtNum(val.y1, 2)}, x2: ${fmtNum(val.x2, 2)}, y2: ${fmtNum(val.y2, 2)}`;
+      }
+      try { return JSON.stringify(val); } catch { return String(val); }
+    }
+    return String(val);
+  }
+  function excerptText(value, max) {
+    const text = typeof value === "string" ? value : formatDiffVal(value);
+    const limit = max || 160;
+    return text.length > limit ? text.slice(0, limit) + "…" : text;
+  }
+  function fieldName(name) {
+    const key = String(name == null ? "" : name);
+    return tn("field", key, key.replace(/_/g, " "));
+  }
+  function isMultilineField(name, before, after) {
+    if (name === "text" || name === "mermaid_code") return true;
+    return (typeof before === "string" && before.includes("\n"))
+      || (typeof after === "string" && after.includes("\n"));
+  }
+  /* Bounded line-level LCS: pathological inputs degrade to a flat -/+ list. */
+  function computeLineDiff(beforeText, afterText) {
+    const a = String(beforeText == null ? "" : beforeText).split("\n");
+    const b = String(afterText == null ? "" : afterText).split("\n");
+    if (a.length > 250 || b.length > 250 || a.length * b.length > 62500) {
+      return a.map((line) => ({ type: "del", text: line }))
+        .concat(b.map((line) => ({ type: "add", text: line })));
+    }
+    const n = a.length, m = b.length;
+    const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const rows = [];
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (a[i] === b[j]) { rows.push({ type: "eq", text: a[i] }); i += 1; j += 1; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { rows.push({ type: "del", text: a[i] }); i += 1; }
+      else { rows.push({ type: "add", text: b[j] }); j += 1; }
+    }
+    while (i < n) { rows.push({ type: "del", text: a[i] }); i += 1; }
+    while (j < m) { rows.push({ type: "add", text: b[j] }); j += 1; }
+    return rows;
+  }
+  function diffRow(name, before, after) {
+    const wrap = h("div", { class: "rev-diff-row" }, h("div", { class: "rev-diff-f", text: fieldName(name) }));
+    if (isMultilineField(name, before, after)) {
+      const box = h("div", { class: "rev-diff-lines" });
+      for (const row of computeLineDiff(before, after)) {
+        const sig = row.type === "del" ? "-" : row.type === "add" ? "+" : " ";
+        box.append(h("div", { class: "diff-line is-" + row.type },
+          h("span", { class: "diff-sig", text: sig }),
+          h("span", { class: "diff-txt", text: row.text })));
+      }
+      wrap.append(box);
+    } else {
+      wrap.append(h("div", { class: "rev-chips" },
+        h("span", { class: "rev-chip is-before" }, h("em", { text: t("beforeLabel") }), h("span", { text: formatDiffVal(before) })),
+        h("span", { class: "rev-arrow", text: "→", "aria-hidden": "true" }),
+        h("span", { class: "rev-chip is-after" }, h("em", { text: t("afterLabel") }), h("span", { text: formatDiffVal(after) }))));
+    }
+    return wrap;
+  }
+  function revDiffPanel(rev, blockId) {
+    const before = rev.before && typeof rev.before === "object" ? rev.before : {};
+    const after = rev.after && typeof rev.after === "object" ? rev.after : {};
+    const names = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+    const panel = h("div", { class: "rev-diff", id: "rev-diff-" + blockId, hidden: !revDiffOpen.has(blockId) });
+    for (const name of names) panel.append(diffRow(name, before[name], after[name]));
+    return panel;
+  }
+  function setDiffOpen(id, open) {
+    if (open) revDiffOpen.add(id); else revDiffOpen.delete(id);
+    const el = blockEls.get(id);
+    if (!el) return;
+    const banner = el.querySelector(".rev-banner");
+    if (!banner) return;
+    const panel = banner.querySelector(".rev-diff");
+    const btn = banner.querySelector('[data-act="toggle-diff"]');
+    if (panel) panel.hidden = !open;
+    if (btn) {
+      btn.setAttribute("aria-expanded", String(open));
+      btn.textContent = t(open ? "hideDiff" : "viewDiff");
+    }
+  }
+  function revBanner(rev, blockId) {
+    const data = rev || {};
+    const before = data.before && typeof data.before === "object" ? data.before : {};
+    const after = data.after && typeof data.after === "object" ? data.after : {};
+    const hasDiff = Object.keys(before).length > 0 || Object.keys(after).length > 0;
+    const count = Number(data.history_count) || 0;
+    const fields = (data.changed_fields || []).join(", ") || "—";
+    const open = revDiffOpen.has(blockId);
+    const head = h("div", { class: "rev-head" },
       h("b", { text: t("revised") }),
-      h("span", { text: parts.join(" · ") }));
+      count > 1 ? h("span", { class: "badge rev-count", title: t("revisedTitle"), text: t("revBadge", { n: count }) }) : null,
+      h("span", { class: "rev-fields", text: t("changedFields", { fields }) }),
+      data.reason ? h("span", { class: "rev-reason", text: String(data.reason) }) : null);
+    const toggle = hasDiff
+      ? h("button", { type: "button", class: "rev-toggle", "data-act": "toggle-diff",
+          "aria-expanded": open ? "true" : "false", "aria-controls": "rev-diff-" + blockId,
+          text: t(open ? "hideDiff" : "viewDiff") })
+      : null;
+    return h("div", { class: "rev-banner", role: "note" }, head, toggle, hasDiff ? revDiffPanel(data, blockId) : null);
   }
   function buildBlock(b) {
     const type = typeOf(b);
     const art = h("article", { class: `blk t-${type.replace(/[^a-z0-9_-]/g, "")}`, id: "b-" + b.block_id, "data-id": b.block_id, tabindex: "-1" });
     (seamsByAnchor.get(b.block_id) || []).forEach((sm) => art.append(seamBanner(sm)));
-    if (b.revision) art.append(revBanner(b.revision));
+    if (b.revision) art.append(revBanner(b.revision, b.block_id));
     const body = h("div", { class: "blk-body" });
     switch (type) {
       case "heading": case "title": {
@@ -1897,6 +2103,71 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       return h("li", null, btn);
     });
     $("#seamList").replaceChildren(...(items.length ? items : [h("li", { class: "empty-note", text: t("noSeams") })]));
+    renderRevisionDrawer();
+  }
+  function fmtStamp(value) {
+    const raw = String(value == null ? "" : value);
+    if (!raw) return "";
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) return raw;
+    try { return date.toLocaleString(lang === "zh" ? "zh-CN" : "en-US", { hour12: false }); }
+    catch { return raw; }
+  }
+  function renderRevisionDrawer() {
+    const drawer = $("#revDrawer"), list = $("#revList"), title = $("#revDrawerTitle");
+    if (!drawer || !list) return;
+    const records = REVS
+      .filter((rec) => rec && typeof rec === "object")
+      .slice()
+      .reverse();
+    const total = records.reduce((sum, rec) => sum + (Array.isArray(rec.entries) ? rec.entries.length : 0), 0);
+    drawer.hidden = records.length === 0;
+    if (!records.length) {
+      list.replaceChildren();
+      if (title) title.textContent = t("revisionsTitle", { m: 0, n: 0 });
+      return;
+    }
+    if (title) title.textContent = t(total === 1 ? "revisionsTitleOne" : "revisionsTitle", { m: records.length, n: total });
+    const items = [];
+    for (const rec of records) {
+      const src = String(rec.source || "");
+      const card = h("li", { class: "rev-rec" },
+        h("div", { class: "rev-rec-head" },
+          h("b", { class: "rev-rec-id", text: rec.revision_id || "—" }),
+          h("span", { class: "rev-rec-time", text: fmtStamp(rec.applied_at) }),
+          h("span", { class: "badge " + (src === "vlm" ? "src-vlm" : "src-patch"), text: src === "vlm" ? t("srcVlm") : t("srcPatch") })));
+      const inner = h("ol", { class: "rev-list" });
+      for (const entry of Array.isArray(rec.entries) ? rec.entries : []) {
+        if (!entry || typeof entry !== "object") continue;
+        const blockId = String(entry.block_id || "");
+        if (!blockId) continue;
+        const fields = Array.isArray(entry.changed_fields) ? entry.changed_fields.map(String) : [];
+        const note = String(entry.reason || entry.review_note || "");
+        if (entry.action === "delete" || !blockById.has(blockId)) {
+          const before = entry.before && typeof entry.before === "object" ? entry.before : {};
+          const summary = [
+            before.block_type ? tn("blockType", String(before.block_type), String(before.block_type)) : "",
+            before.text != null ? excerptText(before.text, 140) : "",
+          ].filter(Boolean).join(" · ");
+          inner.append(h("li", { class: "rev-entry is-delete" },
+            h("div", { class: "rev-entry-head" },
+              h("span", { class: "badge rev-del", text: t("deleted") }),
+              h("code", { class: "rev-block-id", text: blockId }),
+              fields.length ? h("span", { class: "rev-entry-fields", text: fields.join(", ") }) : null),
+            note ? h("div", { class: "rev-entry-note", text: note }) : null,
+            summary ? h("div", { class: "rev-entry-before", text: summary }) : null));
+        } else if (entry.action === "update") {
+          inner.append(h("li", { class: "rev-entry is-update" },
+            h("button", { type: "button", class: "rev-entry-btn", "data-rev-target": blockId },
+              h("span", { class: "rev-block-id", text: blockId }),
+              h("span", { class: "rev-entry-fields", text: fields.length ? fields.join(", ") : "—" }),
+              note ? h("span", { class: "rev-entry-note", text: note }) : null)));
+        }
+      }
+      if (inner.childNodes.length) card.append(inner);
+      items.push(card);
+    }
+    list.replaceChildren(...items);
   }
 
   function drawRoi(W, H) {
@@ -2314,6 +2585,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
           return;
         }
         if (a === "copy-id") { copyText(id, t("copiedId", { id })); return; }
+        if (a === "toggle-diff") { setDiffOpen(id, !revDiffOpen.has(id)); return; }
         if (a === "zoom-fig") { const b = blockById.get(id); activateBlock(id, { scroll: false }); openLightbox(act, `${id} · ${b.figure_caption || t("figure")}`); return; }
       }
       if (e.target.closest(".note-row")) {
@@ -2323,6 +2595,13 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       if (e.target.closest("summary, a, button")) return;
       if (window.getSelection && String(window.getSelection()).length > 0) return; /* allow text selection */
       activateBlock(id, { scroll: false });
+    });
+    $("#revList").addEventListener("click", (e) => {
+      const target = e.target.closest("[data-rev-target]"); if (!target) return;
+      const id = target.dataset.revTarget;
+      if (!blockById.has(id)) return;
+      activateBlock(id);
+      setDiffOpen(id, true);
     });
     $("#film").addEventListener("click", (e) => { const k = e.target.closest("[data-fid]"); if (k) activateFrame(k.dataset.fid); });
     $("#timeline").addEventListener("click", (e) => { const k = e.target.closest("[data-fid]"); if (k) activateFrame(k.dataset.fid); });

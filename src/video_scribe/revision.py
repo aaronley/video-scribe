@@ -12,6 +12,7 @@ import base64
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -20,6 +21,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
@@ -236,6 +238,8 @@ class RevisionHistoryEntry(BaseModel):
     changed_fields: list[str] = Field(default_factory=list)
     reason: str = ""
     review_note: str = ""
+    before: dict[str, Any] = Field(default_factory=dict)
+    after: dict[str, Any] = Field(default_factory=dict)
 
 
 class RevisionRecord(BaseModel):
@@ -292,6 +296,61 @@ def _validate_payload(model: type[BaseModel], raw: Any, what: str) -> Any:
         return model.model_validate(raw)
     except ValidationError as exc:
         raise RevisionError(f"Invalid {what}: {exc}") from exc
+
+
+#: Snapshot strings are capped so a pathological block cannot bloat history/HTML.
+_SNAPSHOT_MAX_CHARS = 8000
+_SNAPSHOT_TRUNCATED = "…[truncated]"
+_SNAPSHOT_MAX_ITEMS = 50
+
+
+def _snapshot_value(value: Any, max_chars: int = _SNAPSHOT_MAX_CHARS) -> Any:
+    """Convert a value into a bounded, JSON-safe snapshot fragment.
+
+    Pydantic models and enums are reduced to primitives, strings longer than
+    ``max_chars`` are truncated, and oversized lists are capped.
+    """
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        if len(value) > max_chars:
+            keep = max(0, max_chars - len(_SNAPSHOT_TRUNCATED))
+            return value[:keep] + _SNAPSHOT_TRUNCATED
+        return value
+    if isinstance(value, BaseModel):
+        return _snapshot_value(value.model_dump(mode="json"), max_chars)
+    if isinstance(value, Enum):
+        return _snapshot_value(value.value, max_chars)
+    if isinstance(value, Mapping):
+        return {
+            str(key): _snapshot_value(item, max_chars) for key, item in value.items()
+        }
+    if isinstance(value, (set, frozenset)):
+        value = sorted(value, key=repr)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [
+            _snapshot_value(item, max_chars) for item in list(value)[:_SNAPSHOT_MAX_ITEMS]
+        ]
+        overflow = len(value) - len(items)
+        if overflow > 0:
+            items.append(f"…[{overflow} more items]")
+        return items
+    return _snapshot_value(str(value), max_chars)
+
+
+def _block_snapshot(block: DocumentBlock) -> dict[str, Any]:
+    """Compact, JSON-safe summary recorded when a block is deleted."""
+    provenance = block.provenance
+    return {
+        "block_type": _snapshot_value(block.block_type),
+        "text": _snapshot_value(block.text),
+        "batch_id": _snapshot_value(provenance.batch_id if provenance else None),
+        "frame_ids": _snapshot_value(
+            list(provenance.frame_ids) if provenance else []
+        ),
+    }
 
 
 def load_review_document(source: ReviewDocument | Mapping[str, Any] | str | Path) -> ReviewDocument:
@@ -496,6 +555,8 @@ class PatchOutcome:
     deleted_block_ids: list[str] = field(default_factory=list)
     recropped_block_ids: list[str] = field(default_factory=list)
     changed_fields: dict[str, list[str]] = field(default_factory=dict)
+    before_snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    after_snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -626,6 +687,8 @@ def apply_patch_to_document(
     deleted: list[str] = []
     recropped: list[str] = []
     changed: dict[str, list[str]] = {}
+    before_snapshots: dict[str, dict[str, Any]] = {}
+    after_snapshots: dict[str, dict[str, Any]] = {}
     pending_images: list[tuple[Path, bytes]] = []
     warnings = list(document.warnings)
 
@@ -635,6 +698,8 @@ def apply_patch_to_document(
             deleted.append(edit.block_id)
             removed.add(edit.block_id)
             changed[edit.block_id] = []
+            before_snapshots[edit.block_id] = _block_snapshot(current)
+            after_snapshots[edit.block_id] = {}
             continue
 
         fields = edit.fields
@@ -740,6 +805,14 @@ def apply_patch_to_document(
         replaced[candidate.block_id] = candidate
         applied.append(candidate.block_id)
         changed[candidate.block_id] = sorted(provided)
+        before_snapshots[candidate.block_id] = {
+            name: _snapshot_value(getattr(current, name, None))
+            for name in changed[candidate.block_id]
+        }
+        after_snapshots[candidate.block_id] = {
+            name: _snapshot_value(getattr(candidate, name, None))
+            for name in changed[candidate.block_id]
+        }
 
     final_blocks: list[DocumentBlock] = []
     for block in blocks:
@@ -782,6 +855,8 @@ def apply_patch_to_document(
         deleted_block_ids=deleted,
         recropped_block_ids=recropped,
         changed_fields=changed,
+        before_snapshots=before_snapshots,
+        after_snapshots=after_snapshots,
         warnings=warnings,
     )
 
@@ -814,20 +889,37 @@ def record_revision(
     review_path: str | None,
     entries: Sequence[RevisionHistoryEntry],
     applied_at: str | None = None,
+    before_snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+    after_snapshots: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> RevisionHistory:
-    """Append one revision record, allocating ``rev_000N`` ids."""
+    """Append one revision record, allocating ``rev_000N`` ids.
+
+    ``before_snapshots``/``after_snapshots`` are keyed by ``block_id`` and are
+    copied onto the matching entries (legacy callers may omit them).
+    """
     if history is None:
         history = RevisionHistory(schema=REVISION_HISTORY_SCHEMA, job_id=job_id, revisions=[])
     if history.job_id != job_id:
         raise RevisionError(
             f"Revision history belongs to job {history.job_id!r}, not {job_id!r}"
         )
+    before = before_snapshots or {}
+    after = after_snapshots or {}
+    prepared = [
+        entry.model_copy(
+            update={
+                "before": dict(before.get(entry.block_id, {})),
+                "after": dict(after.get(entry.block_id, {})),
+            }
+        )
+        for entry in entries
+    ]
     record = RevisionRecord(
         revision_id=f"rev_{len(history.revisions) + 1:04d}",
         applied_at=applied_at or datetime.now(UTC).isoformat(timespec="seconds"),
         source=source,
         review_path=review_path,
-        entries=list(entries),
+        entries=prepared,
     )
     return history.model_copy(update={"revisions": [*history.revisions, record]})
 

@@ -1100,6 +1100,11 @@ class VideoScribePipeline:
         cached_block_ids: list[str] | None = None,
     ) -> RevisionApplyResult:
         history = load_revision_history(store.work_dir)
+        if history is not None and history.job_id != document.job_id:
+            raise RevisionError(
+                f"Revision history belongs to job {history.job_id!r}, "
+                f"not {document.job_id!r}"
+            )
         outcome = apply_patch_to_document(
             document,
             patch,
@@ -1125,6 +1130,8 @@ class VideoScribePipeline:
             source=source,
             review_path=review_path,
             entries=entries,
+            before_snapshots=outcome.before_snapshots,
+            after_snapshots=outcome.after_snapshots,
         )
         history_path = save_revision_history(store.work_dir, history)
         export_result: ExportResult | None = None

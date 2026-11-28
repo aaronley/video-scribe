@@ -256,11 +256,13 @@ def _index_revisions(
 
     latest: dict[str, dict[str, Any]] = {}
     normalized: list[dict[str, Any]] = []
+    counts: Counter[str] = Counter()
     for record in records:
         if not isinstance(record, Mapping):
             continue
         revision_id = str(record.get("revision_id") or "")
         applied_at = str(record.get("applied_at") or "")
+        source = str(record.get("source") or "")
         clean_entries: list[dict[str, Any]] = []
         entries = record.get("entries")
         if isinstance(entries, list):
@@ -278,6 +280,11 @@ def _index_revisions(
                 )
                 reason = str(entry.get("reason") or "")
                 review_note = str(entry.get("review_note") or "")
+                before_raw = entry.get("before")
+                after_raw = entry.get("after")
+                before = dict(before_raw) if isinstance(before_raw, Mapping) else {}
+                after = dict(after_raw) if isinstance(after_raw, Mapping) else {}
+                counts[block_id] += 1
                 clean_entries.append(
                     {
                         "block_id": block_id,
@@ -285,25 +292,33 @@ def _index_revisions(
                         "changed_fields": fields,
                         "reason": reason,
                         "review_note": review_note,
+                        "before": before,
+                        "after": after,
                     }
                 )
                 latest[block_id] = {
                     "revision_id": revision_id,
                     "applied_at": applied_at,
+                    "source": source,
                     "changed_fields": fields,
                     "reason": reason,
                     "review_note": review_note,
+                    "before": before,
+                    "after": after,
+                    "history_count": 0,
                 }
         review_path = record.get("review_path")
         normalized.append(
             {
                 "revision_id": revision_id,
                 "applied_at": applied_at,
-                "source": str(record.get("source") or ""),
+                "source": source,
                 "review_path": None if review_path is None else str(review_path),
                 "entries": clean_entries,
             }
         )
+    for block_id, item in latest.items():
+        item["history_count"] = counts[block_id]
     return latest, normalized
 
 

@@ -232,3 +232,36 @@ video-scribe revise [JOB_ID] [OPTIONS]
    - `haystack` 搜索索引纳入 `b.revision.reason` 与 `b.revision.review_note`，支持按修订原因快速检索。
 3. **清理 Phase 3.3 遗留 P2 nit**：
    - `#resetBtn` 重置审阅状态时同步 `clearTimeout` 并清空 `noteTimers`。
+
+
+---
+
+## 5. Phase 4.1 增量扩展：块内修订前后 Diff 对比与左侧修订历史面板
+
+> 状态：Active Extension (v1.2，完全向后兼容 `video-scribe-revision-history/1.0`)
+
+### 5.1 `RevisionHistoryEntry` 修订前后字段快照（`src/video_scribe/revision.py`）
+- 向 `RevisionHistoryEntry` 增加两个默认值为 `{}` 的向后兼容可选字段（旧版不含这两键的 `revision_history.json` 无缝加载）：
+  - `before: dict[str, Any] = Field(default_factory=dict)`
+  - `after: dict[str, Any] = Field(default_factory=dict)`
+- 记录规则：
+  - `action == "update"`：仅记录 `changed_fields` 中字段在修改前（`before`）与修改后（`after`）的 JSON 安全快照（`NormBBox` 序列化为 `{x1, y1, x2, y2}`，`BlockType`/`FigureType` 为字符串）；单字段字符串上限 `8000` 字符（超出截断并附 `"…[truncated]"`），防止超大字段撑爆历史文件与报告体积。
+  - `action == "delete"`：在 `before` 中记录被删块摘要（`block_type`、截断 `text`、`batch_id`、`frame_ids`），`after` 为 `{}`，使已删块在左侧修订历史面板仍可审计追溯。
+- **Phase 1 预检补全**（关闭 Phase 4 遗留非阻塞 nit）：`pipeline.py` 在 Phase 2 写盘前预检 `revision_history.json` 时，同步校验 `existing_history.job_id == document.job_id`，不匹配立即抛 `RevisionError` 且磁盘零写入。
+
+### 5.2 报告负载扩展（`src/video_scribe/export/report.py`）
+- `revisions` 列表中每条 entry 透传 `before` / `after` 字段快照。
+- 每个块的 `revision` 摘要补充 `source`、`before`、`after` 与 `history_count`（该块累计修订次数）。
+
+### 5.3 报告交互 UI（`src/video_scribe/export/templates/inspection_report.html`）
+1. **块内可折叠修订前后 Diff 视图（`.rev-banner`）**：
+   - 当 `b.revision` 含有非空 `before` 或 `after` 时，横幅右侧显示 **`查看改动`** / **`View Diff`** 折叠按钮（`aria-expanded`，状态保存在 `revDiffOpen` Set 中，切 `中/EN` 保持展开状态）。
+   - 展开后按字段逐项展示 **修订前 (`Before`) vs 修订后 (`After`)**：
+     - 多行文本与 `mermaid_code` 使用**有界纯 JS 行级 LCS Diff**（单侧超过 250 行自动降级为整段红/绿对比，防止卡死主线程），通过纯 `textContent` 渲染 `-` 删除行（淡红底）、`+` 新增行（淡绿底）与不变上下文行。
+     - 结构化字段（`figure_bbox`、`table_headers`、`table_rows`、`heading_level`、`figure_frame_id` 等）以清晰紧凑的 Before → After 对比块展示。
+2. **左侧可折叠“修订历史”抽屉面板（`#revDrawer`）**：
+   - 位于左侧 `#drawer`（接缝与告警）下方；仅当 `REVS.length > 0` 时显示（无修订报告完全隐藏，零视觉噪音）。
+   - 按最新在前列出每次 `revision_id`、时间、来源徽章（`补丁`/`Patch` 或 `VLM`）及全部修订条目：
+     - `update` 条目：点击直接跳转到目标块并自动展开该块的修订前后 Diff 视图。
+     - `delete` 条目：展示 `已删除` / `Deleted` 徽章与原块摘录预览，保留完整可追溯审计轨迹。
+3. **严格安全不变量**：全部 Diff 行与历史条目均通过 `h(...)` + `textContent` 构建，严禁 `innerHTML`/`insertAdjacentHTML`/`outerHTML`/`eval`。
