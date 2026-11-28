@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -30,7 +30,32 @@ from video_scribe.ingest.probe import probe_video
 from video_scribe.recognition.base import RecognizerBackend
 from video_scribe.recognition.batcher import BatchRecognizer, plan_batches
 from video_scribe.recognition.openai_vlm import OpenAIVLMRecognizer, SyncOpenAIBoundaryArbiter
-from video_scribe.schemas.document_ir import BatchRecognitionResult, MergedDocument
+from video_scribe.revision import (
+    REVISION_PATCH_SCHEMA,
+    BlockPatch,
+    BlockReviserFn,
+    OpenAIBlockReviser,
+    RevisionCache,
+    RevisionError,
+    RevisionHistoryEntry,
+    RevisionPatch,
+    RevisionPlan,
+    RevisionRequest,
+    apply_patch_to_document,
+    build_revision_plan,
+    cache_key,
+    extract_actionable_items,
+    load_review_document,
+    load_revision_history,
+    load_revision_patch,
+    record_revision,
+    save_revision_history,
+)
+from video_scribe.schemas.document_ir import (
+    BatchRecognitionResult,
+    DocumentBlock,
+    MergedDocument,
+)
 from video_scribe.schemas.export import ExportOptions, ExportResult
 from video_scribe.schemas.pipeline import (
     InspectReport,
@@ -69,6 +94,44 @@ class ScanResult:
     manifest: JobManifest
     keyframes: list[KeyframeRecord]
     plan_path: Path
+
+
+@dataclass(slots=True)
+class RevisionApplyResult:
+    job_id: str
+    work_dir: Path
+    revision_id: str | None
+    source: str
+    applied_block_ids: list[str]
+    deleted_block_ids: list[str]
+    recropped_block_ids: list[str]
+    cached_block_ids: list[str]
+    warnings: list[str]
+    document: MergedDocument
+    history_path: Path | None
+    export_result: ExportResult | None
+    report_artifact: ReportArtifact | None
+
+
+_REVISABLE_STAGES = frozenset(
+    {StageName.STITCH, StageName.EXPORT, StageName.DONE}
+)
+
+
+def _plain_job_dir_name(value: str) -> str:
+    """Validate a job id that will be joined onto the work root."""
+    name = value.strip()
+    if not name:
+        raise PipelineError("Job id must not be empty")
+    if name in {".", ".."} or any(char in name for char in ("/", "\\", "\x00")):
+        raise PipelineError(
+            f"Unsafe job id {value!r}: must be a plain directory name"
+        )
+    if Path(name).anchor or Path(name).is_absolute():
+        raise PipelineError(
+            f"Unsafe job id {value!r}: must be a plain directory name"
+        )
+    return name
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
@@ -541,8 +604,14 @@ class VideoScribePipeline:
                         decisions.append(StitchDecision.model_validate(entry))
                     except ValidationError:
                         continue
+        history = None
+        history_warning: str | None = None
+        try:
+            history = load_revision_history(store.work_dir)
+        except RevisionError as exc:
+            history_warning = f"Ignoring unreadable revision history: {exc}"
         target = Path(output_dir) if output_dir is not None else store.work_dir / "output"
-        return export_inspection_report(
+        artifact = export_inspection_report(
             document,
             target,
             manifest=manifest,
@@ -552,7 +621,289 @@ class VideoScribePipeline:
             embed_keyframes=embed_keyframes,
             report_filename=report_filename,
             locale=locale,
+            revision_history=history,
         )
+        if history_warning is not None:
+            artifact.warnings.append(history_warning)
+        return artifact
+
+    def plan_revision(
+        self,
+        review_path: str | Path,
+        job_id: str | None = None,
+        *,
+        work_dir: Path | None = None,
+        plan_output_path: Path | None = None,
+    ) -> RevisionPlan:
+        """Build (and persist) the zero-VLM revision plan for a review file."""
+        review = load_review_document(review_path)
+        target = self._resolve_existing_job_dir(
+            job_id,
+            work_dir,
+            inferred_job_id=(
+                review.job_id if job_id is None and work_dir is None else None
+            ),
+        )
+        store = JobStore(target)
+        manifest = self._require_revisable_stage(store.load_manifest(), target)
+        document = self._require_merged_document(store)
+        plan = build_revision_plan(
+            job_id=manifest.job_id,
+            work_dir=store.work_dir,
+            review_path=str(Path(review_path)),
+            document=document,
+            review=review,
+            keyframes=store.load_keyframes(),
+        )
+        output = (
+            Path(plan_output_path)
+            if plan_output_path is not None
+            else store.work_dir / "revision_plan.json"
+        )
+        _write_json_atomic(output, plan.model_dump(mode="json", by_alias=True))
+        return plan
+
+    def apply_revision_patch(
+        self,
+        patch_source: RevisionPatch | dict[str, Any] | str | Path,
+        job_id: str | None = None,
+        *,
+        work_dir: Path | None = None,
+        output_dir: Path | None = None,
+        review_path: str | Path | None = None,
+        export_options: ExportOptions | None = None,
+        run_export: bool = True,
+        generate_report: bool = True,
+        report_locale: str = "zh",
+        embed_keyframes: bool = False,
+    ) -> RevisionApplyResult:
+        """Apply an offline patch atomically, then cascade export + report."""
+        patch = load_revision_patch(patch_source)
+        review = (
+            load_review_document(review_path) if review_path is not None else None
+        )
+        inferred = patch.job_id
+        if inferred is None and review is not None:
+            inferred = review.job_id
+        target = self._resolve_existing_job_dir(
+            job_id,
+            work_dir,
+            inferred_job_id=(
+                inferred if job_id is None and work_dir is None else None
+            ),
+        )
+        store = JobStore(target)
+        manifest = self._require_revisable_stage(store.load_manifest(), target)
+        document = self._require_merged_document(store)
+        if patch.job_id is not None and patch.job_id != manifest.job_id:
+            raise RevisionError(
+                f"Patch job_id {patch.job_id!r} does not match job "
+                f"{manifest.job_id!r}"
+            )
+        audit_path = patch.review_path
+        if review is not None:
+            if review.job_id != manifest.job_id:
+                raise RevisionError(
+                    f"Review job_id {review.job_id!r} does not match job "
+                    f"{manifest.job_id!r}"
+                )
+            audit_path = str(Path(review_path))
+            notes = {
+                item.block_id: item.note
+                for item in extract_actionable_items(review)
+                if item.note.strip()
+            }
+            if notes:
+                edits = [
+                    edit.model_copy(update={"review_note": notes[edit.block_id]})
+                    if not edit.review_note.strip() and edit.block_id in notes
+                    else edit
+                    for edit in patch.edits
+                ]
+                patch = patch.model_copy(update={"edits": edits})
+        return self._apply_patch_and_cascade(
+            patch=patch,
+            store=store,
+            manifest=manifest,
+            document=document,
+            keyframes=store.load_keyframes(),
+            source="patch",
+            review_path=audit_path,
+            output_dir=output_dir,
+            export_options=export_options,
+            run_export=run_export,
+            generate_report=generate_report,
+            report_locale=report_locale,
+            embed_keyframes=embed_keyframes,
+        )
+
+    def revise_with_vlm(
+        self,
+        review_path: str | Path,
+        job_id: str | None = None,
+        *,
+        work_dir: Path | None = None,
+        output_dir: Path | None = None,
+        reviser: BlockReviserFn | None = None,
+        export_options: ExportOptions | None = None,
+        run_export: bool = True,
+        generate_report: bool = True,
+        report_locale: str = "zh",
+        embed_keyframes: bool = False,
+    ) -> RevisionApplyResult:
+        """Revise actionable blocks through a VLM plug, caching every result."""
+        review = load_review_document(review_path)
+        target = self._resolve_existing_job_dir(
+            job_id,
+            work_dir,
+            inferred_job_id=(
+                review.job_id if job_id is None and work_dir is None else None
+            ),
+        )
+        store = JobStore(target)
+        manifest = self._require_revisable_stage(store.load_manifest(), target)
+        if review.job_id != manifest.job_id:
+            raise RevisionError(
+                f"Review job_id {review.job_id!r} does not match job "
+                f"{manifest.job_id!r}"
+            )
+        document = self._require_merged_document(store)
+        actionable = extract_actionable_items(review)
+        known = {block.block_id for block in document.blocks}
+        missing = [item.block_id for item in actionable if item.block_id not in known]
+        if missing:
+            raise RevisionError(
+                "Review references unknown block ids: " + ", ".join(missing)
+            )
+        if not actionable:
+            return RevisionApplyResult(
+                job_id=manifest.job_id,
+                work_dir=store.work_dir,
+                revision_id=None,
+                source="noop",
+                applied_block_ids=[],
+                deleted_block_ids=[],
+                recropped_block_ids=[],
+                cached_block_ids=[],
+                warnings=[],
+                document=document,
+                history_path=None,
+                export_result=None,
+                report_artifact=None,
+            )
+        keyframes = store.load_keyframes()
+        plan = build_revision_plan(
+            job_id=manifest.job_id,
+            work_dir=store.work_dir,
+            review_path=str(Path(review_path)),
+            document=document,
+            review=review,
+            keyframes=keyframes,
+        )
+        active = reviser
+        owned = reviser is None
+        if active is None:
+            effective = self._effective_recognition_config()
+            if not effective.api_key:
+                raise RecognitionNotConfiguredError(
+                    "No VLM API key configured for --vlm; set "
+                    "VIDEO_SCRIBE_VLM_API_KEY or recognition.api_key"
+                )
+            active = OpenAIBlockReviser(effective)
+        model_name = str(
+            getattr(active, "model_name", "")
+            or getattr(active, "__name__", "custom")
+        )
+        cache = RevisionCache(store.work_dir, job_id=manifest.job_id)
+        edits: list[BlockPatch] = []
+        cached_ids: list[str] = []
+        try:
+            for item in plan.targets:
+                key = cache_key(
+                    job_id=manifest.job_id,
+                    block_id=item.block_id,
+                    status=item.status,
+                    review_note=item.note,
+                    model_name=model_name,
+                    current_block=item.current_block,
+                    frame_ids=item.frame_ids,
+                )
+                cached = cache.get(key)
+                if cached is not None:
+                    if cached.block_id != item.block_id:
+                        raise RevisionError(
+                            f"Revision cache entry for {item.block_id!r} refers to "
+                            f"{cached.block_id!r}"
+                        )
+                    edits.append(cached)
+                    cached_ids.append(item.block_id)
+                    continue
+                request = RevisionRequest(
+                    job_id=manifest.job_id,
+                    block_id=item.block_id,
+                    status=item.status,
+                    review_note=item.note,
+                    block=DocumentBlock.model_validate(item.current_block),
+                    keyframe_paths=[Path(path) for path in item.keyframe_paths],
+                    context_before=(
+                        item.context_before.excerpt if item.context_before else ""
+                    ),
+                    context_after=(
+                        item.context_after.excerpt if item.context_after else ""
+                    ),
+                    model_name=model_name,
+                )
+                produced = BlockPatch.model_validate(active(request))
+                if produced.block_id != item.block_id:
+                    raise RevisionError(
+                        f"Reviser returned a patch for {produced.block_id!r}, "
+                        f"expected {item.block_id!r}"
+                    )
+                produced = produced.model_copy(
+                    update={"review_note": produced.review_note or item.note}
+                )
+                dry_run_patch = RevisionPatch(
+                    schema=REVISION_PATCH_SCHEMA,
+                    job_id=manifest.job_id,
+                    edits=[produced],
+                )
+                apply_patch_to_document(
+                    document,
+                    dry_run_patch,
+                    work_dir=store.work_dir,
+                    keyframes=keyframes,
+                    dry_run=True,
+                )
+                cache.put(key, produced)
+                edits.append(produced)
+        finally:
+            if owned:
+                close = getattr(active, "close", None)
+                if callable(close):
+                    close()
+        patch = RevisionPatch(
+            schema=REVISION_PATCH_SCHEMA,
+            job_id=manifest.job_id,
+            review_path=str(Path(review_path)),
+            edits=edits,
+        )
+        result = self._apply_patch_and_cascade(
+            patch=patch,
+            store=store,
+            manifest=manifest,
+            document=document,
+            keyframes=keyframes,
+            source="vlm",
+            review_path=str(Path(review_path)),
+            output_dir=output_dir,
+            export_options=export_options,
+            run_export=run_export,
+            generate_report=generate_report,
+            report_locale=report_locale,
+            embed_keyframes=embed_keyframes,
+            cached_block_ids=cached_ids,
+        )
+        return result
 
     # ------------------------------------------------------------------ internals
     @staticmethod
@@ -670,6 +1021,149 @@ class VideoScribePipeline:
         if job_id is None:
             raise PipelineError("Provide a job id (positional) or an explicit --work-dir")
         return self.work_root / job_id
+
+    def _resolve_existing_job_dir(
+        self,
+        job_id: str | None,
+        work_dir: Path | None,
+        inferred_job_id: str | None = None,
+    ) -> Path:
+        """Resolve a revision target without ever creating a stray job dir."""
+        work_root = Path(self.work_root).resolve()
+        contained = False
+        if job_id is not None:
+            candidate = work_root / _plain_job_dir_name(job_id)
+            contained = True
+        elif work_dir is not None:
+            candidate = Path(work_dir)
+        elif inferred_job_id is not None:
+            candidate = work_root / _plain_job_dir_name(inferred_job_id)
+            contained = True
+        else:
+            raise PipelineError(
+                "Provide a job id (positional), an explicit --work-dir, or a "
+                "--review/--apply-patch file that names its job"
+            )
+        resolved = candidate.resolve()
+        if contained and not resolved.is_relative_to(work_root):
+            raise PipelineError(
+                f"Job directory {resolved} escapes the work root {work_root}"
+            )
+        if not resolved.is_dir():
+            raise PipelineError(
+                f"Job directory does not exist: {resolved}; run extract first"
+            )
+        if not (resolved / "state.db").is_file():
+            raise PipelineError(
+                f"Not a video-scribe job directory (missing state.db): {resolved}"
+            )
+        return resolved
+
+    @staticmethod
+    def _require_revisable_stage(
+        manifest: JobManifest | None, work_dir: Path
+    ) -> JobManifest:
+        if manifest is None:
+            raise PipelineError(f"No job manifest found in {work_dir}")
+        if manifest.current_stage not in _REVISABLE_STAGES:
+            raise PipelineError(
+                f"Cannot revise job at stage {manifest.current_stage}; finish "
+                "extract/resume until stitch, export, or done"
+            )
+        return manifest
+
+    @staticmethod
+    def _require_merged_document(store: JobStore) -> MergedDocument:
+        document = store.load_merged_document()
+        if document is None:
+            raise PipelineError(
+                f"No merged document found in {store.work_dir}; run extract/resume first"
+            )
+        return document
+
+    def _apply_patch_and_cascade(
+        self,
+        *,
+        patch: RevisionPatch,
+        store: JobStore,
+        manifest: JobManifest,
+        document: MergedDocument,
+        keyframes: list[KeyframeRecord],
+        source: Literal["patch", "vlm"],
+        review_path: str | None,
+        output_dir: Path | None,
+        export_options: ExportOptions | None,
+        run_export: bool,
+        generate_report: bool,
+        report_locale: str,
+        embed_keyframes: bool,
+        cached_block_ids: list[str] | None = None,
+    ) -> RevisionApplyResult:
+        history = load_revision_history(store.work_dir)
+        outcome = apply_patch_to_document(
+            document,
+            patch,
+            work_dir=store.work_dir,
+            keyframes=keyframes,
+        )
+        store.save_merged_document(outcome.document)
+        entries = [
+            RevisionHistoryEntry(
+                block_id=edit.block_id,
+                action=edit.action,
+                changed_fields=list(
+                    outcome.changed_fields.get(edit.block_id, [])
+                ),
+                reason=edit.reason,
+                review_note=edit.review_note,
+            )
+            for edit in patch.edits
+        ]
+        history = record_revision(
+            history,
+            job_id=manifest.job_id,
+            source=source,
+            review_path=review_path,
+            entries=entries,
+        )
+        history_path = save_revision_history(store.work_dir, history)
+        export_result: ExportResult | None = None
+        if run_export:
+            target = (
+                Path(output_dir)
+                if output_dir is not None
+                else store.work_dir / "output"
+            )
+            export_result = export_document(
+                outcome.document,
+                target,
+                export_options if export_options is not None else self.config.export,
+                source_assets_dir=store.assets_dir,
+            )
+        report_artifact: ReportArtifact | None = None
+        if generate_report:
+            report_artifact = self.generate_report(
+                manifest.job_id,
+                work_dir=store.work_dir,
+                output_dir=output_dir,
+                embed_keyframes=embed_keyframes,
+                locale=report_locale,
+            )
+        return RevisionApplyResult(
+            job_id=manifest.job_id,
+            work_dir=store.work_dir,
+            revision_id=history.revisions[-1].revision_id,
+            source=source,
+            applied_block_ids=list(outcome.applied_block_ids),
+            deleted_block_ids=list(outcome.deleted_block_ids),
+            recropped_block_ids=list(outcome.recropped_block_ids),
+            cached_block_ids=list(cached_block_ids or []),
+            warnings=list(outcome.warnings),
+            document=outcome.document,
+            history_path=history_path,
+            export_result=export_result,
+            report_artifact=report_artifact,
+        )
 
     def _effective_recognition_config(self) -> RecognitionConfig:
         """Recognition config with env fallbacks applied (shared with the stitcher)."""

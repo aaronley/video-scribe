@@ -52,6 +52,10 @@ uv run video-scribe report --work-dir work/<job_id> --embed-keyframes --json
 
 每个文档块还可就地添加**修订批注**（`批注` 按钮或 `N` 快捷键，标问题时会自动展开并聚焦输入框）：批注随验收状态自动保存到浏览器本地，支持搜索与 `中 / EN` 切换不丢失，导出 `video-scribe-review-<job_id>.json` 时升级为 `video-scribe-review/1.1`，除完整 `items` 外还提供 `actionable_items`（含 `block_id / status / note / frame_ids / timestamp_label` 等），可直接交给 AI Agent 按批注自动修订文档。
 
+报告顶栏还提供 **`导入审阅`**：把离线导出的 review JSON（`1.0` / `1.1`）合并回当前页面，校验 `schema` 与 `job_id`、拒绝 `__proto__` 等原型污染键与未知 `block_id`，单文件上限 16 MB；导入会清空未落盘的批注定时器并立即刷新状态、进度与筛选计数。导入结果可通过 `window.__VIDEO_SCRIBE_IMPORT_REVIEW__(payloadOrJson)` 以编程方式触发（永不抛异常，返回 `{ok, error?, verified, flagged, noted, ignored}`）。
+
+若工作目录存在 `revision_history.json`，报告会为每个最近被修订的块显示青色 **`刚修订` / `Revised`** 徽标、内联修订横幅（原因 + 变更字段）以及仅在确有修订时出现的 `刚修订` 筛选胶囊；块搜索也会命中修订原因与审阅批注。所有修订文本仅通过 `textContent` 写入，不引入任何 XSS 或外部网络请求。
+
 
 图表块支持 **100% 离线 Mermaid 渲染 + 原图裁剪旁路对照**：内置 MIT `mermaid@11.17.2` 运行时随报告复制到 `report_vendor/mermaid.min.js`（不内联进 HTML，`--embed-keyframes` 下同样保持外置），图表卡片提供 `并排对照 / 原图 / Mermaid / 源码` 四档视图（缺裁剪图时自动降级为 `Mermaid / 源码` 两档），渲染出的 SVG 经 `DOMParser` 白名单净化后挂载（严格禁用 `innerHTML`，剔除脚本类节点与 `on*`/`javascript:` 属性），点击可放大；切换明暗主题会自动重绘全部图表，运行库缺失时页面优雅降级为琥珀色提示并保留原图与源码。
 
@@ -73,7 +77,25 @@ uv run video-scribe benchmark --work-dir work/benchmarks --json
 
 `batches_plan.json` 包含 `job_id`、`source_video`、`detected_mode`、`total_keyframes` 及 `batches`（每批 `batch_id` / `batch_index` / `frame_ids` / `image_paths` / `timestamps_sec`）。`import-batches` 会校验批次索引连续、`batch_id` 唯一、所有 `frame_id` 均存在于已扫描关键帧，然后原子清空旧批次并重新拼接导出；重复导入会覆盖旧的 `merged_document.json` 与 `stitch_decisions.json`，且只要关键帧图片仍在工作目录中，无需原始视频即可完成。
 
-### 4. 运行检查与三层测试
+### 4. 离线审阅 → 精准修订 → 级联重导出
+
+```powershell
+# 1) 零 VLM 生成修订计划：只读 merged_document.json + review JSON
+uv run video-scribe revise --plan-only -r review.json --work-dir work/<job_id>
+uv run video-scribe revise --plan-only -r review.json --work-dir work/<job_id> --plan-out plan.json --json
+
+# 2) 应用人工/Agent 产出、已通过校验的 patch：两阶段原子写入 + 默认级联导出文档与报告
+uv run video-scribe revise --apply-patch patch.json --work-dir work/<job_id>
+uv run video-scribe revise --apply-patch patch.json work/<job_id> --no-export --no-report
+uv run video-scribe revise --apply-patch patch.json --work-dir work/<job_id> -f md -f docx --lang en
+
+# 3) 让 VLM 只修订 actionable 块（带审阅批注 + 源关键帧），逐块 dry-run 后原子提交
+uv run video-scribe revise --vlm -r review.json --work-dir work/<job_id>
+```
+
+`--plan-only` 仅写出 `revision_plan.json`（`video-scribe-revision-plan/1.0`，含 `targets[]`、上下文前后块、可用关键帧与图表裁剪资产），空 actionable 时 `targets` 为空并以 0 退出；它不接受导出/报告相关参数。`--apply-patch` 读取 `video-scribe-revision-patch/1.0`（`edits[]` 的 `action: update|delete`，`fields` 仅允许 13 个可修订字段，禁止改写 `block_id` / `figure_asset_path` / `provenance`），在内存中完成全部校验、Mermaid 语法检查与图表重裁剪编码后才原子替换文件，并追加 `revision_history.json`（`rev_0001` 递增）；`--vlm` 先对未知 `block_id` 快速失败，逐块结果通过同一套 dry-run 才写入 `revision_cache.json`，中断后可命中缓存续跑而不重复调用 API。三种模式都只允许一个 `[JOB_ID]` 位置参数或 `--work-dir`，冲突参数组合统一以退出码 2 结束，`--json` 保证 stdout 为纯 JSON（进度输出到 stderr）。
+
+### 5. 运行检查与三层测试
 
 ```powershell
 # 代码风格检查
@@ -91,5 +113,6 @@ $env:PYTHONPATH = "$PWD\.venv\Lib\site-packages;$PWD\src"
 - Agent 行为宪法：[AGENTS.md](AGENTS.md)
 - 核心流水线与算法：[docs/architecture/01-pipeline-and-algorithms.md](docs/architecture/01-pipeline-and-algorithms.md)
 - IR Schema 与模块契约：[docs/architecture/02-ir-schema-contract.md](docs/architecture/02-ir-schema-contract.md)
+- 离线审阅修订闭环：[docs/architecture/03-revision-loop-contract.md](docs/architecture/03-revision-loop-contract.md)
 - 3+1 多 Agent 协同手册：[docs/governance/01-multi-agent-collaboration.md](docs/governance/01-multi-agent-collaboration.md)
 - 工程标准与验收清单：[docs/governance/02-engineering-standards.md](docs/governance/02-engineering-standards.md)

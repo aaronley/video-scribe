@@ -32,6 +32,7 @@
   --emerald: #2c7a52; --emerald-soft: #e2f2e8;
   --rose: #be3a58; --rose-soft: #fbe6eb;
   --violet: #7656bf;
+  --teal: #1f7a78;
   --code-bg: #f4f0e8; --ph-a: #ece6db; --ph-b: #e6dfd2;
   --shadow: 0 1px 2px rgba(60,45,20,.05), 0 6px 20px -8px rgba(60,45,20,.14);
   --shadow-lg: 0 20px 60px -20px rgba(30,20,10,.45);
@@ -45,6 +46,7 @@
   --emerald: #5fc48f; --emerald-soft: rgba(95,196,143,.12);
   --rose: #f07a93; --rose-soft: rgba(240,122,147,.12);
   --violet: #b59cf5;
+  --teal: #5fc9c4;
   --code-bg: #161513; --ph-a: #22201c; --ph-b: #1e1c19;
   --shadow: 0 1px 2px rgba(0,0,0,.4), 0 8px 24px -10px rgba(0,0,0,.6);
   --shadow-lg: 0 24px 70px -20px rgba(0,0,0,.8);
@@ -197,6 +199,14 @@ body.resizing { cursor: col-resize; user-select: none; }
 .k-exact_dedup { --k: var(--primary); } .k-llm_arbitrated { --k: var(--violet); } .k-no_overlap { --k: var(--rose); }
 .tr-initial { --k: var(--primary); } .tr-scroll { --k: var(--ink-2); } .tr-page_turn, .tr-page { --k: var(--violet); }
 .tr-content_change, .tr-scroll_settle { --k: var(--amber); }
+.badge.rev { --k: var(--teal); }
+.rev-banner {
+  display: flex; align-items: flex-start; gap: 8px; margin: 0 0 10px; padding: 7px 10px;
+  border-radius: var(--r-sm); border: 1px solid color-mix(in srgb, var(--teal) 34%, transparent);
+  background: color-mix(in srgb, var(--teal) 9%, transparent); color: var(--ink-2); font-size: 11.5px;
+}
+.rev-banner b { flex: none; color: var(--teal); font: 650 10.5px/1.6 var(--mono); letter-spacing: .02em; }
+.rev-banner .rev-fields { font: 10.5px/1.6 var(--mono); color: var(--ink-3); }
 
 /* ---------- Timeline + filmstrip ---------- */
 .timeline { position: relative; height: 30px; margin: 10px 14px 4px; }
@@ -482,6 +492,11 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     <button class="btn icon" id="themeBtn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
     </button>
+    <button class="btn" id="importBtn" type="button" title="Import offline review JSON">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V9M7 14l5-5 5 5M5 4h14"/></svg>
+      <span id="importLabel">Import</span>
+    </button>
+    <input id="importInput" type="file" accept=".json,application/json" hidden>
     <button class="btn primary" id="exportBtn" type="button" title="Download review checklist JSON">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
       <span id="exportLabel">Export Review JSON</span>
@@ -628,6 +643,16 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       themeTitle: "切换明暗主题",
       exportLabel: "导出审阅 JSON",
       exportTitle: "下载审阅清单 JSON",
+      importLabel: "导入审阅",
+      importTitle: "导入离线审阅 JSON（合并到本地标记）",
+      importToast: "已导入审阅（已核对 {v} · 问题 {f} · 批注 {n} · 忽略 {i}）",
+      importTooLarge: "审阅文件过大（上限 16 MB）",
+      importBadJson: "无法解析审阅 JSON",
+      importBadSchema: "审阅文件 schema 或任务不匹配",
+      importStorageFailed: "本地存储失败，审阅标记仅保留在当前页面",
+      revised: "刚修订",
+      revisedTitle: "该块在最近一次修订中被修改",
+      changedFields: "变更 {fields}",
       stripAria: "筛选与抽检",
       filtersAria: "文档块筛选",
       prevRisk: "↑ 上一风险",
@@ -747,7 +772,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       riskTag: { healed_split: "断裂缝合", fuzzy_dedup: "模糊去重", llm_arbitrated: "模型仲裁", low_confidence: "低置信度", figure_fallback: "图表降级", empty_provenance: "无溯源" },
       seamKind: { healed_split: "断裂缝合", exact_dedup: "精确去重", fuzzy_dedup: "模糊去重", llm_arbitrated: "模型仲裁", no_overlap: "无重叠" },
       kpi: { duration: "时长", keyframes: "关键帧", blocks: "块", deduped: "去重", healed: "缝合", seams: "接缝", risks: "风险", warnings: "告警" },
-      filter: { all: "全部", risk: "风险与接缝", figures: "图表", tablecode: "表格与代码", footnotes: "脚注", flagged: "已标问题", unreviewed: "待核对" },
+      filter: { all: "全部", risk: "风险与接缝", figures: "图表", tablecode: "表格与代码", footnotes: "脚注", flagged: "已标问题", unreviewed: "待核对", revised: "刚修订" },
     },
     en: {
       titleSuffix: "Video-Scribe Inspection",
@@ -758,6 +783,16 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       themeTitle: "Toggle light / dark theme",
       exportLabel: "Export Review JSON",
       exportTitle: "Download review checklist JSON",
+      importLabel: "Import",
+      importTitle: "Import an offline review JSON (merges into local marks)",
+      importToast: "Review imported ({v} verified · {f} flagged · {n} noted · {i} ignored)",
+      importTooLarge: "Review file is too large (16 MB limit)",
+      importBadJson: "Could not parse review JSON",
+      importBadSchema: "Review schema or job id does not match",
+      importStorageFailed: "Local storage failed; review marks kept for this page only",
+      revised: "Revised",
+      revisedTitle: "Changed by the latest revision",
+      changedFields: "changed: {fields}",
       stripAria: "Filters and triage",
       filtersAria: "Block filters",
       prevRisk: "↑ Prev risk",
@@ -877,7 +912,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       riskTag: { healed_split: "healed split", fuzzy_dedup: "fuzzy dedup", llm_arbitrated: "llm arbitrated", low_confidence: "low confidence", figure_fallback: "figure fallback", empty_provenance: "no provenance" },
       seamKind: { healed_split: "healed_split", exact_dedup: "exact_dedup", fuzzy_dedup: "fuzzy_dedup", llm_arbitrated: "llm_arbitrated", no_overlap: "no_overlap" },
       kpi: { duration: "duration", keyframes: "keyframes", blocks: "blocks", deduped: "deduped", healed: "healed", seams: "seams", risks: "risks", warnings: "warnings" },
-      filter: { all: "All", risk: "Risk & Seams", figures: "Figures", tablecode: "Tables & Code", footnotes: "Footnotes", flagged: "Flagged", unreviewed: "Unreviewed" },
+      filter: { all: "All", risk: "Risk & Seams", figures: "Figures", tablecode: "Tables & Code", footnotes: "Footnotes", flagged: "Flagged", unreviewed: "Unreviewed", revised: "Revised" },
     },
   };
   let lang = "zh";
@@ -1318,9 +1353,32 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
 
   /* ---------- Review state (localStorage, keyed by job_id) ---------- */
   const RKEY = "vs_review_" + jobId;
-  let review = {};
-  try { review = JSON.parse(localStorage.getItem(RKEY) || "{}") || {}; } catch { review = {}; }
-  const saveReview = () => { try { localStorage.setItem(RKEY, JSON.stringify(review)); } catch { /* quota / privacy mode */ } };
+  const BAD_REVIEW_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+  const newReview = () => Object.create(null);
+  const normalizeReviewEntry = (raw) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const s = raw.s === "verified" || raw.s === "flagged" ? raw.s : null;
+    const n = String(raw.n == null ? "" : raw.n).trim();
+    if (s === null && !n) return null;
+    return { s, n };
+  };
+  const loadReview = () => {
+    let parsed = null;
+    try { parsed = JSON.parse(localStorage.getItem(RKEY) || "{}"); } catch { parsed = null; }
+    const clean = newReview();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return clean;
+    for (const id of Object.keys(parsed)) {
+      if (BAD_REVIEW_KEYS.has(id) || !blockById.has(id)) continue;
+      const entry = normalizeReviewEntry(parsed[id]);
+      if (entry) clean[id] = entry;
+    }
+    return clean;
+  };
+  let review = loadReview();
+  function saveReview() {
+    try { localStorage.setItem(RKEY, JSON.stringify(review)); }
+    catch { toast(t("importStorageFailed")); }
+  }
   const statusOf = (id) => (review[id] && review[id].s) || null;
   const noteOf = (id) => String((review[id] && review[id].n) || "");
   const noteOpen = new Set();
@@ -1342,6 +1400,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     ["flagged", (b) => statusOf(b.block_id) === "flagged"],
     ["unreviewed", (b) => !statusOf(b.block_id)],
   ];
+  if (Number(stats.revised_count || 0) > 0) {
+    FILTERS.push(["revised", (b) => !!b.revision]);
+  }
   const filterFn = (key) => (FILTERS.find((f) => f[0] === key) || FILTERS[0])[1];
 
   /* ---------- Toast ---------- */
@@ -1360,6 +1421,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     attr("#kpis", "aria-label", t("statsAria"));
     set("#exportLabel", t("exportLabel"));
     attr("#exportBtn", "title", t("exportTitle"));
+    set("#importLabel", t("importLabel"));
+    attr("#importBtn", "title", t("importTitle"));
     attr("#themeBtn", "title", t("themeTitle"));
     attr("#themeBtn", "aria-label", t("themeTitle"));
     set("#langBtn", lang === "zh" ? "EN" : "中文");
@@ -1540,6 +1603,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const type = typeOf(b);
     return h("footer", { class: "prov" },
       h("span", { class: "badge bt-" + type.replace(/[^a-z0-9_-]/g, ""), text: tn("blockType", type, type) }),
+      b.revision ? h("span", { class: "badge rev", title: t("revisedTitle"), text: t("revised") }) : null,
       h("span", { class: "pid", title: t("copyIdTitle"), "data-act": "copy-id", text: b.block_id }),
       h("span", { class: f.length ? "pf" : "bad", text: frames }),
       h("span", { class: "pt", text: ts }),
@@ -1550,10 +1614,19 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       h("button", { type: "button", class: "rv rv-f", "data-act": "flagged", "aria-pressed": "false", title: t("flagTitle") }, "⚑ " + t("flag")),
       h("button", { type: "button", class: "rv rv-n", "data-act": "note", "aria-pressed": "false", title: t("noteTitle") }, "✎ " + t("note")));
   }
+  function revBanner(rev) {
+    const fields = ((rev && rev.changed_fields) || []).join(", ") || "—";
+    const parts = [t("changedFields", { fields })];
+    if (rev && rev.reason) parts.push(String(rev.reason));
+    return h("div", { class: "rev-banner", role: "note" },
+      h("b", { text: t("revised") }),
+      h("span", { text: parts.join(" · ") }));
+  }
   function buildBlock(b) {
     const type = typeOf(b);
     const art = h("article", { class: `blk t-${type.replace(/[^a-z0-9_-]/g, "")}`, id: "b-" + b.block_id, "data-id": b.block_id, tabindex: "-1" });
     (seamsByAnchor.get(b.block_id) || []).forEach((sm) => art.append(seamBanner(sm)));
+    if (b.revision) art.append(revBanner(b.revision));
     const body = h("div", { class: "blk-body" });
     switch (type) {
       case "heading": case "title": {
@@ -1602,7 +1675,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       const el = buildBlock(b);
       blockEls.set(b.block_id, el);
       haystack.set(b.block_id, [b.block_id, b.text, b.figure_caption, b.mermaid_code, b.batch_id, (b.table_headers || []).join(" "),
-        (b.table_rows || []).map((r) => (r || []).join(" ")).join(" "), (b.risk_tags || []).join(" ")].filter(Boolean).join("\n").toLowerCase());
+        (b.table_rows || []).map((r) => (r || []).join(" ")).join(" "), (b.risk_tags || []).join(" "),
+        b.revision ? [b.revision.reason, b.revision.review_note, (b.revision.changed_fields || []).join(" ")].filter(Boolean).join(" ") : ""].filter(Boolean).join("\n").toLowerCase());
       frag.append(el);
     }
     $("#blocks").replaceChildren(frag);
@@ -2095,6 +2169,61 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   /* Read-only builder hook for behavioral DOM tests / external automation. */
   window.__VIDEO_SCRIBE_EXPORT_REVIEW__ = buildReviewPayload;
 
+  /* ---------- Offline review import (merge into local marks) ---------- */
+  const IMPORT_LIMIT = 16 * 1024 * 1024;
+  function clearNoteTimers() {
+    for (const timer of noteTimers.values()) clearTimeout(timer);
+    noteTimers.clear();
+  }
+  function ingestReview(payloadOrJson) {
+    const empty = { ok: false, error: "bad-json", verified: 0, flagged: 0, noted: 0, ignored: 0 };
+    let payload = payloadOrJson;
+    if (typeof payload === "string") {
+      try { payload = JSON.parse(payload); } catch { return { ...empty, error: "bad-json" }; }
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return { ...empty, error: "bad-json" };
+    const schema = String(payload.schema || "");
+    if (schema !== "video-scribe-review/1.0" && schema !== "video-scribe-review/1.1") {
+      return { ...empty, error: "bad-schema" };
+    }
+    if (String(payload.job_id || "") !== String(jobId)) return { ...empty, error: "bad-schema" };
+
+    const imported = newReview();
+    let ignored = 0;
+    const absorb = (item, fillOnly) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) { ignored++; return; }
+      const id = String(item.block_id || "");
+      if (!id || BAD_REVIEW_KEYS.has(id)) { ignored++; return; }
+      if (!blockById.has(id)) { ignored++; return; }
+      if (fillOnly && imported[id]) return;
+      const raw = String(item.status == null ? "" : item.status).trim().toLowerCase();
+      const s = raw === "verified" ? "verified" : raw === "flagged" ? "flagged" : null;
+      const note = String(item.note == null ? "" : item.note).trim();
+      if (s === null && note === "") return;
+      imported[id] = { s, n: note };
+    };
+    if (Array.isArray(payload.items)) payload.items.forEach((item) => absorb(item, false));
+    if (Array.isArray(payload.actionable_items)) payload.actionable_items.forEach((item) => absorb(item, true));
+
+    let verified = 0, flagged = 0, noted = 0;
+    for (const id of Object.keys(imported)) {
+      const entry = imported[id];
+      if (entry.s === "verified") verified++;
+      else if (entry.s === "flagged") flagged++;
+      if (entry.n) noted++;
+    }
+    review = imported;
+    clearNoteTimers();
+    noteOpen.clear();
+    saveReview();
+    BL.forEach((b) => applyReviewUI(b.block_id));
+    KF.forEach((k) => updateFrameMarks(k.frame_id));
+    updateProgress(); updateFilterCounts(); applyFilters();
+    return { ok: true, verified, flagged, noted, ignored };
+  }
+  /* Behavioral hook: never throws and keeps the previous state on error. */
+  window.__VIDEO_SCRIBE_IMPORT_REVIEW__ = ingestReview;
+
   /* =================== EVENTS =================== */
   function toggleRoi() {
     roiOn = !roiOn;
@@ -2115,12 +2244,28 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     $("#prevRisk").addEventListener("click", () => step(-1, true));
     $("#nextRisk").addEventListener("click", () => step(1, true));
     $("#exportBtn").addEventListener("click", exportReview);
+    $("#importBtn").addEventListener("click", () => $("#importInput").click());
+    $("#importInput").addEventListener("change", async (e) => {
+      const input = e.currentTarget;
+      const file = input.files && input.files[0];
+      input.value = "";
+      if (!file) return;
+      if (file.size > IMPORT_LIMIT) { toast(t("importTooLarge")); return; }
+      let text = "";
+      try { text = await file.text(); } catch { toast(t("importBadJson")); return; }
+      const result = ingestReview(text);
+      if (!result.ok) {
+        toast(result.error === "bad-schema" ? t("importBadSchema") : t("importBadJson"));
+        return;
+      }
+      toast(t("importToast", { v: result.verified, f: result.flagged, n: result.noted, i: result.ignored }));
+    });
     $("#themeBtn").addEventListener("click", toggleTheme);
     $("#langBtn").addEventListener("click", toggleLang);
     $("#resetBtn").addEventListener("click", () => {
       if (!Object.keys(review).length) { toast(t("noResetMarks")); return; }
       if (!confirm(t("resetConfirm", { job: jobId }))) return;
-      review = {}; saveReview(); noteOpen.clear(); BL.forEach((b) => applyReviewUI(b.block_id)); KF.forEach((k) => updateFrameMarks(k.frame_id));
+      review = newReview(); saveReview(); clearNoteTimers(); noteOpen.clear(); BL.forEach((b) => applyReviewUI(b.block_id)); KF.forEach((k) => updateFrameMarks(k.frame_id));
       updateProgress(); updateFilterCounts(); applyFilters(); toast(t("reviewCleared"));
     });
     $("#provToggle").addEventListener("click", (e) => {

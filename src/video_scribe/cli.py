@@ -37,7 +37,7 @@ def _load_config(config_path: Path | None) -> AppConfig:
     try:
         return load_config(config_path)
     except Exception as exc:
-        console.print(f"[bold red]Config error:[/bold red] {exc}")
+        stderr_console.print(f"[bold red]Config error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
 
@@ -525,6 +525,240 @@ def report_command(
     )
     console.print(table)
     for warning in artifact.warnings:
+        stderr_console.print(f"[yellow]Warning:[/yellow] {warning}")
+
+
+@app.command("revise")
+def revise_command(
+    job_id: Annotated[
+        str | None, typer.Argument(help="Job id under the work root (or use --work-dir)")
+    ] = None,
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    work_dir: Annotated[
+        Path | None, typer.Option("--work-dir", help="Existing job state directory")
+    ] = None,
+    review: Annotated[
+        Path | None,
+        typer.Option("--review", "-r", help="Offline review JSON exported by the report"),
+    ] = None,
+    plan_only: Annotated[
+        bool,
+        typer.Option("--plan-only", help="Write revision_plan.json only (no VLM calls)"),
+    ] = False,
+    apply_patch: Annotated[
+        Path | None,
+        typer.Option("--apply-patch", help="Apply a revision patch JSON atomically"),
+    ] = None,
+    vlm: Annotated[
+        bool,
+        typer.Option("--vlm", help="Ask the VLM to revise every actionable block"),
+    ] = False,
+    plan_out: Annotated[
+        Path | None,
+        typer.Option(
+            "--plan-out", help="Plan output path (default: <work-dir>/revision_plan.json)"
+        ),
+    ] = None,
+    output_dir: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Export output directory")
+    ] = None,
+    formats: Annotated[
+        list[str] | None,
+        typer.Option("--format", "-f", help="Output format: md, docx, json (repeatable)"),
+    ] = None,
+    diagram_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--diagram-mode",
+            help="Figure rendering: hybrid, crop, or mermaid (default: config value)",
+        ),
+    ] = None,
+    no_export: Annotated[
+        bool, typer.Option("--no-export", help="Skip the cascade document re-export")
+    ] = False,
+    no_report: Annotated[
+        bool, typer.Option("--no-report", help="Skip the cascade HTML report rebuild")
+    ] = False,
+    embed_keyframes: Annotated[
+        bool,
+        typer.Option(
+            "--embed-keyframes",
+            help="Inline keyframes and figures as base64 data URIs in the report",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the result as pure JSON on stdout")
+    ] = False,
+    lang: Annotated[
+        str,
+        typer.Option("--lang", "-l", help="Report UI language: zh or en"),
+    ] = "zh",
+) -> None:
+    """Plan, apply, or VLM-revise extracted blocks from an offline review."""
+
+    def usage_error(message: str) -> None:
+        stderr_console.print(f"[bold red]Error:[/bold red] {message}")
+        raise typer.Exit(code=2)
+
+    modes = int(plan_only) + int(apply_patch is not None) + int(vlm)
+    if modes != 1:
+        usage_error("Specify exactly one of --plan-only, --apply-patch, or --vlm")
+    if (plan_only or vlm) and review is None:
+        usage_error("--plan-only and --vlm require --review")
+    if plan_out is not None and not plan_only:
+        usage_error("--plan-out is only valid with --plan-only")
+    if plan_only and (no_export or no_report or formats or diagram_mode or embed_keyframes):
+        usage_error(
+            "--plan-only only writes the plan; drop --no-export, --no-report, "
+            "--format, --diagram-mode, and --embed-keyframes"
+        )
+    normalized_lang = lang.strip().lower().replace("_", "-").split("-", 1)[0]
+    if normalized_lang not in SUPPORTED_REPORT_LOCALES:
+        usage_error(
+            f"Unsupported report language {lang!r}; supported: "
+            f"{', '.join(SUPPORTED_REPORT_LOCALES)}"
+        )
+
+    app_config = _load_config(config)
+    export_options = app_config.export
+    try:
+        if formats:
+            export_options = export_options.model_copy(
+                update={
+                    "formats": [ExportFormat(value.lower()) for value in formats]
+                }
+            )
+        if diagram_mode is not None:
+            export_options = export_options.model_copy(
+                update={"diagram_mode": DiagramMode(diagram_mode.lower())}
+            )
+    except ValueError as exc:
+        usage_error(str(exc))
+
+    progress_console = stderr_console if as_json else console
+    pipeline = VideoScribePipeline(
+        app_config,
+        progress=lambda message: progress_console.print(f"[dim]{message}[/dim]"),
+    )
+
+    if plan_only:
+        try:
+            plan = pipeline.plan_revision(
+                review,
+                job_id,
+                work_dir=work_dir,
+                plan_output_path=plan_out,
+            )
+        except Exception as exc:
+            _fail(exc)
+            return
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    plan.model_dump(mode="json", by_alias=True),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        plan_path = (
+            Path(plan_out)
+            if plan_out is not None
+            else Path(plan.work_dir) / "revision_plan.json"
+        )
+        table = Table(title="Revision plan", show_header=False)
+        table.add_column("Field", style="bold cyan")
+        table.add_column("Value")
+        table.add_row("Job", plan.job_id)
+        table.add_row("Plan", str(plan_path))
+        table.add_row("Actionable", str(plan.summary.total_actionable))
+        table.add_row("Matched", str(plan.summary.matched_blocks))
+        table.add_row("Missing", ", ".join(plan.summary.missing_block_ids) or "none")
+        table.add_row(
+            "Batches", ", ".join(plan.summary.affected_batches) or "none"
+        )
+        console.print(table)
+        return
+
+    try:
+        if apply_patch is not None:
+            result = pipeline.apply_revision_patch(
+                apply_patch,
+                job_id,
+                work_dir=work_dir,
+                output_dir=output_dir,
+                review_path=review,
+                export_options=export_options,
+                run_export=not no_export,
+                generate_report=not no_report,
+                report_locale=normalized_lang,
+                embed_keyframes=embed_keyframes,
+            )
+        else:
+            result = pipeline.revise_with_vlm(
+                review,
+                job_id,
+                work_dir=work_dir,
+                output_dir=output_dir,
+                export_options=export_options,
+                run_export=not no_export,
+                generate_report=not no_report,
+                report_locale=normalized_lang,
+                embed_keyframes=embed_keyframes,
+            )
+    except Exception as exc:
+        _fail(exc)
+        return
+
+    artifacts = result.export_result.artifacts if result.export_result else []
+    if as_json:
+        payload = {
+            "job_id": result.job_id,
+            "revision_id": result.revision_id,
+            "source": result.source,
+            "applied_block_ids": list(result.applied_block_ids),
+            "deleted_block_ids": list(result.deleted_block_ids),
+            "recropped_block_ids": list(result.recropped_block_ids),
+            "cached_block_ids": list(result.cached_block_ids),
+            "warnings": list(result.warnings),
+            "export_artifacts": [
+                {
+                    "format": str(artifact.format),
+                    "path": str(artifact.path),
+                    "size_bytes": artifact.size_bytes,
+                }
+                for artifact in artifacts
+            ],
+            "report_path": (
+                str(result.report_artifact.path)
+                if result.report_artifact is not None
+                else None
+            ),
+        }
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    table = Table(title="Revision result", show_header=False)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Job", result.job_id)
+    table.add_row("Revision", result.revision_id or "none")
+    table.add_row("Source", result.source)
+    table.add_row("Applied", str(len(result.applied_block_ids)))
+    table.add_row("Deleted", str(len(result.deleted_block_ids)))
+    table.add_row("Recropped", str(len(result.recropped_block_ids)))
+    table.add_row("Cached", str(len(result.cached_block_ids)))
+    table.add_row("Warnings", str(len(result.warnings)))
+    if result.history_path is not None:
+        table.add_row("History", str(result.history_path))
+    console.print(table)
+    if artifacts:
+        console.print(_artifact_table(result.export_result))
+    if result.report_artifact is not None:
+        console.print(f"Report: {result.report_artifact.path}")
+    for warning in result.warnings:
         stderr_console.print(f"[yellow]Warning:[/yellow] {warning}")
 
 

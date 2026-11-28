@@ -238,6 +238,75 @@ def _build_keyframes(
     return payload
 
 
+def _index_revisions(
+    revision_history: Any,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Normalize revision history into (latest per block, sanitized records)."""
+    if revision_history is None:
+        return {}, []
+    if hasattr(revision_history, "model_dump"):
+        raw = revision_history.model_dump(mode="json")
+    elif isinstance(revision_history, Mapping):
+        raw = dict(revision_history)
+    else:
+        return {}, []
+    records = raw.get("revisions")
+    if not isinstance(records, list):
+        return {}, []
+
+    latest: dict[str, dict[str, Any]] = {}
+    normalized: list[dict[str, Any]] = []
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        revision_id = str(record.get("revision_id") or "")
+        applied_at = str(record.get("applied_at") or "")
+        clean_entries: list[dict[str, Any]] = []
+        entries = record.get("entries")
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                block_id = str(entry.get("block_id") or "")
+                if not block_id:
+                    continue
+                changed = entry.get("changed_fields")
+                fields = (
+                    [str(name) for name in changed]
+                    if isinstance(changed, list)
+                    else []
+                )
+                reason = str(entry.get("reason") or "")
+                review_note = str(entry.get("review_note") or "")
+                clean_entries.append(
+                    {
+                        "block_id": block_id,
+                        "action": str(entry.get("action") or ""),
+                        "changed_fields": fields,
+                        "reason": reason,
+                        "review_note": review_note,
+                    }
+                )
+                latest[block_id] = {
+                    "revision_id": revision_id,
+                    "applied_at": applied_at,
+                    "changed_fields": fields,
+                    "reason": reason,
+                    "review_note": review_note,
+                }
+        review_path = record.get("review_path")
+        normalized.append(
+            {
+                "revision_id": revision_id,
+                "applied_at": applied_at,
+                "source": str(record.get("source") or ""),
+                "review_path": None if review_path is None else str(review_path),
+                "entries": clean_entries,
+            }
+        )
+    return latest, normalized
+
+
 def _build_blocks(
     doc: MergedDocument,
     decisions: Sequence[StitchDecision],
@@ -282,6 +351,7 @@ def _build_blocks(
                 "batch_id": _block_batch_id(block),
                 "seam_indices": [],
                 "risk_tags": risk_tags,
+                "revision": None,
             }
         )
 
@@ -372,12 +442,16 @@ def build_report_payload(
     figure_srcs: Mapping[str, str | None] | None = None,
     generated_at: str | None = None,
     locale: str = "zh",
+    revision_history: Any = None,
 ) -> dict[str, Any]:
     """Assemble the JSON payload matching the frozen ``window.__VIDEO_SCRIBE_REPORT__``."""
     normalized_locale = _validate_locale(locale)
     keyframe_list = list(keyframes) if keyframes is not None else []
     decisions = list(stitch_decisions) if stitch_decisions is not None else []
     blocks, seams = _build_blocks(doc, decisions, figure_srcs or {})
+    latest_revisions, revisions = _index_revisions(revision_history)
+    for entry in blocks:
+        entry["revision"] = latest_revisions.get(entry["block_id"])
 
     frame_block_ids: dict[str, list[str]] = {}
     for entry in blocks:
@@ -406,6 +480,7 @@ def build_report_payload(
         "code_count": type_counts.get(BlockType.CODE, 0),
         "equation_count": type_counts.get(BlockType.EQUATION, 0),
         "footnote_count": type_counts.get(BlockType.FOOTNOTE, 0),
+        "revised_count": sum(1 for entry in blocks if entry["revision"] is not None),
     }
 
     return {
@@ -418,6 +493,7 @@ def build_report_payload(
         "keyframes": keyframe_payload,
         "seams": seams,
         "blocks": blocks,
+        "revisions": revisions,
     }
 
 
@@ -689,6 +765,7 @@ def export_inspection_report(
     report_filename: str = "inspection_report.html",
     locale: str = "zh",
     render_mermaid: bool = True,
+    revision_history: Any = None,
 ) -> ReportArtifact:
     """Render ``inspection_report.html`` plus lightweight JPEG thumbnails (or data URIs)."""
     output = Path(output_dir)
@@ -738,6 +815,7 @@ def export_inspection_report(
         thumb_srcs=thumb_srcs,
         figure_srcs=figure_srcs,
         locale=normalized_locale,
+        revision_history=revision_history,
     )
     if warnings:
         payload["warnings"] = list(payload["warnings"]) + warnings
