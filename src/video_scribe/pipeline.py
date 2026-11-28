@@ -23,6 +23,7 @@ from video_scribe.export import (
     export_document,
     export_inspection_report,
 )
+from video_scribe.ingest.dewarp import DEWARP_MODES, DewarpMode
 from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
 from video_scribe.ingest.extractor import (
     ExtractionOutcome,
@@ -420,9 +421,29 @@ class VideoScribePipeline:
         sort_mode: ImageSortMode,
         recursive: bool,
         work_dir: Path | None,
+        dedup_burst: bool | None = None,
+        dewarp: str | None = None,
     ) -> tuple[JobStore, JobManifest, list[KeyframeRecord]]:
         """Validate, fingerprint, and atomically materialize an image-sequence job."""
         validated_job_id = _plain_job_dir_name(job_id) if job_id is not None else None
+        effective_dedup_burst = (
+            self.config.ingest.photo_dedup_burst
+            if dedup_burst is None
+            else bool(dedup_burst)
+        )
+        raw_dewarp = (
+            self.config.ingest.photo_dewarp
+            if dewarp is None
+            else str(dewarp).strip().lower()
+        )
+        if raw_dewarp not in DEWARP_MODES:
+            raise ValueError(
+                f"Invalid dewarp mode {dewarp!r}; expected one of {', '.join(DEWARP_MODES)}"
+            )
+        effective_dewarp: DewarpMode = raw_dewarp  # type: ignore[assignment]
+        dhash_threshold = self.config.ingest.photo_burst_dhash_threshold
+        ssim_threshold = self.config.ingest.photo_burst_ssim_threshold
+
         ordered_paths, effective_sort = discover_images(
             inputs, sort_mode=sort_mode, recursive=recursive
         )
@@ -432,6 +453,10 @@ class VideoScribePipeline:
             source_display_path=display_path,
             effective_sort=effective_sort,
             requested_mode=mode,
+            dedup_burst=effective_dedup_burst,
+            dewarp_mode=effective_dewarp,
+            burst_dhash_threshold=dhash_threshold,
+            burst_ssim_threshold=ssim_threshold,
         )
         resolved_mode = resolve_image_motion_mode(mode)
         resolved_job_id = validated_job_id or make_job_id(meta)
@@ -453,6 +478,31 @@ class VideoScribePipeline:
                     "sequence or sort order (sha256_head mismatch); choose a new "
                     "--job-id/--work-dir"
                 )
+            existing = store.load_keyframes()
+            if effective_dedup_burst:
+                count_ok = (
+                    manifest.total_keyframes > 0
+                    and len(existing) == manifest.total_keyframes
+                    and len(existing) <= len(ordered_paths)
+                )
+            else:
+                count_ok = len(existing) == len(ordered_paths)
+            needs_ingest = (
+                manifest.current_stage in _PRE_EXTRACT_STAGES
+                or not count_ok
+                or not self._image_keyframes_intact(existing, store.work_dir)
+            )
+            if not needs_ingest:
+                manifest = manifest.model_copy(
+                    update={
+                        "requested_mode": mode,
+                        "status": JobStatus.RUNNING,
+                        "error_message": None,
+                        "updated_at": utc_now_iso(),
+                    }
+                )
+                store.save_manifest(manifest)
+                return store, manifest, existing
             manifest = manifest.model_copy(
                 update={
                     "video_meta": meta,
@@ -476,15 +526,6 @@ class VideoScribePipeline:
             )
         store.save_manifest(manifest)
 
-        existing = store.load_keyframes()
-        needs_ingest = (
-            manifest.current_stage in _PRE_EXTRACT_STAGES
-            or len(existing) != len(ordered_paths)
-            or not self._image_keyframes_intact(existing, store.work_dir)
-        )
-        if not needs_ingest:
-            return store, manifest, existing
-
         try:
             refreshed = store.update_manifest(
                 current_stage=StageName.SCAN,
@@ -501,7 +542,8 @@ class VideoScribePipeline:
 
             self._progress(
                 f"Stage 1-2: ingesting {len(ordered_paths)} image(s) "
-                f"(sort={effective_sort}, mode={resolved_mode.value})"
+                f"(sort={effective_sort}, mode={resolved_mode.value}, "
+                f"dedup_burst={effective_dedup_burst}, dewarp={effective_dewarp})"
             )
             ingest_result = ingest_image_sequence(
                 ordered_paths,
@@ -509,9 +551,14 @@ class VideoScribePipeline:
                 store,
                 meta=meta,
                 requested_mode=mode,
+                dedup_burst=effective_dedup_burst,
+                dewarp_mode=effective_dewarp,
+                burst_dhash_threshold=dhash_threshold,
+                burst_ssim_threshold=ssim_threshold,
                 progress=self._progress,
             )
             refreshed = store.update_manifest(
+                video_meta=ingest_result.video_meta,
                 current_stage=StageName.EXTRACT_FRAMES,
                 detected_mode=ingest_result.detected_mode,
                 total_keyframes=len(ingest_result.keyframes),
@@ -539,6 +586,8 @@ class VideoScribePipeline:
         work_dir: Path | None = None,
         output_dir: Path | None = None,
         photo_enhance: str | None = None,
+        dedup_burst: bool | None = None,
+        dewarp: str | None = None,
     ) -> PipelineResult:
         """Reconstruct a structured document directly from ordered document photos."""
         store, manifest, _keyframes = self._prepare_image_sequence_job(
@@ -548,6 +597,8 @@ class VideoScribePipeline:
             sort_mode=sort_mode,
             recursive=recursive,
             work_dir=work_dir,
+            dedup_burst=dedup_burst,
+            dewarp=dewarp,
         )
         return self._continue(
             store,
@@ -566,6 +617,8 @@ class VideoScribePipeline:
         sort_mode: ImageSortMode = "auto",
         recursive: bool = False,
         work_dir: Path | None = None,
+        dedup_burst: bool | None = None,
+        dewarp: str | None = None,
     ) -> ScanResult:
         """Ingest ordered photos offline and write ``batches_plan.json`` (no VLM calls)."""
         store, manifest, keyframes = self._prepare_image_sequence_job(
@@ -575,6 +628,8 @@ class VideoScribePipeline:
             sort_mode=sort_mode,
             recursive=recursive,
             work_dir=work_dir,
+            dedup_burst=dedup_burst,
+            dewarp=dewarp,
         )
         try:
             detected_mode = manifest.detected_mode

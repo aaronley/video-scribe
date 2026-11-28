@@ -4,6 +4,14 @@ Track A modules (``roi`` / ``motion``) are imported lazily inside functions so
 this package remains importable and testable before Track A lands.
 """
 
+from video_scribe.ingest.dewarp import (
+    DEWARP_MODES,
+    DewarpMode,
+    DewarpResult,
+    detect_document_quad,
+    dewarp_document_image,
+    dewarp_pil_image,
+)
 from video_scribe.ingest.extractor import (
     ExtractionOutcome,
     SegmentPlan,
@@ -13,13 +21,19 @@ from video_scribe.ingest.extractor import (
 )
 from video_scribe.ingest.images import (
     ALL_IMAGE_EXTENSIONS,
+    DEFAULT_BURST_DHASH_THRESHOLD,
+    DEFAULT_BURST_MAX_SHIFT_RATIO,
+    DEFAULT_BURST_SSIM_THRESHOLD,
     HEIF_EXTENSIONS,
     IMAGE_SEQUENCE_CODEC,
     IMAGE_SORT_MODES,
     SUPPORTED_IMAGE_EXTENSIONS,
+    BurstFilterResult,
+    DroppedDuplicateRecord,
     ImageSequenceIngestResult,
     ImageSortMode,
     discover_images,
+    filter_burst_duplicates,
     ingest_image_sequence,
     probe_image_sequence,
     resolve_image_motion_mode,
@@ -36,6 +50,14 @@ from video_scribe.ingest.stream import (
 
 __all__ = [
     "ALL_IMAGE_EXTENSIONS",
+    "BurstFilterResult",
+    "DEFAULT_BURST_DHASH_THRESHOLD",
+    "DEFAULT_BURST_MAX_SHIFT_RATIO",
+    "DEFAULT_BURST_SSIM_THRESHOLD",
+    "DEWARP_MODES",
+    "DewarpMode",
+    "DewarpResult",
+    "DroppedDuplicateRecord",
     "ExtractionOutcome",
     "FFmpegStreamError",
     "HEIF_EXTENSIONS",
@@ -48,8 +70,12 @@ __all__ = [
     "SegmentPlan",
     "capture_full_res_frame",
     "compute_partial_sha256",
+    "detect_document_quad",
+    "dewarp_document_image",
+    "dewarp_pil_image",
     "discover_images",
     "extract_keyframes",
+    "filter_burst_duplicates",
     "ingest_image_sequence",
     "inspect_video",
     "plan_segments",

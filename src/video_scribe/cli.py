@@ -17,6 +17,7 @@ from video_scribe import __version__
 from video_scribe.config import PROVIDER_NAMES, AppConfig, load_config
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.export.review_server import ReviewSyncServer
+from video_scribe.ingest.dewarp import DEWARP_MODES
 from video_scribe.ingest.images import IMAGE_SORT_MODES, ImageSortMode
 from video_scribe.pipeline import (
     PipelineError,
@@ -91,6 +92,20 @@ def _parse_sort_mode(value: str) -> ImageSortMode:
         )
         raise typer.Exit(code=2)
     return normalized  # type: ignore[return-value]
+
+
+def _parse_dewarp(value: str | None) -> str | None:
+    """Normalize ``--dewarp`` for image-sequence commands (exit code 2 if invalid)."""
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if normalized not in DEWARP_MODES:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid dewarp mode {value!r}; "
+            f"use {', '.join(DEWARP_MODES)}"
+        )
+        raise typer.Exit(code=2)
+    return normalized
 
 
 def _recognition_overrides(
@@ -466,9 +481,24 @@ def extract_images(
             help="Photo enhancement: auto, on, or off (default: config value)",
         ),
     ] = None,
+    dedup_burst: Annotated[
+        bool | None,
+        typer.Option(
+            "--dedup-burst/--no-dedup-burst",
+            help="Prune consecutive duplicate/blurry burst retakes, keeping sharpest shot",
+        ),
+    ] = None,
+    dewarp: Annotated[
+        str | None,
+        typer.Option(
+            "--dewarp",
+            help="4-point document perspective rectification: auto, on, or off",
+        ),
+    ] = None,
 ) -> None:
     """Reconstruct Markdown/Word documents directly from ordered document photos."""
     enhance_value = _parse_enhance(enhance)
+    dewarp_value = _parse_dewarp(dewarp)
     provider_value = _parse_provider(provider)
     sort_value = _parse_sort_mode(sort)
     recognition_overrides = _recognition_overrides(
@@ -486,16 +516,20 @@ def extract_images(
         raise typer.Exit(code=2) from None
     pipeline = _pipeline(config, recognition_overrides=recognition_overrides)
     try:
-        result = pipeline.extract_images(
-            inputs,
-            job_id=job_id,
-            mode=requested_mode,
-            sort_mode=sort_value,
-            recursive=recursive,
-            work_dir=work_dir,
-            output_dir=output_dir,
-            photo_enhance=enhance_value,
-        )
+        extract_kwargs: dict[str, object] = {
+            "job_id": job_id,
+            "mode": requested_mode,
+            "sort_mode": sort_value,
+            "recursive": recursive,
+            "work_dir": work_dir,
+            "output_dir": output_dir,
+            "photo_enhance": enhance_value,
+        }
+        if _accepts_keyword(pipeline.extract_images, "dedup_burst"):
+            extract_kwargs["dedup_burst"] = dedup_burst
+        if _accepts_keyword(pipeline.extract_images, "dewarp"):
+            extract_kwargs["dewarp"] = dewarp_value
+        result = pipeline.extract_images(inputs, **extract_kwargs)  # type: ignore[arg-type]
     except Exception as exc:
         _fail(exc)
         return
@@ -529,12 +563,27 @@ def scan_images(
     work_dir: Annotated[
         Path | None, typer.Option("--work-dir", help="Job state directory override")
     ] = None,
+    dedup_burst: Annotated[
+        bool | None,
+        typer.Option(
+            "--dedup-burst/--no-dedup-burst",
+            help="Prune consecutive duplicate/blurry burst retakes, keeping sharpest shot",
+        ),
+    ] = None,
+    dewarp: Annotated[
+        str | None,
+        typer.Option(
+            "--dewarp",
+            help="4-point document perspective rectification: auto, on, or off",
+        ),
+    ] = None,
     as_json: Annotated[
         bool, typer.Option("--json", help="Print the scan result as JSON")
     ] = False,
 ) -> None:
     """Ingest ordered photos offline and write ``batches_plan.json`` (no VLM calls)."""
     sort_value = _parse_sort_mode(sort)
+    dewarp_value = _parse_dewarp(dewarp)
     try:
         requested_mode = MotionMode(mode)
     except ValueError:
@@ -544,14 +593,18 @@ def scan_images(
         raise typer.Exit(code=2) from None
     pipeline = _pipeline(config, progress_to_stderr=as_json)
     try:
-        result = pipeline.scan_images(
-            inputs,
-            job_id=job_id,
-            mode=requested_mode,
-            sort_mode=sort_value,
-            recursive=recursive,
-            work_dir=work_dir,
-        )
+        scan_kwargs: dict[str, object] = {
+            "job_id": job_id,
+            "mode": requested_mode,
+            "sort_mode": sort_value,
+            "recursive": recursive,
+            "work_dir": work_dir,
+        }
+        if _accepts_keyword(pipeline.scan_images, "dedup_burst"):
+            scan_kwargs["dedup_burst"] = dedup_burst
+        if _accepts_keyword(pipeline.scan_images, "dewarp"):
+            scan_kwargs["dewarp"] = dewarp_value
+        result = pipeline.scan_images(inputs, **scan_kwargs)  # type: ignore[arg-type]
     except Exception as exc:
         _fail(exc)
         return

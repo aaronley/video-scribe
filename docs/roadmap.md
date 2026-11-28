@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：Phase 8.1（原生照片集文档复刻）与 Phase 8.2（交互式质检报告实时自动同步与零导出修订闭环）已纳入主线推进。
+> 最近更新：Phase 8.1（原生照片集复刻）、Phase 8.2（交互式质检报告实时同步闭环 + 大纲目录 + 一键结束审阅）与 Phase 8.3（照片连拍择优去重、6 门禁四角透视拉直与功能文档 Prompt 增强）已全部推进落地。
 
 ---
 
@@ -23,18 +23,12 @@
 - **Phase 7.1 & 7.1.1**：本地 OpenAI-Compatible 视觉后端备选与实战精修（[06-local-vlm-contract.md](architecture/06-local-vlm-contract.md)）— `ollama`/`lmstudio`/`vllm`/`llama_cpp` 预设与 `config/local_ollama.yaml`、严格回环免 Key 与云端 Key 隔离、上游错误密钥脱敏、`<think>` 剥离与 JSON 修复、Phase 6 内存增强直喂 VLM、`video-scribe check-vlm`（含 Ollama 思考版标签预警）、导出层标题编号去重、以及拼接前确定性运行页眉过滤。
 
 - **Phase 8.1（已完成）**：原生照片集 / 文档图片序列复刻管线（[07-image-sequence-contract.md](architecture/07-image-sequence-contract.md)）— `video-scribe extract-images` / `scan-images`、O(1) 内存加载、EXIF 自动旋转矫正、RGBA 白底合成、零二次压缩落盘、`image_sources.json` 溯源与全套下游管线复用。
-- **Phase 8.2（已完成）**：交互式质检报告实时同步与零导出修订闭环（[08-live-review-sync-contract.md](architecture/08-live-review-sync-contract.md)）— `video-scribe report <job_id> --serve [--port 0] [--no-open]` 零新增依赖 `127.0.0.1` 回环服务（内存注入 Token、100% 保留离线 `file://` 兼容、`Host` 防 DNS Rebinding 与严格静态目录白名单）、审阅标记/批注自动防抖原子落盘 `<work_dir>/review.json` 与跨轮自动水合、`video-scribe revise <job_id> --plan-only` / `--vlm` 省略 `--review` 自动读取 `<work_dir>/review.json`、修订重建报告后浏览器顶部弹出非侵入式更新横幅一键刷新。
+- **Phase 8.2（已完成）**：交互式质检报告实时同步与零导出修订闭环（[08-live-review-sync-contract.md](architecture/08-live-review-sync-contract.md)）— `video-scribe report <job_id> --serve [--port 0] [--no-open]` 零新增依赖 `127.0.0.1` 回环服务（内存注入 Token、100% 保留离线 `file://` 兼容、`Host` 防 DNS Rebinding 与严格静态目录白名单）、审阅标记/批注自动防抖原子落盘 `<work_dir>/review.json` 与跨轮自动水合、`video-scribe revise <job_id> --plan-only` / `--vlm` 省略 `--review` 自动读取 `<work_dir>/review.json`、修订重建报告后浏览器顶部弹出非侵入式更新横幅一键刷新、右侧可折叠瞬时大纲目录（含完整小节编号）、以及浏览器一键「结束审阅」优雅停服。
+- **Phase 8.3（已完成）**：照片专项画质增强与连拍择优去重（[09-photo-quality-contract.md](architecture/09-photo-quality-contract.md)）— `src/video_scribe/ingest/dewarp.py` 安全 6 门禁四角透视拉直（`--dewarp auto|on|off`，防误裁正文表格/灰底卡片/深色代码块、质心顺时针无碰撞角点排序、入库前统一矫正坐标系）、O(1) 内存连拍择优去重（`--dedup-burst`，零均值 Hann 相位相关对齐 SSIM + 糊片均衡回退 + 完整 `dropped_duplicates` 溯源）、以及功能文档照片专用 VLM Prompt 精修（状态机优先 `stateDiagram-v2`、续表防重表头、表题独立段落）。
 
 ---
 
 ## 下一阶段排期（Planned Roadmap）
-
-### Phase 8（后续增强）：照片专项画质与识别增强
-
-- **Phase 8.3（照片专项增强 · 视真实照片集实测反馈推进）**：
-  - 纸质/屏摄四角自动透视拉直（4-point Document Dewarp / Perspective Rectification）；
-  - 连拍重复照 / 严重模糊照自动择优剔除（dHash 聚类 + Laplacian 清晰度优选）；
-  - 功能文档照片专用 Prompt 增强（更精准还原 UI 标注、需求编号表格、架构流程图与批注框）。
 
 ### Phase 9（原待办 D）：复杂文档跨页算法与排版深化
 - 跨多页/多屏长表格的列数对齐与重复表头自动剔除；

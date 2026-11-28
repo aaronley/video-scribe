@@ -4,19 +4,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from video_scribe.ingest.motion import compute_dhash, compute_sharpness, dhash_to_hex
+from video_scribe.ingest.dewarp import DEWARP_MODES, DewarpMode, dewarp_pil_image
+from video_scribe.ingest.motion import (
+    _extract_aligned_overlap,
+    compute_dhash,
+    compute_sharpness,
+    compute_ssim,
+    dhash_to_hex,
+    hamming_distance,
+)
 from video_scribe.schemas.video import (
     FrameTriggerKind,
     KeyframeRecord,
@@ -35,6 +45,10 @@ HEIF_EXTENSIONS: frozenset[str] = frozenset({".heic", ".heif"})
 ALL_IMAGE_EXTENSIONS: frozenset[str] = SUPPORTED_IMAGE_EXTENSIONS | HEIF_EXTENSIONS
 IMAGE_SORT_MODES: tuple[str, ...] = ("auto", "natural", "input", "mtime", "exif")
 ImageSortMode = Literal["auto", "natural", "input", "mtime", "exif"]
+DEFAULT_BURST_DHASH_THRESHOLD = 10
+DEFAULT_BURST_SSIM_THRESHOLD = 0.80
+DEFAULT_BURST_MAX_SHIFT_RATIO = 0.08
+_BURST_ALIGN_SIZE = 240
 
 _ALPHA_MODES = frozenset({"RGBA", "LA", "PA", "RGBa", "La"})
 _NATURAL_SPLIT_RE = re.compile(r"(\d+)")
@@ -57,6 +71,29 @@ _DECODE_ERRORS = (
 
 
 @dataclass(slots=True)
+class DroppedDuplicateRecord:
+    """Provenance record for a burst-duplicate photo pruned in favor of a sharper shot."""
+
+    original_path: str
+    filename: str
+    kept_original_path: str
+    kept_frame_id: str
+    dhash_distance: int
+    aligned_ssim: float
+    sharpness: float
+    kept_sharpness: float
+    reason: str = "burst_duplicate"
+
+
+@dataclass(slots=True)
+class BurstFilterResult:
+    """Result returned by :func:`filter_burst_duplicates`."""
+
+    kept_paths: list[Path]
+    dropped: list[DroppedDuplicateRecord]
+
+
+@dataclass(slots=True)
 class ImageSequenceIngestResult:
     """Result returned by :func:`ingest_image_sequence`."""
 
@@ -65,6 +102,8 @@ class ImageSequenceIngestResult:
     roi: ROIBox
     detected_mode: MotionMode
     sources_manifest_path: Path
+    dropped_duplicates: list[DroppedDuplicateRecord] = field(default_factory=list)
+    dewarped_count: int = 0
 
 
 def resolve_image_motion_mode(requested_mode: MotionMode) -> MotionMode:
@@ -410,10 +449,18 @@ def probe_image_sequence(
     source_display_path: Path,
     effective_sort: str,
     requested_mode: MotionMode = MotionMode.PAGE_FLIP,
+    dedup_burst: bool = False,
+    dewarp_mode: DewarpMode = "auto",
+    burst_dhash_threshold: int = DEFAULT_BURST_DHASH_THRESHOLD,
+    burst_ssim_threshold: float = DEFAULT_BURST_SSIM_THRESHOLD,
 ) -> VideoMeta:
     """Inspect an ordered image sequence without writing to disk."""
     if not image_paths:
         raise ValueError("Image sequence must contain at least one image")
+    if dewarp_mode not in DEWARP_MODES:
+        raise ValueError(
+            f"Unsupported dewarp mode {dewarp_mode!r}; use {', '.join(DEWARP_MODES)}"
+        )
     _register_heif_if_needed(image_paths)
 
     first_path = Path(image_paths[0])
@@ -443,8 +490,19 @@ def probe_image_sequence(
         total_bytes += size
         entries.append([idx, p.name, size, partial])
 
+    fingerprint_obj: list[Any] = [effective_sort, resolved_mode.value, entries]
+    if dedup_burst or dewarp_mode != "auto":
+        opts: dict[str, Any] = {
+            "dedup_burst": bool(dedup_burst),
+            "dewarp": dewarp_mode,
+        }
+        if dedup_burst:
+            opts["burst_dhash_threshold"] = int(burst_dhash_threshold)
+            opts["burst_ssim_threshold"] = round(float(burst_ssim_threshold), 4)
+        fingerprint_obj.append(opts)
+
     fingerprint_payload = json.dumps(
-        [effective_sort, resolved_mode.value, entries],
+        fingerprint_obj,
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -546,6 +604,161 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
+def _load_burst_metrics(path: Path) -> tuple[int, float, np.ndarray]:
+    """Read one photo in O(1) memory and return ``(dhash_int, sharpness, gray_240)``."""
+    try:
+        with Image.open(path) as raw:
+            transposed = ImageOps.exif_transpose(raw)
+            try:
+                rgb = _to_clean_rgb(transposed)
+                try:
+                    rgb.thumbnail(
+                        (_METRIC_MAX_EDGE, _METRIC_MAX_EDGE), Image.Resampling.BILINEAR
+                    )
+                    gray_img = rgb.convert("L")
+                    try:
+                        gray_480 = np.asarray(gray_img, dtype=np.uint8)
+                        sharpness = compute_sharpness(gray_480)
+                        dhash_int = compute_dhash(gray_480)
+                        gray_240 = cv2.resize(
+                            gray_480,
+                            (_BURST_ALIGN_SIZE, _BURST_ALIGN_SIZE),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                        return dhash_int, sharpness, gray_240
+                    finally:
+                        gray_img.close()
+                finally:
+                    rgb.close()
+            finally:
+                if transposed is not raw:
+                    transposed.close()
+    except _DECODE_ERRORS as exc:
+        raise ValueError(f"Failed to process image {path}: {exc}") from exc
+
+
+def filter_burst_duplicates(
+    ordered_paths: Sequence[Path],
+    *,
+    dhash_threshold: int = DEFAULT_BURST_DHASH_THRESHOLD,
+    ssim_threshold: float = DEFAULT_BURST_SSIM_THRESHOLD,
+    max_shift_ratio: float = DEFAULT_BURST_MAX_SHIFT_RATIO,
+    progress: Callable[[str], None] | None = None,
+) -> BurstFilterResult:
+    """Prune consecutive near-duplicate/blurry burst retakes in O(1) memory."""
+    if not ordered_paths:
+        raise ValueError("Image sequence must contain at least one image")
+    if not (0 <= dhash_threshold <= 64):
+        raise ValueError(f"dhash_threshold must be in [0, 64]; got {dhash_threshold}")
+    if not (0.0 < ssim_threshold <= 1.0):
+        raise ValueError(f"ssim_threshold must be in (0, 1]; got {ssim_threshold}")
+    if not (0.0 <= max_shift_ratio <= 0.4):
+        raise ValueError(f"max_shift_ratio must be in [0.0, 0.4]; got {max_shift_ratio}")
+
+    _register_heif_if_needed(ordered_paths)
+    resolved_paths = [Path(p).resolve() for p in ordered_paths]
+    if len(resolved_paths) == 1:
+        return BurstFilterResult(kept_paths=resolved_paths, dropped=[])
+
+    notify = progress or (lambda _msg: None)
+    hann_240 = cv2.createHanningWindow(
+        (_BURST_ALIGN_SIZE, _BURST_ALIGN_SIZE), cv2.CV_32F
+    )
+    max_shift_px = float(_BURST_ALIGN_SIZE) * float(max_shift_ratio)
+    blur_dhash_gate = max(4, dhash_threshold // 2)
+
+    kept_paths: list[Path] = []
+    dropped: list[DroppedDuplicateRecord] = []
+
+    first_path = resolved_paths[0]
+    anchor_dhash, anchor_sharpness, anchor_g240 = _load_burst_metrics(first_path)
+    best_path = first_path
+    best_sharpness = anchor_sharpness
+    # Cluster members: (path, sharpness, dhash_dist_to_anchor, aligned_ssim_to_anchor)
+    cluster: list[tuple[Path, float, int, float]] = [(first_path, anchor_sharpness, 0, 1.0)]
+
+    def _flush_cluster() -> None:
+        kept_paths.append(best_path)
+        kept_frame_id = f"kf_{len(kept_paths) - 1:05d}"
+        for member_path, member_sharp, dist_val, ssim_val in cluster:
+            if member_path == best_path:
+                continue
+            dropped.append(
+                DroppedDuplicateRecord(
+                    original_path=str(member_path),
+                    filename=member_path.name,
+                    kept_original_path=str(best_path),
+                    kept_frame_id=kept_frame_id,
+                    dhash_distance=int(dist_val),
+                    aligned_ssim=round(float(ssim_val), 4),
+                    sharpness=round(float(member_sharp), 2),
+                    kept_sharpness=round(float(best_sharpness), 2),
+                )
+            )
+
+    for curr_path in resolved_paths[1:]:
+        curr_dhash, curr_sharpness, curr_g240 = _load_burst_metrics(curr_path)
+        dist = hamming_distance(anchor_dhash, curr_dhash)
+        is_dup = False
+        eff_ssim = 0.0
+
+        if dist <= dhash_threshold:
+            if float(np.std(anchor_g240)) < 1.0 or float(np.std(curr_g240)) < 1.0:
+                dx, dy = 0.0, 0.0
+            else:
+                a_zm = anchor_g240.astype(np.float32) - float(np.mean(anchor_g240))
+                c_zm = curr_g240.astype(np.float32) - float(np.mean(curr_g240))
+                (raw_dx, raw_dy), _conf = cv2.phaseCorrelate(a_zm, c_zm, hann_240)
+                # Negate OpenCV phaseCorrelate sign to match _extract_aligned_overlap.
+                dx = -float(raw_dx)
+                dy = -float(raw_dy)
+
+            if (
+                math.isfinite(dx)
+                and math.isfinite(dy)
+                and abs(dx) <= max_shift_px
+                and abs(dy) <= max_shift_px
+            ):
+                ov = _extract_aligned_overlap(anchor_g240, curr_g240, dx, dy)
+                patch_a, patch_b = ov if ov is not None else (anchor_g240, curr_g240)
+                eff_ssim = compute_ssim(patch_a, patch_b)
+                # Blurry-first / sharp-second equalization fallback:
+                max_sh = max(anchor_sharpness, curr_sharpness)
+                min_sh = min(anchor_sharpness, curr_sharpness)
+                if (
+                    eff_ssim < ssim_threshold
+                    and dist <= blur_dhash_gate
+                    and max_sh > 0.0
+                    and min_sh < 0.4 * max_sh
+                ):
+                    blur_a = cv2.GaussianBlur(patch_a, (5, 5), 1.2)
+                    blur_b = cv2.GaussianBlur(patch_b, (5, 5), 1.2)
+                    eff_ssim = max(eff_ssim, compute_ssim(blur_a, blur_b))
+                is_dup = eff_ssim >= ssim_threshold
+
+        if is_dup:
+            cluster.append((curr_path, curr_sharpness, dist, eff_ssim))
+            if curr_sharpness > best_sharpness:
+                best_path = curr_path
+                best_sharpness = curr_sharpness
+        else:
+            _flush_cluster()
+            anchor_dhash = curr_dhash
+            anchor_sharpness = curr_sharpness
+            anchor_g240 = curr_g240
+            best_path = curr_path
+            best_sharpness = curr_sharpness
+            cluster = [(curr_path, curr_sharpness, 0, 1.0)]
+
+    _flush_cluster()
+    if dropped:
+        notify(
+            f"Burst dedup: kept {len(kept_paths)}/{len(resolved_paths)} photo(s) "
+            f"(pruned {len(dropped)} duplicate/blurry retake(s))"
+        )
+    return BurstFilterResult(kept_paths=kept_paths, dropped=dropped)
+
+
 def ingest_image_sequence(
     image_paths: Sequence[Path],
     work_dir: Path,
@@ -553,11 +766,19 @@ def ingest_image_sequence(
     *,
     meta: VideoMeta,
     requested_mode: MotionMode = MotionMode.PAGE_FLIP,
+    dedup_burst: bool = False,
+    dewarp_mode: DewarpMode = "auto",
+    burst_dhash_threshold: int = DEFAULT_BURST_DHASH_THRESHOLD,
+    burst_ssim_threshold: float = DEFAULT_BURST_SSIM_THRESHOLD,
     progress: Callable[[str], None] | None = None,
 ) -> ImageSequenceIngestResult:
-    """Materialize ordered photos into pristine ``work_dir/keyframes/kf_*.png`` in O(1) memory."""
+    """Materialize ordered photos into ``work_dir/keyframes/kf_*.png`` in O(1) memory."""
     if not image_paths:
         raise ValueError("Image sequence must contain at least one image")
+    if dewarp_mode not in DEWARP_MODES:
+        raise ValueError(
+            f"Unsupported dewarp mode {dewarp_mode!r}; use {', '.join(DEWARP_MODES)}"
+        )
     _register_heif_if_needed(image_paths)
 
     detected_mode = resolve_image_motion_mode(requested_mode)
@@ -566,12 +787,25 @@ def ingest_image_sequence(
     keyframes_dir = work / "keyframes"
     keyframes_dir.mkdir(parents=True, exist_ok=True)
 
+    dropped_duplicates: list[DroppedDuplicateRecord] = []
+    if dedup_burst:
+        burst_res = filter_burst_duplicates(
+            image_paths,
+            dhash_threshold=burst_dhash_threshold,
+            ssim_threshold=burst_ssim_threshold,
+            progress=notify,
+        )
+        active_paths = burst_res.kept_paths
+        dropped_duplicates = burst_res.dropped
+    else:
+        active_paths = [Path(p).resolve() for p in image_paths]
+
     keyframes: list[KeyframeRecord] = []
     source_entries: list[dict[str, Any]] = []
-    total = len(image_paths)
+    dewarped_count = 0
+    total = len(active_paths)
 
-    for idx, raw_path in enumerate(image_paths):
-        src_path = Path(raw_path).resolve()
+    for idx, src_path in enumerate(active_paths):
         frame_id = f"kf_{idx:05d}"
         dest_path = keyframes_dir / f"{frame_id}.png"
         try:
@@ -582,9 +816,14 @@ def ingest_image_sequence(
                 try:
                     rgb = _to_clean_rgb(transposed)
                     try:
-                        width, height = rgb.size
-                        sharpness, dhash_hex = _compute_image_metrics(rgb)
-                        _atomic_save_png(rgb, dest_path)
+                        orig_w, orig_h = rgb.size
+                        dewarped_rgb, dewarp_res = dewarp_pil_image(rgb, mode=dewarp_mode)
+                        try:
+                            width, height = dewarped_rgb.size
+                            sharpness, dhash_hex = _compute_image_metrics(dewarped_rgb)
+                            _atomic_save_png(dewarped_rgb, dest_path)
+                        finally:
+                            dewarped_rgb.close()
                     finally:
                         rgb.close()
                 finally:
@@ -592,6 +831,9 @@ def ingest_image_sequence(
                         transposed.close()
         except _DECODE_ERRORS as exc:
             raise ValueError(f"Failed to process image {src_path}: {exc}") from exc
+
+        if dewarp_res.applied:
+            dewarped_count += 1
 
         if idx == 0:
             trigger = FrameTriggerKind.INITIAL
@@ -621,8 +863,16 @@ def ingest_image_sequence(
                 "original_path": str(src_path),
                 "filename": src_path.name,
                 "file_size_bytes": file_size,
+                "original_width": orig_w,
+                "original_height": orig_h,
                 "width": width,
                 "height": height,
+                "dewarped": dewarp_res.applied,
+                "dewarp_corners": (
+                    [list(pt) for pt in dewarp_res.corners]
+                    if dewarp_res.corners is not None
+                    else None
+                ),
                 "exif_orientation": orientation,
                 "exif_datetime": exif_dt,
             }
@@ -637,17 +887,44 @@ def ingest_image_sequence(
             "schema_version": IMAGE_SOURCES_SCHEMA,
             "codec": IMAGE_SEQUENCE_CODEC,
             "source_path": meta.path,
+            "total_input_images": len(image_paths),
             "total_images": len(source_entries),
+            "dedup_burst": bool(dedup_burst),
+            "dewarp_mode": dewarp_mode,
+            "dewarped_count": dewarped_count,
+            "dropped_duplicates": [
+                {
+                    "original_path": d.original_path,
+                    "filename": d.filename,
+                    "kept_original_path": d.kept_original_path,
+                    "kept_frame_id": d.kept_frame_id,
+                    "dhash_distance": d.dhash_distance,
+                    "aligned_ssim": d.aligned_ssim,
+                    "sharpness": d.sharpness,
+                    "kept_sharpness": d.kept_sharpness,
+                    "reason": d.reason,
+                }
+                for d in dropped_duplicates
+            ],
             "images": source_entries,
         },
     )
 
     first = keyframes[0]
+    final_meta = meta.model_copy(
+        update={
+            "width": first.width,
+            "height": first.height,
+            "duration_sec": float(max(0, len(keyframes) - 1)),
+        }
+    )
     roi = ROIBox(x=0, y=0, width=first.width, height=first.height, confidence=1.0)
     return ImageSequenceIngestResult(
-        video_meta=meta,
+        video_meta=final_meta,
         keyframes=keyframes,
         roi=roi,
         detected_mode=detected_mode,
         sources_manifest_path=sources_manifest_path,
+        dropped_duplicates=dropped_duplicates,
+        dewarped_count=dewarped_count,
     )

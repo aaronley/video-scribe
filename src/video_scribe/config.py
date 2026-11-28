@@ -120,8 +120,12 @@ class IngestConfig(BaseModel):
     keyframe_format: Literal["png", "jpg", "webp"] = "png"
     crop_keyframes_to_roi: bool = False
     photo_enhance: Literal["auto", "on", "off"] = "auto"
+    photo_dewarp: Literal["auto", "on", "off"] = "auto"
+    photo_dedup_burst: bool = False
+    photo_burst_dhash_threshold: int = Field(default=10, ge=0, le=24)
+    photo_burst_ssim_threshold: float = Field(default=0.80, ge=0.50, le=0.99)
 
-    @field_validator("photo_enhance", mode="before")
+    @field_validator("photo_enhance", "photo_dewarp", mode="before")
     @classmethod
     def _photo_enhance_values(cls, value: Any) -> Any:
         return _normalize_photo_enhance(value)
