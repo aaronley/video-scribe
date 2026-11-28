@@ -159,8 +159,41 @@ kbd { font: 600 10.5px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--
 .split::after { content: ""; position: absolute; top: 50%; left: 2px; width: 3px; height: 36px; margin-top: -18px; border-radius: 3px; background: var(--line-2); transition: background .15s; }
 .split:hover::after, body.resizing .split::after { background: var(--primary); }
 body.resizing { cursor: col-resize; user-select: none; }
-.doc { overflow: auto; min-height: 0; background: var(--paper); scroll-behavior: auto; }
+.doc { display: flex; min-height: 0; overflow: hidden; background: var(--paper); }
+.doc-scroll { flex: 1 1 auto; min-width: 0; overflow: auto; scroll-behavior: auto; }
 .doc-inner { max-width: 800px; margin: 0 auto; padding: 28px 44px 40vh; }
+.toc-rail {
+  width: 248px; flex: none; display: flex; flex-direction: column; min-height: 0;
+  border-left: 1px solid var(--line); background: var(--panel);
+}
+.toc-rail[hidden], #tocToggle[hidden] { display: none; }
+.toc-head {
+  display: flex; align-items: center; gap: 6px; padding: 9px 10px 9px 12px;
+  border-bottom: 1px solid var(--line); flex: none;
+}
+.toc-head h2 { margin: 0; font: 650 11px/1 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); }
+.toc-count { font: 600 10.5px/1 var(--mono); padding: 2px 6px; border-radius: 999px; background: var(--sunk); color: var(--ink-3); }
+.toc-head .grow { flex: 1; }
+.toc-nav { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.toc-list { list-style: none; margin: 0; padding: 6px; overflow: auto; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 2px; }
+.toc-item {
+  width: 100%; display: flex; align-items: center; gap: 6px; padding: 5px 8px;
+  border: 1px solid transparent; border-radius: var(--r-sm); background: transparent;
+  cursor: pointer; text-align: left; font: 500 12px/1.38 var(--sans); color: var(--ink-2);
+  transition: background .12s, color .12s, border-color .12s;
+}
+.toc-item:hover { background: var(--paper); color: var(--ink); border-color: var(--line); }
+.toc-item.is-active { background: var(--primary-soft); color: var(--primary); border-color: var(--primary-line); font-weight: 650; }
+.toc-item.lvl-0 { padding-left: 8px; font-weight: 650; color: var(--ink); }
+.toc-item.lvl-1 { padding-left: 16px; }
+.toc-item.lvl-2 { padding-left: 26px; font-size: 11.5px; }
+.toc-item.lvl-3 { padding-left: 34px; font-size: 11px; color: var(--ink-3); }
+.toc-txt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toc-dots { display: inline-flex; gap: 3px; flex: none; align-items: center; }
+.toc-dots i { width: 6px; height: 6px; border-radius: 50%; display: block; }
+.toc-dots .td-flag { background: var(--rose); }
+.toc-dots .td-risk { background: var(--amber); }
+.toc-dots .td-done { background: var(--emerald); }
 
 .card { background: var(--paper); border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow); }
 .card-h { display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 12px; border-bottom: 1px solid var(--line); }
@@ -531,15 +564,17 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   .main { display: block; }
   .split { display: none; }
   .left { overflow: visible; border-bottom: 1px solid var(--line); }
-  .doc { overflow: visible; }
+  .doc { display: block; overflow: visible; }
+  .doc-scroll { overflow: visible; }
+  .toc-rail { width: auto; border-left: 0; border-top: 1px solid var(--line); max-height: 260px; }
   .doc-inner { padding: 20px 20px 30vh; }
   .progress { margin-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; } }
 @media print {
   body { display: block; height: auto; overflow: visible; }
-  .topbar .top-actions, .strip, .left, .split, .rv { display: none !important; }
-  .main { display: block; } .doc { overflow: visible; } .prov { opacity: 1; }
+  .topbar .top-actions, .strip, .left, .split, .rv, .toc-rail { display: none !important; }
+  .main { display: block; } .doc { display: block; overflow: visible; } .doc-scroll { overflow: visible; } .prov { opacity: 1; }
 }
 </style>
 </head>
@@ -602,10 +637,12 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     <span><kbd>R</kbd> <span id="hintRoi">ROI</span></span>
     <span><kbd>[</kbd><kbd>]</kbd> <span id="hintFrame">frame</span></span>
     <span><kbd>Z</kbd> <span id="hintZoom">zoom</span></span>
+    <span><kbd>O</kbd> <span id="hintToc">outline</span></span>
   </div>
   <div class="progress" id="progress" title="Review progress (saved locally in this browser)">
     <span class="progress-txt" id="progressTxt"></span>
     <span class="pbar" aria-hidden="true"><i class="pv" id="pbarV"></i><i class="pf" id="pbarF"></i></span>
+    <button class="btn-mini" id="tocToggle" type="button" aria-pressed="false" title="Toggle document outline (O)" hidden>Outline</button>
     <button class="btn-mini" id="provToggle" type="button" aria-pressed="true" title="Show provenance strip on every block">Provenance</button>
     <button class="btn-mini" id="resetBtn" type="button" title="Clear all local review marks for this job">Reset</button>
   </div>
@@ -675,20 +712,33 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
 
   <div class="split" id="split" role="separator" aria-orientation="vertical" aria-label="Resize panes" tabindex="0"></div>
 
-  <!-- RIGHT: Document -->
+  <!-- RIGHT: Document + Outline TOC -->
   <section class="doc" id="doc" aria-label="Extracted document">
-    <div class="doc-inner">
-      <div class="update-banner" id="updateBanner" role="status" aria-live="polite" hidden>
-        <span class="update-banner-txt" id="updateBannerTxt"></span>
-        <button class="btn primary" id="updateReloadBtn" type="button"><span id="updateReloadLabel">Reload now</span></button>
+    <div class="doc-scroll" id="docScroll">
+      <div class="doc-inner">
+        <div class="update-banner" id="updateBanner" role="status" aria-live="polite" hidden>
+          <span class="update-banner-txt" id="updateBannerTxt"></span>
+          <button class="btn primary" id="updateReloadBtn" type="button"><span id="updateReloadLabel">Reload now</span></button>
+        </div>
+        <div class="doc-head">
+          <span class="eyebrow" id="docEyebrow">Extracted document</span>
+          <span class="count" id="docCount"></span>
+        </div>
+        <div class="blocks" id="blocks"></div>
+        <div class="doc-empty" id="docEmpty" hidden><span id="docEmptyText">No blocks match the current filter.</span> <button class="btn-mini" id="clearFilters" type="button">Clear filters</button></div>
       </div>
-      <div class="doc-head">
-        <span class="eyebrow" id="docEyebrow">Extracted document</span>
-        <span class="count" id="docCount"></span>
-      </div>
-      <div class="blocks" id="blocks"></div>
-      <div class="doc-empty" id="docEmpty" hidden><span id="docEmptyText">No blocks match the current filter.</span> <button class="btn-mini" id="clearFilters" type="button">Clear filters</button></div>
     </div>
+    <aside class="toc-rail" id="tocRail" aria-label="Document outline" hidden>
+      <div class="toc-head">
+        <h2 id="tocTitle">Outline</h2>
+        <span class="toc-count" id="tocCount">0</span>
+        <span class="grow"></span>
+        <button class="btn-mini" id="tocClose" type="button" title="Hide outline (O)" aria-label="Hide outline">×</button>
+      </div>
+      <nav class="toc-nav" id="tocNav" aria-label="Document outline">
+        <ol class="toc-list" id="tocList"></ol>
+      </nav>
+    </aside>
   </section>
 </main>
 
@@ -761,6 +811,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       hintRoi: "视口框",
       hintFrame: "切帧",
       hintZoom: "放大",
+      hintToc: "目录",
+      tocLabel: "目录",
+      tocTitle: "切换文档大纲目录（O）",
+      tocAria: "文档目录大纲",
+      tocHideTitle: "收起目录（O）",
+      tocSectionFlagged: "本节含已标问题块",
+      tocSectionRisk: "本节含风险/接缝",
+      tocSectionDone: "本节已全部核对",
       progressTitle: "审阅进度（保存在本浏览器本地）",
       provenance: "溯源信息",
       provenanceTitle: "在每个文档块上显示溯源信息",
@@ -925,6 +983,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       hintRoi: "ROI",
       hintFrame: "frame",
       hintZoom: "zoom",
+      hintToc: "outline",
+      tocLabel: "Outline",
+      tocTitle: "Toggle document outline (O)",
+      tocAria: "Document outline",
+      tocHideTitle: "Hide outline (O)",
+      tocSectionFlagged: "Section has flagged blocks",
+      tocSectionRisk: "Section has risks or seams",
+      tocSectionDone: "Section fully verified",
       progressTitle: "Review progress (saved locally in this browser)",
       provenance: "Provenance",
       provenanceTitle: "Show provenance strip on every block",
@@ -1769,6 +1835,121 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   const revDiffOpen = new Set();
   let linkedNodes = [], fromFrameNodes = [];
 
+  /* ---------- Document Outline / TOC ---------- */
+  const tocEls = new Map();
+  const blockToHeadingId = new Map();
+  const TOC_SECTIONS = [];
+  (() => {
+    let cur = null;
+    for (const b of BL) {
+      const kind = typeOf(b);
+      if (kind === "heading" || kind === "title") {
+        cur = {
+          block_id: b.block_id,
+          level: clamp(Number(b.heading_level) || 2, 1, 6),
+          text: String(b.text || b.block_id).replace(/\s+/g, " ").trim(),
+          blocks: [b],
+        };
+        TOC_SECTIONS.push(cur);
+        blockToHeadingId.set(b.block_id, cur.block_id);
+      } else if (cur) {
+        cur.blocks.push(b);
+        blockToHeadingId.set(b.block_id, cur.block_id);
+      }
+    }
+  })();
+  const TOC_MIN_LVL = TOC_SECTIONS.length ? Math.min(...TOC_SECTIONS.map((s) => s.level)) : 1;
+  let tocOpen = false;
+  let activeTocId = null;
+  function resolveInitialTocOpen() {
+    if (!TOC_SECTIONS.length) return false;
+    let saved = null;
+    try { saved = localStorage.getItem("vs_toc"); } catch { saved = null; }
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+    return window.innerWidth > 1180;
+  }
+  function setTocOpen(open, persistPref = true) {
+    tocOpen = TOC_SECTIONS.length > 0 && !!open;
+    const rail = $("#tocRail"), btn = $("#tocToggle");
+    if (rail) rail.hidden = !tocOpen;
+    if (btn) {
+      btn.hidden = TOC_SECTIONS.length === 0;
+      btn.setAttribute("aria-pressed", String(tocOpen));
+    }
+    if (persistPref && TOC_SECTIONS.length > 0) {
+      try { localStorage.setItem("vs_toc", tocOpen ? "1" : "0"); } catch { /* ignore */ }
+    }
+  }
+  function toggleToc() {
+    if (!TOC_SECTIONS.length) return;
+    setTocOpen(!tocOpen, true);
+  }
+  function updateTocMarks() {
+    for (const sec of TOC_SECTIONS) {
+      const btn = tocEls.get(sec.block_id);
+      if (!btn) continue;
+      const dots = btn.querySelector(".toc-dots");
+      if (!dots) continue;
+      const hasFlag = sec.blocks.some((b) => statusOf(b.block_id) === "flagged");
+      const hasRisk = sec.blocks.some((b) => isRiskOrSeam(b));
+      const allDone = sec.blocks.length > 0 && sec.blocks.every((b) => statusOf(b.block_id) === "verified");
+      dots.replaceChildren(
+        ...[
+          hasFlag ? h("i", { class: "td-flag", title: t("tocSectionFlagged") }) : null,
+          hasRisk ? h("i", { class: "td-risk", title: t("tocSectionRisk") }) : null,
+          allDone ? h("i", { class: "td-done", title: t("tocSectionDone") }) : null,
+        ].filter(Boolean)
+      );
+    }
+  }
+  function renderToc() {
+    const list = $("#tocList"), count = $("#tocCount");
+    tocEls.clear();
+    if (!list) return;
+    if (count) count.textContent = String(TOC_SECTIONS.length);
+    if (!TOC_SECTIONS.length) {
+      list.replaceChildren();
+      setTocOpen(false, false);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const sec of TOC_SECTIONS) {
+      const depth = clamp(sec.level - TOC_MIN_LVL, 0, 3);
+      const btn = h(
+        "button",
+        {
+          type: "button",
+          class: `toc-item lvl-${depth}`,
+          "data-toc-id": sec.block_id,
+          title: sec.text,
+        },
+        h("span", { class: "toc-txt", text: sec.text }),
+        h("span", { class: "toc-dots" })
+      );
+      tocEls.set(sec.block_id, btn);
+      frag.append(h("li", null, btn));
+    }
+    list.replaceChildren(frag);
+    updateTocMarks();
+    setTocOpen(tocOpen, false);
+    if (activeTocId && tocEls.has(activeTocId)) tocEls.get(activeTocId).classList.add("is-active");
+  }
+  function setActiveTocForBlock(blockId) {
+    if (!TOC_SECTIONS.length) return;
+    const headingId = blockToHeadingId.get(blockId) || null;
+    if (headingId === activeTocId) return;
+    if (activeTocId && tocEls.has(activeTocId)) tocEls.get(activeTocId).classList.remove("is-active");
+    activeTocId = headingId;
+    if (activeTocId && tocEls.has(activeTocId)) {
+      const el = tocEls.get(activeTocId);
+      el.classList.add("is-active");
+      if (tocOpen && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ block: "nearest", behavior: "auto" });
+      }
+    }
+  }
+
   const FILTERS = [
     ["all", () => true],
     ["risk", isRiskOrSeam],
@@ -1819,7 +2000,15 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     set("#hintRoi", t("hintRoi"));
     set("#hintFrame", t("hintFrame"));
     set("#hintZoom", t("hintZoom"));
+    set("#hintToc", t("hintToc"));
     attr("#progress", "title", t("progressTitle"));
+    set("#tocToggle", TOC_SECTIONS.length ? `${t("tocLabel")} (${TOC_SECTIONS.length})` : t("tocLabel"));
+    attr("#tocToggle", "title", t("tocTitle"));
+    set("#tocTitle", t("tocLabel"));
+    attr("#tocRail", "aria-label", t("tocAria"));
+    attr("#tocNav", "aria-label", t("tocAria"));
+    attr("#tocClose", "title", t("tocHideTitle"));
+    attr("#tocClose", "aria-label", t("tocHideTitle"));
     set("#provToggle", t("provenance"));
     attr("#provToggle", "title", t("provenanceTitle"));
     set("#resetBtn", t("reset"));
@@ -1872,6 +2061,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     renderTop();
     renderFilters();
     renderBlocks();
+    renderToc();
     renderFilm();
     renderTimeline();
     renderDrawer();
@@ -1949,6 +2139,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     $("#progressTxt").replaceChildren(t("reviewed", { done: v + f, total: BL.length }) + " · ", h("span", { class: "v", text: `✓${v}` }), " ", h("span", { class: "f", text: `⚑${f}` }));
     $("#pbarV").style.width = (v / total) * 100 + "%";
     $("#pbarF").style.width = (f / total) * 100 + "%";
+    updateTocMarks();
   }
 
   /* =================== DOCUMENT =================== */
@@ -2532,6 +2723,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     if (scroll) el.scrollIntoView({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
     if (focus) el.focus({ preventScroll: true });
     try { history.replaceState(null, "", "#" + id); } catch { /* some browsers restrict on file:// */ }
+    setActiveTocForBlock(id);
     updateRiskPos();
   }
 
@@ -2822,6 +3014,38 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       const on = e.currentTarget.getAttribute("aria-pressed") !== "true";
       e.currentTarget.setAttribute("aria-pressed", String(on)); $("#doc").classList.toggle("prov-off", !on);
     });
+    const tocToggle = $("#tocToggle");
+    if (tocToggle) tocToggle.addEventListener("click", toggleToc);
+    const tocClose = $("#tocClose");
+    if (tocClose) tocClose.addEventListener("click", () => setTocOpen(false, true));
+    const tocList = $("#tocList");
+    if (tocList) {
+      tocList.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-toc-id]");
+        if (!btn) return;
+        const id = btn.dataset.tocId;
+        if (blockById.has(id)) activateBlock(id);
+      });
+    }
+    const docScroll = $("#docScroll");
+    if (docScroll && TOC_SECTIONS.length) {
+      let tocRaf = 0;
+      docScroll.addEventListener("scroll", () => {
+        if (tocRaf) return;
+        tocRaf = requestAnimationFrame(() => {
+          tocRaf = 0;
+          const topEdge = docScroll.getBoundingClientRect().top + 110;
+          let current = TOC_SECTIONS[0].block_id;
+          for (const sec of TOC_SECTIONS) {
+            const el = blockEls.get(sec.block_id);
+            if (!el || el.hidden) continue;
+            if (el.getBoundingClientRect().top <= topEdge) current = sec.block_id;
+            else break;
+          }
+          setActiveTocForBlock(current);
+        });
+      }, { passive: true });
+    }
     $("#roiBtn").addEventListener("click", toggleRoi);
     $("#gridBtn").addEventListener("click", (e) => {
       const on = e.currentTarget.getAttribute("aria-pressed") !== "true";
@@ -2944,6 +3168,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
         case "[": stepFrame(-1); break;
         case "]": stepFrame(1); break;
         case "z": case "Z": zoomStage(); break;
+        case "o": case "O": toggleToc(); break;
         default: return;
       }
       e.preventDefault();
@@ -2952,10 +3177,12 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
 
   /* =================== BOOT =================== */
   initMermaid();
+  tocOpen = resolveInitialTocOpen();
   renderChrome();
   renderTop();
   renderFilters();
   renderBlocks();
+  renderToc();
   renderFilm();
   renderTimeline();
   renderDrawer();

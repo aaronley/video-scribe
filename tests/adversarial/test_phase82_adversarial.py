@@ -587,3 +587,135 @@ window.addEventListener("DOMContentLoaded", () => {
     assert [item.block_id for item in loaded.actionable_items] == ["blk_00001"]
     assert loaded.items[0].note == "Live browser sync note"
 
+
+def test_browser_toc_navigation_and_toggle(tmp_path: Path) -> None:
+    browser = _headless_browser()
+    if browser is None:
+        pytest.skip("no headless Chromium/Edge available")
+    work_dir = tmp_path / "toc_job"
+    store = JobStore(work_dir)
+    frame_path = work_dir / "keyframes" / "kf_000001.png"
+    frame_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (320, 180), color=(220, 220, 220)).save(frame_path)
+    store.upsert_keyframe(
+        KeyframeRecord(
+            frame_id="kf_000001",
+            seq_index=0,
+            timestamp_sec=0.5,
+            frame_index=15,
+            image_path=str(frame_path),
+            width=320,
+            height=180,
+            sharpness=100.0,
+            trigger_kind="initial",
+        )
+    )
+    store.save_merged_document(
+        MergedDocument(
+            job_id="toc_job",
+            title="TOC Test",
+            source_video=str(work_dir / "src.mp4"),
+            detected_mode=MotionMode.PAGE_FLIP,
+            blocks=[
+                DocumentBlock(
+                    block_id="h1",
+                    block_type=BlockType.HEADING,
+                    heading_level=1,
+                    text="Chapter 1",
+                    order_index=0,
+                    provenance=ProvenanceRef(
+                        frame_ids=["kf_000001"],
+                        timestamp_start=0.5,
+                        timestamp_end=0.5,
+                        batch_id="batch_0000",
+                    ),
+                ),
+                DocumentBlock(
+                    block_id="p1",
+                    block_type=BlockType.PARAGRAPH,
+                    text="Intro text.",
+                    order_index=1,
+                    provenance=ProvenanceRef(
+                        frame_ids=["kf_000001"],
+                        timestamp_start=0.5,
+                        timestamp_end=0.5,
+                        batch_id="batch_0000",
+                    ),
+                ),
+                DocumentBlock(
+                    block_id="h2",
+                    block_type=BlockType.HEADING,
+                    heading_level=2,
+                    text="Section 1.1",
+                    order_index=2,
+                    provenance=ProvenanceRef(
+                        frame_ids=["kf_000001"],
+                        timestamp_start=0.5,
+                        timestamp_end=0.5,
+                        batch_id="batch_0000",
+                    ),
+                ),
+            ],
+        )
+    )
+    artifact = VideoScribePipeline(AppConfig(), work_root=tmp_path).generate_report(
+        "toc_job"
+    )
+    harness_js = r"""
+(() => {
+  const results = [];
+  const check = (name, ok) => results.push({ name, ok: !!ok });
+  const rail = document.querySelector("#tocRail");
+  const toggle = document.querySelector("#tocToggle");
+  const items = document.querySelectorAll("#tocList [data-toc-id]");
+  check("toc-open-on-desktop", !!rail && rail.hidden === false);
+  check("toc-toggle-visible", !!toggle && toggle.hidden === false);
+  check("toc-item-count", items.length === 2);
+  const h2Btn = document.querySelector('#tocList [data-toc-id="h2"]');
+  h2Btn.click();
+  check("toc-jump-activates-h2", document.querySelector("#b-h2").classList.contains("is-active"));
+  check("toc-active-highlights-h2", h2Btn.classList.contains("is-active"));
+  toggle.click();
+  check("toc-toggle-hides", rail.hidden === true);
+  toggle.click();
+  check("toc-toggle-reopens", rail.hidden === false);
+  const out = document.createElement("pre");
+  out.id = "vs-results";
+  out.textContent = JSON.stringify(results);
+  document.body.appendChild(out);
+})();
+"""
+    harness = artifact.path.with_name("toc_harness.html")
+    raw_html = artifact.path.read_text(encoding="utf-8")
+    harness.write_text(
+        raw_html.replace("</body>", f"<script>{harness_js}</script></body>", 1),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [
+            str(browser),
+            "--headless",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--window-size=1440,900",
+            f"--user-data-dir={tmp_path / 'toc_profile'}",
+            "--virtual-time-budget=3000",
+            "--dump-dom",
+            harness.resolve().as_uri(),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    match = re.search(r'<pre id="vs-results">(.*?)</pre>', completed.stdout, re.DOTALL)
+    assert match is not None, completed.stdout[-2000:]
+    results = json.loads(html_mod.unescape(match.group(1)))
+    failures = [entry for entry in results if not entry["ok"]]
+    assert not failures, failures
+
+
