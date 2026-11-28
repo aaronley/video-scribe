@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：Phase 3.3 完成，正式启动 Phase 4（提案 A）
+> 最近更新：Phase 6 完成，确认 Phase 7（本地 GPU 识别后端）→ Phase 8（多视频合集批量提取）演进排期
 
 ---
 
@@ -16,20 +16,29 @@
 
 ---
 
-## 进行中（Active）
+## 下一阶段排期（Planned Roadmap）
 
-> 当前无进行中的新阶段；可从下方待办提案（待办 D / E）按需立项。
+### Phase 7.1（下一优先）：本地 OpenAI-Compatible 视觉后端增强（RTX 5070 Ti 零 API 费用）
+- **定位**：直接对接本机 Ollama / LM Studio / vLLM / llama.cpp 的 `localhost` OpenAI 兼容视觉接口（如 Qwen2.5-VL-7B / Qwen3-VL-8B / olmOCR-7B），**不向主 `.venv` 引入任何 CUDA/PyTorch 重依赖**。
+- **核心改动**：
+  - 允许 `localhost`/`127.0.0.1` 免填云端 `api_key`（内置本地 provider/preset 配置与零费用统计）。
+  - 支持本地模型友好的小批/单帧识别（`batch_size: 1–2`）+ 宽松 JSON 容错修复（兼容无 strict `json_schema` 的本地推理端）。
+  - 串联 Phase 6 `enhance_document_image`（仅对送入 VLM 的内存副本做白底去摩尔纹增强，保持 `keyframes/` 原始无损），提升本地模型小字/公式识别率。
+  - 与 Phase 4 `revise --vlm` 形成 **“本地 95% 零费用初提 + 云端 5% 疑难图/Mermaid 精准返工”** 混合闭环。
+
+### Phase 7.2（专业文档引擎 + 消化待办 D）：PaddleOCR-VL / MinerU 独立后端插件 & 复杂排版校验
+- **定位**：通过独立 HTTP Sidecar 或独立进程插件接入 **PaddleOCR-VL / MinerU**（独立虚拟环境隔离 CUDA 依赖），输出标准 `BatchRecognitionResult` IR 无缝接入现有拼接、导出与审阅闭环。
+- **联动待办 D（复杂文档算法深化）**：
+  - 借助专业文档模型天然改善双栏论文阅读序、学术公式与密集表格提取，同时在 `stitching/` 层补齐跨多屏长表格列数对齐与重复表头剔除、LaTeX 括号/环境静态语法校验（异常自动打风险标签并在报告高亮）。
+  - 扩充 `video-scribe benchmark` 合成对抗场景（双栏 + 跨多屏长表 + 模拟摩尔纹）。
+
+### Phase 8（待办 E）：多视频合集批量提取（整章/整书一键成稿）
+- **前提**：建在 Phase 7 本地零费用识别之上，使多段章节录屏（5–20 个视频）批量连跑零 API 压力。
+- **规划方向**：新增 `video-scribe batch-extract <dir>`，支持队列断点提取、按章/节顺序合并输出统一带目录的 Markdown / `.docx` 与跨视频全局时间戳溯源报告；可选支持音轨 ASR 字幕按时间戳对齐为讲师补充脚注。
 
 ---
 
-## 后续待办提案（Backlog — 待决策是否启动）
+## 架构技术选型备忘（已评估归档）
 
-以下提案已记录归档，后续按实际使用优先级由人工拍板决定是否立项推进：
-
-### 待办 D：复杂文档算法深化（双栏排版 / 跨多屏长表格 / 公式校验）
-- **痛点**：双栏论文/教材 PDF、跨 3 屏以上大表格及复杂 `\begin{align}` 公式易出现左右栏串行、重复表头或列数错位。
-- **规划方向**：双栏自动阅读序切分、跨屏表格列数对齐与重复表头剔除、LaTeX 括号/环境静态语法校验（异常自动打风险标签在报告高亮），同步扩充 `video-scribe benchmark` 合成对抗场景（双栏 + 跨多屏长表 + 模拟摩尔纹）。
-
-### 待办 E：多视频合集批量提取（整章/整书一键成稿）
-- **痛点**：整本书或系列课程常分为多段录屏（5–20 个文件），需要逐段执行并手工合并文档。
-- **规划方向**：新增 `video-scribe batch-extract <dir>`，支持队列断点提取、按章/节顺序合并输出统一带目录的 Markdown / `.docx` 与跨视频全局时间戳溯源报告；可选支持音轨 ASR 字幕按时间戳对齐为讲师补充脚注。
+- **随机抽帧提速**：不引入已停更且 Windows/VFR 兼容风险高的 `decord`；未来处理数小时 4K 超长录屏若出现抓帧瓶颈，优先采用 **FFmpeg 单次 `select` 过滤批量导帧**或 **PyAV (`av`)**。
+- **Word / Mermaid 导出**：继续保持 **Pandoc + 内置 MIT `mermaid@11.17.2` + 本机 headless Edge/Chrome** 路线，零 Node.js 与零外网依赖。
