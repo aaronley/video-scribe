@@ -37,8 +37,9 @@ Each block is one of:
 
 HARD RULES
 1. Reading order: top-to-bottom, left-to-right through the document, never the UI chrome.
-2. Ignore browser tabs, address bars, taskbars, menus, scrollbars, cursors, clocks and \
-notifications. Never transcribe them and never let them become blocks.
+2. Ignore browser tabs, address bars, taskbars, menus, scrollbars, cursors, clocks, \
+notifications, and repeated book/PDF running page headers or footers. Never transcribe them \
+and never let them become blocks.
 3. Never invent content that is not visibly readable. If a character is ambiguous, use the \
 most plausible reading and lower the optional "confidence" value (0.0-1.0).
 4. Scrolling overlap: the same paragraph, table row or code line may appear in consecutive \
@@ -54,8 +55,8 @@ language identifier (lowercase, e.g. python, bash, json) in "language" (null whe
 9. Figures: "bbox" must be normalized [x1,y1,x2,y2] inside the frame that shows the figure \
 (values 0.0-1.0); "frame_index" is the 0-based image index in this request. Only provide \
 "mermaid_code" when you can reproduce it faithfully; otherwise null.
-10. Headings: heading_level 1-6 reflects visual hierarchy. Put numbering such as "3.2" in \
-"numbering" and keep it out of "text" only when clearly a section number.
+10. Headings: heading_level 1-6 reflects visual hierarchy. Put section numbering such as \
+"3.2" in "numbering" and do NOT repeat that numbering prefix at the start of "text".
 11. Headings, tables, equations and code belong to the document; keep their order even when \
 a page flip repeats a header or footer.
 12. Return {"blocks": []} when the frames contain no document content.

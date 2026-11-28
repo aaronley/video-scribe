@@ -981,6 +981,26 @@ def _model_is_available(target: str, available: Sequence[str]) -> bool:
     return any(_normalize_model_name(candidate) == wanted for candidate in available)
 
 
+def _is_ollama_thinking_model_tag(model: str) -> bool:
+    """Return True when an Ollama model tag is known to default to thinking mode.
+
+    On dense OCR JSON extraction, thinking-default Ollama tags such as
+    ``qwen3-vl:8b`` (renderer ``qwen3-vl-thinking``) can spend the entire token
+    budget inside ``reasoning`` and return empty ``content``. Non-thinking
+    instruct tags (e.g. ``qwen3-vl:8b-instruct``, ``qwen2.5vl:7b``) return False.
+    """
+    normalized = model.strip().lower()
+    if not normalized:
+        return False
+    name_part, sep, tag_part = normalized.partition(":")
+    base_name = name_part.rsplit("/", 1)[-1]
+    if base_name.endswith("-thinking") or (sep and "thinking" in tag_part):
+        return True
+    if base_name == "qwen3-vl":
+        return not (sep and "instruct" in tag_part)
+    return False
+
+
 def _health_hint(config: RecognitionConfig, *, is_local: bool) -> str:
     if is_local:
         return (
@@ -1142,11 +1162,21 @@ def check_vlm_endpoint(
         )
 
     model_found = _model_is_available(config.model, models)
+    hint: str | None = None
+    if not model_found:
+        hint = _health_hint(config, is_local=is_local)
+    elif config.provider == "ollama" and _is_ollama_thinking_model_tag(config.model):
+        hint = (
+            f"Warning: '{config.model}' enables thinking mode by default in Ollama and "
+            "may exhaust max_tokens before emitting JSON on dense OCR pages. Prefer a "
+            "non-thinking instruct tag (e.g. qwen3-vl:8b-instruct or qwen2.5vl:7b) and "
+            "start Ollama with OLLAMA_CONTEXT_LENGTH=16384."
+        )
     return VLMHealthCheck(
         **base_result,
         reachable=True,
         model_found=model_found,
         available_models=models[:50],
         error=None,
-        hint=None if model_found else _health_hint(config, is_local=is_local),
+        hint=hint,
     )

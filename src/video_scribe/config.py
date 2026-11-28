@@ -178,6 +178,7 @@ class StitchingConfig(BaseModel):
     dedup_low_threshold: float = Field(default=0.55, ge=0.1, le=0.95)
     enable_llm_arbiter: bool = True
     normalize_headings: bool = True
+    filter_running_headers: bool = True
 
     @model_validator(mode="after")
     def _validate_thresholds(self) -> StitchingConfig:

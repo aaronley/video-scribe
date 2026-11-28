@@ -1,14 +1,23 @@
-# Local VLM backend for a single RTX 5070 Ti (16 GB VRAM).
-# Start Ollama first: `ollama serve` and `ollama pull qwen2.5vl:7b`.
-# Use with: video-scribe extract <video> -c config/local_ollama.yaml
+# Local VLM backend for a single 16 GB GPU (tested on RTX 5070 Ti).
+#
+# Start Ollama with at least 16384 context (Ollama defaults to 4096 on 16 GB GPUs,
+# which can truncate multimodal OCR JSON responses):
+#   OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_FLASH_ATTENTION=1 ollama serve
+#
+# Pull a NON-THINKING instruct vision model (avoid thinking-default tags such as
+# `qwen3-vl:8b`, which may exhaust max_tokens inside reasoning before emitting JSON):
+#   ollama pull qwen3-vl:8b-instruct    # recommended on 16 GB VRAM (~7.9 GB @ 16K ctx)
+#   # or: ollama pull qwen2.5vl:7b
+#
 # Verify with: video-scribe check-vlm -c config/local_ollama.yaml
+# Extract with: video-scribe extract <video> -c config/local_ollama.yaml
 #
 # The `ollama` provider preset already fills base_url, model, batching,
 # concurrency, timeout, and image_detail; values below are explicit for clarity.
 recognition:
   provider: ollama
   base_url: http://127.0.0.1:11434/v1
-  model: qwen2.5vl:7b
+  model: qwen3-vl:8b-instruct
   # 16 GB VRAM leaves little room for parallel vision requests.
   batch_size_scroll: 1
   batch_size_page: 2

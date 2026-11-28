@@ -43,6 +43,41 @@ def output_stem(document: MergedDocument) -> str:
     return slug
 
 
+def format_heading_text(block: DocumentBlock) -> str:
+    """Format heading text with optional ``heading_numbering`` without duplicating prefixes.
+
+    Local 7B-8B VLMs frequently put ``"1.1.2"`` in ``heading_numbering`` while also
+    including ``"1.1.2 Title"`` in ``text``. Deduplicate only on clean token
+    boundaries so ``"1.1"`` never collides with ``"1.1.2 Title"`` or ``"1"`` with
+    ``"100 Tips"``.
+    """
+    numbering = " ".join((block.heading_numbering or "").split())
+    text = " ".join(block.text.split())
+    if not numbering:
+        return text
+    if not text:
+        return numbering
+
+    candidates = [numbering]
+    if numbering.endswith((".", "、")) and len(numbering) > 1:
+        candidates.append(numbering[:-1])
+
+    folded_text = text.casefold()
+    for prefix in candidates:
+        folded_prefix = prefix.casefold()
+        if not folded_text.startswith(folded_prefix):
+            continue
+        rest = text[len(prefix) :]
+        if not rest:
+            return text
+        first = rest[0]
+        if first.isspace() or first in {"、", ":", "：", "-", "—", "–", ")", "）"}:
+            return text
+        if first == "." and (len(rest) == 1 or not rest[1].isalnum()):
+            return text
+    return f"{numbering} {text}"
+
+
 def should_prepend_title(document: MergedDocument) -> bool:
     """Return True if an explicit top-level H1 title should be prepended."""
     title = " ".join(document.title.split())
@@ -55,11 +90,7 @@ def should_prepend_title(document: MergedDocument) -> bool:
     if first_heading is None:
         return True
     heading_text = " ".join(first_heading.text.split())
-    numbered_text = (
-        f"{first_heading.heading_numbering.strip()} {heading_text}"
-        if first_heading.heading_numbering
-        else heading_text
-    )
+    numbered_text = format_heading_text(first_heading)
     return title not in {heading_text, numbered_text}
 
 
@@ -282,8 +313,8 @@ def render_markdown(
         rendered = ""
         if block.block_type == BlockType.HEADING:
             level = max(1, min(6, block.heading_level or 2))
-            prefix = f"{block.heading_numbering} " if block.heading_numbering else ""
-            rendered = f"{'#' * level} {prefix}{block.text.strip()}"
+            heading_line = format_heading_text(block)
+            rendered = f"{'#' * level} {heading_line}" if heading_line else ""
         elif block.block_type == BlockType.PARAGRAPH:
             rendered = block.text.strip()
         elif block.block_type == BlockType.LIST:

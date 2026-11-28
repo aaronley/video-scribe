@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from PIL import Image
 
 from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
-from video_scribe.schemas.document_ir import BlockType, DocumentBlock
+from video_scribe.schemas.document_ir import BatchRecognitionResult, BlockType, DocumentBlock
 from video_scribe.schemas.video import KeyframeRecord
 
 _MERMAID_HEADERS = {
@@ -39,6 +40,113 @@ _MERMAID_HEADERS = {
 }
 
 _FENCE_RE = re.compile(r"^\s*```")
+_RUNNING_HEADER_MIN_RUNS = 3
+_RUNNING_HEADER_MIN_CHARS = 3
+_RUNNING_HEADER_MAX_CHARS = 80
+_RUNNING_HEADER_EDGE_RATIO = 0.75
+
+
+def _canonical_header_key(block: DocumentBlock) -> str | None:
+    """Return a normalized single-line key if ``block`` can be a running page header/footer."""
+    if block.block_type not in {BlockType.HEADING, BlockType.PARAGRAPH}:
+        return None
+    if block.truncated_top or block.truncated_bottom or block.continued_from_prev:
+        return None
+    raw_text = block.text.strip()
+    if not raw_text or "\n" in raw_text or "\r" in raw_text:
+        return None
+
+    collapsed = " ".join(raw_text.split())
+    numbering = " ".join((block.heading_numbering or "").split())
+    if block.block_type == BlockType.HEADING and numbering:
+        folded = collapsed.casefold()
+        folded_num = numbering.casefold()
+        already_prefixed = False
+        if folded.startswith(folded_num):
+            rest = collapsed[len(numbering) :]
+            if not rest:
+                already_prefixed = True
+            elif rest[0].isspace() or rest[0] in {"、", ":", "：", "-", "—", "–", ")", "）"}:
+                already_prefixed = True
+            elif rest[0] == "." and (len(rest) == 1 or not rest[1].isalnum()):
+                already_prefixed = True
+        display = collapsed if already_prefixed else f"{numbering} {collapsed}"
+    else:
+        display = collapsed
+
+    if not (_RUNNING_HEADER_MIN_CHARS <= len(display) <= _RUNNING_HEADER_MAX_CHARS):
+        return None
+    return display.casefold()
+
+
+def filter_running_headers(
+    batches: Sequence[BatchRecognitionResult],
+) -> tuple[list[list[DocumentBlock]], int]:
+    """Strip repeated running page headers/footers before seam stitching.
+
+    A short single-line heading/paragraph is treated as a running page header or
+    footer only when it recurs across at least ``_RUNNING_HEADER_MIN_RUNS`` (3)
+    non-consecutive batch runs and at least 75% of its occurrences sit at a
+    batch boundary (first or last block).  If the first run opens the document
+    at ``batch 0, index 0``, that initial title block is preserved and only
+    later repetitions are removed.
+    """
+    copied: list[list[DocumentBlock]] = [
+        [block.model_copy(deep=True) for block in batch.blocks] for batch in batches
+    ]
+    if len(copied) < _RUNNING_HEADER_MIN_RUNS:
+        return copied, 0
+
+    occurrences: dict[str, list[tuple[int, int, bool]]] = defaultdict(list)
+    for batch_pos, blocks in enumerate(copied):
+        last_idx = len(blocks) - 1
+        for block_idx, block in enumerate(blocks):
+            key = _canonical_header_key(block)
+            if key is None:
+                continue
+            is_edge = block_idx == 0 or block_idx == last_idx
+            occurrences[key].append((batch_pos, block_idx, is_edge))
+
+    drop_positions: set[tuple[int, int]] = set()
+    for hits in occurrences.values():
+        distinct_batches = sorted({batch_pos for batch_pos, _, _ in hits})
+        if len(distinct_batches) < _RUNNING_HEADER_MIN_RUNS:
+            continue
+
+        # Count non-consecutive batch runs so a real heading visible across
+        # adjacent scroll frames counts as a single run, never a running header.
+        run_count = 1
+        for prev_pos, cur_pos in zip(distinct_batches, distinct_batches[1:], strict=False):
+            if cur_pos > prev_pos + 1:
+                run_count += 1
+        if run_count < _RUNNING_HEADER_MIN_RUNS:
+            continue
+
+        edge_hits = sum(1 for _, _, is_edge in hits if is_edge)
+        if edge_hits / len(hits) < _RUNNING_HEADER_EDGE_RATIO:
+            continue
+
+        preserve_opening = any(
+            batch_pos == 0 and block_idx == 0 for batch_pos, block_idx, _ in hits
+        )
+        for batch_pos, block_idx, _ in hits:
+            if preserve_opening and batch_pos == 0 and block_idx == 0:
+                continue
+            drop_positions.add((batch_pos, block_idx))
+
+    if not drop_positions:
+        return copied, 0
+
+    filtered: list[list[DocumentBlock]] = []
+    for batch_pos, blocks in enumerate(copied):
+        filtered.append(
+            [
+                block
+                for block_idx, block in enumerate(blocks)
+                if (batch_pos, block_idx) not in drop_positions
+            ]
+        )
+    return filtered, len(drop_positions)
 
 
 def normalize_heading_hierarchy(

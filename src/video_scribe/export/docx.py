@@ -24,6 +24,7 @@ from video_scribe.export.markdown import (
     _is_valid_mermaid,
     _render_list,
     count_assets,
+    format_heading_text,
     output_stem,
     render_markdown,
     should_prepend_title,
@@ -1078,8 +1079,9 @@ def _build_python_docx(
     for block_index, block in enumerate(document_ir.blocks):
         if block.block_type == BlockType.HEADING:
             level = max(1, min(6, block.heading_level or 2))
-            prefix = f"{block.heading_numbering} " if block.heading_numbering else ""
-            document.add_heading(f"{prefix}{block.text.strip()}", level=level)
+            heading_line = format_heading_text(block)
+            if heading_line:
+                document.add_heading(heading_line, level=level)
         elif block.block_type == BlockType.PARAGRAPH:
             document.add_paragraph(block.text.strip())
         elif block.block_type == BlockType.LIST:

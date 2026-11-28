@@ -17,7 +17,7 @@ from video_scribe.schemas.pipeline import StitchDecision, StitchDecisionKind
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
 from video_scribe.stitching.aligner import align_overlap
 from video_scribe.stitching.healer import heal_boundary
-from video_scribe.stitching.normalizer import normalize_document_blocks
+from video_scribe.stitching.normalizer import filter_running_headers, normalize_document_blocks
 
 # Synchronous boundary arbiter (must be called outside any active asyncio event loop,
 # or backed by a synchronous httpx.Client — never asyncio.run inside a running loop).
@@ -73,16 +73,24 @@ class DocumentStitcher:
                 [],
             )
 
-        merged_blocks = [b.model_copy(deep=True) for b in sorted_batches[0].blocks]
+        if self.config.filter_running_headers:
+            batch_blocks, stripped_headers = filter_running_headers(sorted_batches)
+        else:
+            batch_blocks = [
+                [b.model_copy(deep=True) for b in batch.blocks] for batch in sorted_batches
+            ]
+            stripped_headers = 0
+
+        merged_blocks = list(batch_blocks[0])
         decisions: list[StitchDecision] = []
-        deduplicated_blocks = 0
+        deduplicated_blocks = stripped_headers
         healed_boundaries = 0
         llm_arbitrated_boundaries = 0
 
         for idx in range(1, len(sorted_batches)):
             left_batch_id = sorted_batches[idx - 1].batch_id
             right_batch = sorted_batches[idx]
-            right_blocks = [b.model_copy(deep=True) for b in right_batch.blocks]
+            right_blocks = list(batch_blocks[idx])
 
             if not right_blocks:
                 decisions.append(
