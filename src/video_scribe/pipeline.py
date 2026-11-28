@@ -8,7 +8,7 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +30,15 @@ from video_scribe.ingest.extractor import (
     extract_keyframes,
     inspect_video,
     plan_segments,
+)
+from video_scribe.ingest.images import (
+    IMAGE_SEQUENCE_CODEC,
+    ImageSortMode,
+    discover_images,
+    ingest_image_sequence,
+    probe_image_sequence,
+    resolve_image_motion_mode,
+    resolve_source_display_path,
 )
 from video_scribe.ingest.probe import probe_video
 from video_scribe.recognition.base import RecognizerBackend
@@ -126,6 +135,9 @@ class RevisionApplyResult:
 
 _REVISABLE_STAGES = frozenset(
     {StageName.STITCH, StageName.EXPORT, StageName.DONE}
+)
+_PRE_EXTRACT_STAGES = frozenset(
+    {StageName.INIT, StageName.PROBE, StageName.SCAN}
 )
 
 
@@ -398,6 +410,228 @@ class VideoScribePipeline:
             plan_path=plan_path,
         )
 
+    def _prepare_image_sequence_job(
+        self,
+        inputs: Sequence[Path],
+        *,
+        job_id: str | None,
+        mode: MotionMode,
+        sort_mode: ImageSortMode,
+        recursive: bool,
+        work_dir: Path | None,
+    ) -> tuple[JobStore, JobManifest, list[KeyframeRecord]]:
+        """Validate, fingerprint, and atomically materialize an image-sequence job."""
+        validated_job_id = _plain_job_dir_name(job_id) if job_id is not None else None
+        ordered_paths, effective_sort = discover_images(
+            inputs, sort_mode=sort_mode, recursive=recursive
+        )
+        display_path = resolve_source_display_path(inputs, ordered_paths)
+        meta = probe_image_sequence(
+            ordered_paths,
+            source_display_path=display_path,
+            effective_sort=effective_sort,
+            requested_mode=mode,
+        )
+        resolved_mode = resolve_image_motion_mode(mode)
+        resolved_job_id = validated_job_id or make_job_id(meta)
+        resolved_work_dir = (
+            Path(work_dir) if work_dir is not None else self.work_root / resolved_job_id
+        )
+        store = JobStore(resolved_work_dir)
+        manifest = store.load_manifest()
+        if manifest is not None:
+            if manifest.video_meta.codec != IMAGE_SEQUENCE_CODEC:
+                raise PipelineError(
+                    f"Work directory {resolved_work_dir} belongs to a video job "
+                    f"(codec={manifest.video_meta.codec!r}), not an image sequence; "
+                    "choose a new --job-id/--work-dir"
+                )
+            if manifest.video_meta.sha256_head != meta.sha256_head:
+                raise PipelineError(
+                    f"Work directory {resolved_work_dir} belongs to a different image "
+                    "sequence or sort order (sha256_head mismatch); choose a new "
+                    "--job-id/--work-dir"
+                )
+            manifest = manifest.model_copy(
+                update={
+                    "video_meta": meta,
+                    "requested_mode": mode,
+                    "status": JobStatus.RUNNING,
+                    "error_message": None,
+                    "updated_at": utc_now_iso(),
+                }
+            )
+        else:
+            now = utc_now_iso()
+            manifest = JobManifest(
+                job_id=resolved_job_id,
+                video_meta=meta,
+                requested_mode=mode,
+                detected_mode=resolved_mode,
+                current_stage=StageName.PROBE,
+                status=JobStatus.RUNNING,
+                created_at=now,
+                updated_at=now,
+            )
+        store.save_manifest(manifest)
+
+        existing = store.load_keyframes()
+        needs_ingest = (
+            manifest.current_stage in _PRE_EXTRACT_STAGES
+            or len(existing) != len(ordered_paths)
+            or not self._image_keyframes_intact(existing, store.work_dir)
+        )
+        if not needs_ingest:
+            return store, manifest, existing
+
+        try:
+            refreshed = store.update_manifest(
+                current_stage=StageName.SCAN,
+                status=JobStatus.RUNNING,
+                total_keyframes=0,
+                error_message=None,
+            )
+            if refreshed is not None:
+                manifest = refreshed
+            store.delete_keyframes_for_segment(0)
+            if store.keyframes_dir.is_dir():
+                for stale in store.keyframes_dir.glob("kf_*.png"):
+                    stale.unlink(missing_ok=True)
+
+            self._progress(
+                f"Stage 1-2: ingesting {len(ordered_paths)} image(s) "
+                f"(sort={effective_sort}, mode={resolved_mode.value})"
+            )
+            ingest_result = ingest_image_sequence(
+                ordered_paths,
+                store.work_dir,
+                store,
+                meta=meta,
+                requested_mode=mode,
+                progress=self._progress,
+            )
+            refreshed = store.update_manifest(
+                current_stage=StageName.EXTRACT_FRAMES,
+                detected_mode=ingest_result.detected_mode,
+                total_keyframes=len(ingest_result.keyframes),
+                roi=ingest_result.roi,
+                last_completed_segment=0,
+            )
+            if refreshed is not None:
+                manifest = refreshed
+            return store, manifest, ingest_result.keyframes
+        except Exception as exc:
+            store.update_manifest(
+                status=JobStatus.FAILED,
+                error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
+            )
+            raise
+
+    def extract_images(
+        self,
+        inputs: Sequence[Path],
+        *,
+        job_id: str | None = None,
+        mode: MotionMode = MotionMode.PAGE_FLIP,
+        sort_mode: ImageSortMode = "auto",
+        recursive: bool = False,
+        work_dir: Path | None = None,
+        output_dir: Path | None = None,
+        photo_enhance: str | None = None,
+    ) -> PipelineResult:
+        """Reconstruct a structured document directly from ordered document photos."""
+        store, manifest, _keyframes = self._prepare_image_sequence_job(
+            inputs,
+            job_id=job_id,
+            mode=mode,
+            sort_mode=sort_mode,
+            recursive=recursive,
+            work_dir=work_dir,
+        )
+        return self._continue(
+            store,
+            manifest,
+            Path(manifest.video_meta.path),
+            output_dir=output_dir,
+            photo_enhance=photo_enhance,
+        )
+
+    def scan_images(
+        self,
+        inputs: Sequence[Path],
+        *,
+        job_id: str | None = None,
+        mode: MotionMode = MotionMode.PAGE_FLIP,
+        sort_mode: ImageSortMode = "auto",
+        recursive: bool = False,
+        work_dir: Path | None = None,
+    ) -> ScanResult:
+        """Ingest ordered photos offline and write ``batches_plan.json`` (no VLM calls)."""
+        store, manifest, keyframes = self._prepare_image_sequence_job(
+            inputs,
+            job_id=job_id,
+            mode=mode,
+            sort_mode=sort_mode,
+            recursive=recursive,
+            work_dir=work_dir,
+        )
+        try:
+            detected_mode = manifest.detected_mode
+            batch_size = (
+                self.config.recognition.batch_size_scroll
+                if detected_mode == MotionMode.SCROLL
+                else self.config.recognition.batch_size_page
+            )
+            planned = plan_batches(keyframes, batch_size=batch_size)
+            payload = {
+                "job_id": manifest.job_id,
+                "source_video": manifest.video_meta.path,
+                "detected_mode": detected_mode.value,
+                "total_keyframes": len(keyframes),
+                "batches": [
+                    {
+                        "batch_id": batch.batch_id,
+                        "batch_index": batch.batch_index,
+                        "frame_ids": [record.frame_id for record in batch.keyframes],
+                        "image_paths": [record.image_path for record in batch.keyframes],
+                        "timestamps_sec": [
+                            record.timestamp_sec for record in batch.keyframes
+                        ],
+                    }
+                    for batch in planned
+                ],
+            }
+            plan_path = store.work_dir / "batches_plan.json"
+            _write_json_atomic(plan_path, payload)
+            refreshed = store.update_manifest(
+                current_stage=StageName.EXTRACT_FRAMES,
+                status=JobStatus.PAUSED,
+                total_keyframes=len(keyframes),
+                total_batches=len(planned),
+                roi=manifest.roi,
+                detected_mode=detected_mode,
+            )
+            if refreshed is not None:
+                manifest = refreshed
+        except Exception as exc:
+            store.update_manifest(
+                status=JobStatus.FAILED,
+                error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
+            )
+            raise
+
+        self._progress(
+            f"Image scan complete: {len(keyframes)} image(s) -> "
+            f"{len(planned)} batches ({plan_path})"
+        )
+        return ScanResult(
+            job_id=manifest.job_id,
+            work_dir=store.work_dir,
+            manifest=manifest,
+            keyframes=keyframes,
+            plan_path=plan_path,
+        )
+
     def import_batches(
         self,
         batches_source: Path,
@@ -546,6 +780,26 @@ class VideoScribePipeline:
         manifest = store.load_manifest()
         if manifest is None:
             raise PipelineError(f"No job manifest found in {store.work_dir}")
+        if manifest.video_meta.codec == IMAGE_SEQUENCE_CODEC:
+            if video_path is not None:
+                raise PipelineError(
+                    "Cannot pass --video when resuming an image_sequence job"
+                )
+            self._validate_image_sequence_ready(store, manifest)
+            manifest = manifest.model_copy(
+                update={
+                    "status": JobStatus.RUNNING,
+                    "error_message": None,
+                    "updated_at": utc_now_iso(),
+                }
+            )
+            store.save_manifest(manifest)
+            return self._continue(
+                store,
+                manifest,
+                Path(manifest.video_meta.path),
+                output_dir=output_dir,
+            )
         path = Path(video_path) if video_path is not None else Path(manifest.video_meta.path)
         if not path.is_file():
             raise FileNotFoundError(f"Source video not found for resume: {path}")
@@ -1125,7 +1379,43 @@ class VideoScribePipeline:
             )
         return ordered
 
+    @staticmethod
+    def _image_keyframes_intact(
+        keyframes: Sequence[KeyframeRecord], work_dir: Path
+    ) -> bool:
+        if not keyframes:
+            return False
+        keyframes_root = (Path(work_dir) / "keyframes").resolve()
+        for record in keyframes:
+            if not record.image_path or "\x00" in record.image_path:
+                return False
+            try:
+                resolved = Path(record.image_path).resolve()
+            except (OSError, RuntimeError, ValueError):
+                return False
+            if not resolved.is_file() or not resolved.is_relative_to(keyframes_root):
+                return False
+        return True
+
+    def _validate_image_sequence_ready(
+        self, store: JobStore, manifest: JobManifest
+    ) -> list[KeyframeRecord]:
+        keyframes = store.load_keyframes()
+        if (
+            manifest.current_stage in _PRE_EXTRACT_STAGES
+            or manifest.total_keyframes <= 0
+            or len(keyframes) != manifest.total_keyframes
+            or not self._image_keyframes_intact(keyframes, store.work_dir)
+        ):
+            raise PipelineError(
+                f"Image-sequence keyframes in {store.work_dir} are incomplete or "
+                "missing; re-run `video-scribe extract-images` or `scan-images`"
+            )
+        return keyframes
+
     def _needs_scan(self, manifest: JobManifest, keyframes: list[KeyframeRecord]) -> bool:
+        if manifest.video_meta.codec == IMAGE_SEQUENCE_CODEC:
+            return False
         plans = plan_segments(
             manifest.video_meta.duration_sec,
             segment_duration_sec=self.config.ingest.segment_duration_sec,
@@ -1134,7 +1424,7 @@ class VideoScribePipeline:
         final_segment = plans[-1].index if plans else -1
         return (
             not keyframes
-            or manifest.current_stage in {StageName.INIT, StageName.PROBE, StageName.SCAN}
+            or manifest.current_stage in _PRE_EXTRACT_STAGES
             or manifest.last_completed_segment < final_segment
         )
 
@@ -1144,6 +1434,8 @@ class VideoScribePipeline:
         manifest: JobManifest,
         video_path: Path,
     ) -> tuple[list[KeyframeRecord], JobManifest]:
+        if manifest.video_meta.codec == IMAGE_SEQUENCE_CODEC:
+            return self._validate_image_sequence_ready(store, manifest), manifest
         keyframes = store.load_keyframes()
         if self._needs_scan(manifest, keyframes):
             self._progress("Stage 1-2: probing / scanning keyframes")

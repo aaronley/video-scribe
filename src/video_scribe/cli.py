@@ -15,6 +15,7 @@ from rich.table import Table
 from video_scribe import __version__
 from video_scribe.config import PROVIDER_NAMES, AppConfig, load_config
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
+from video_scribe.ingest.images import IMAGE_SORT_MODES, ImageSortMode
 from video_scribe.pipeline import (
     PipelineError,
     PipelineResult,
@@ -76,6 +77,18 @@ def _parse_provider(value: str | None) -> str | None:
         )
         raise typer.Exit(code=2)
     return normalized
+
+
+def _parse_sort_mode(value: str) -> ImageSortMode:
+    """Normalize ``--sort`` for image-sequence commands (exit code 2 if invalid)."""
+    normalized = value.strip().lower()
+    if normalized not in IMAGE_SORT_MODES:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid sort mode {value!r}; "
+            f"use {', '.join(IMAGE_SORT_MODES)}"
+        )
+        raise typer.Exit(code=2)
+    return normalized  # type: ignore[return-value]
 
 
 def _recognition_overrides(
@@ -393,6 +406,148 @@ def scan(
             video,
             job_id=job_id,
             mode=requested_mode,
+            work_dir=work_dir,
+        )
+    except Exception as exc:
+        _fail(exc)
+        return
+    if as_json:
+        typer.echo(json.dumps(_scan_payload(result), ensure_ascii=False, indent=2))
+    else:
+        _print_scan(result)
+
+
+@app.command(name="extract-images")
+def extract_images(
+    inputs: Annotated[
+        list[Path],
+        typer.Argument(help="Ordered image files or directories containing document photos"),
+    ],
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+    ] = None,
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="Override the VLM base URL")
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override the VLM model name")
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="Layout mode: page, scroll, or auto (auto -> page)"),
+    ] = "page",
+    sort: Annotated[
+        str,
+        typer.Option("--sort", help="Photo ordering: " + ", ".join(IMAGE_SORT_MODES)),
+    ] = "auto",
+    recursive: Annotated[
+        bool,
+        typer.Option("--recursive", "-r", help="Recurse into subdirectories when scanning"),
+    ] = False,
+    job_id: Annotated[
+        str | None, typer.Option("--job-id", help="Explicit job id (default: timestamped)")
+    ] = None,
+    work_dir: Annotated[
+        Path | None, typer.Option("--work-dir", help="Job state directory override")
+    ] = None,
+    output_dir: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Export output directory")
+    ] = None,
+    enhance: Annotated[
+        str | None,
+        typer.Option(
+            "--enhance",
+            help="Photo enhancement: auto, on, or off (default: config value)",
+        ),
+    ] = None,
+) -> None:
+    """Reconstruct Markdown/Word documents directly from ordered document photos."""
+    enhance_value = _parse_enhance(enhance)
+    provider_value = _parse_provider(provider)
+    sort_value = _parse_sort_mode(sort)
+    recognition_overrides = _recognition_overrides(
+        provider=provider_value,
+        base_url=base_url,
+        model=model,
+        photo_enhance=enhance_value,
+    )
+    try:
+        requested_mode = MotionMode(mode)
+    except ValueError:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid mode {mode!r}; use page/scroll/auto"
+        )
+        raise typer.Exit(code=2) from None
+    pipeline = _pipeline(config, recognition_overrides=recognition_overrides)
+    try:
+        result = pipeline.extract_images(
+            inputs,
+            job_id=job_id,
+            mode=requested_mode,
+            sort_mode=sort_value,
+            recursive=recursive,
+            work_dir=work_dir,
+            output_dir=output_dir,
+            photo_enhance=enhance_value,
+        )
+    except Exception as exc:
+        _fail(exc)
+        return
+    _print_result(result)
+
+
+@app.command(name="scan-images")
+def scan_images(
+    inputs: Annotated[
+        list[Path],
+        typer.Argument(help="Ordered image files or directories containing document photos"),
+    ],
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="Layout mode: page, scroll, or auto (auto -> page)"),
+    ] = "page",
+    sort: Annotated[
+        str,
+        typer.Option("--sort", help="Photo ordering: " + ", ".join(IMAGE_SORT_MODES)),
+    ] = "auto",
+    recursive: Annotated[
+        bool,
+        typer.Option("--recursive", "-r", help="Recurse into subdirectories when scanning"),
+    ] = False,
+    job_id: Annotated[
+        str | None, typer.Option("--job-id", help="Explicit job id (default: timestamped)")
+    ] = None,
+    work_dir: Annotated[
+        Path | None, typer.Option("--work-dir", help="Job state directory override")
+    ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the scan result as JSON")
+    ] = False,
+) -> None:
+    """Ingest ordered photos offline and write ``batches_plan.json`` (no VLM calls)."""
+    sort_value = _parse_sort_mode(sort)
+    try:
+        requested_mode = MotionMode(mode)
+    except ValueError:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid mode {mode!r}; use page/scroll/auto"
+        )
+        raise typer.Exit(code=2) from None
+    pipeline = _pipeline(config, progress_to_stderr=as_json)
+    try:
+        result = pipeline.scan_images(
+            inputs,
+            job_id=job_id,
+            mode=requested_mode,
+            sort_mode=sort_value,
+            recursive=recursive,
             work_dir=work_dir,
         )
     except Exception as exc:
