@@ -1,0 +1,26 @@
+# Local VLM backend for a single RTX 5070 Ti (16 GB VRAM).
+# Start Ollama first: `ollama serve` and `ollama pull qwen2.5vl:7b`.
+# Use with: video-scribe extract <video> -c config/local_ollama.yaml
+# Verify with: video-scribe check-vlm -c config/local_ollama.yaml
+#
+# The `ollama` provider preset already fills base_url, model, batching,
+# concurrency, timeout, and image_detail; values below are explicit for clarity.
+recognition:
+  provider: ollama
+  base_url: http://127.0.0.1:11434/v1
+  model: qwen2.5vl:7b
+  # 16 GB VRAM leaves little room for parallel vision requests.
+  batch_size_scroll: 1
+  batch_size_page: 2
+  concurrency: 1
+  use_sequential_anchor: true
+  request_timeout_sec: 300.0
+  image_detail: auto
+  # No API key: the local endpoint is trusted.
+
+# Screen-photo enhancement runs on the CPU before images are sent to the VLM.
+ingest:
+  photo_enhance: auto
+
+export:
+  photo_enhance: auto

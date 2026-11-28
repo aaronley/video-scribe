@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import re
+import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from PIL import Image
@@ -21,6 +25,7 @@ from tenacity import (
 )
 
 from video_scribe.config import RecognitionConfig
+from video_scribe.ingest.enhance import enhance_pil_image
 from video_scribe.recognition.prompts import SYSTEM_PROMPT, build_user_prompt
 from video_scribe.schemas.document_ir import (
     BatchAnchorContext,
@@ -82,6 +87,251 @@ class _RetryableVLMError(VLMResponseError):
     """Internal marker for HTTP 429/5xx responses that tenacity should retry."""
 
 
+def is_local_endpoint(base_url: str) -> bool:
+    """True only for loopback HTTP(S) endpoints without embedded credentials."""
+    try:
+        parsed = urlparse((base_url or "").strip())
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+    except ValueError:
+        return False
+    if scheme not in {"http", "https"}:
+        return False
+    if not host:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = host.strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def recognition_is_configured(config: RecognitionConfig) -> bool:
+    """A backend is usable with an API key or a trusted loopback endpoint."""
+    return bool((config.api_key or "").strip()) or is_local_endpoint(config.base_url)
+
+
+def build_auth_headers(config: RecognitionConfig) -> dict[str, str]:
+    """Build request headers, never emitting an empty ``Authorization`` header."""
+    headers = {"Content-Type": "application/json"}
+    api_key = (config.api_key or "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    """Scrub a configured API key from diagnostic snippets and error strings."""
+    token = (secret or "").strip()
+    if not token:
+        return text
+    return text.replace(token, "[REDACTED]")
+
+
+def _encode_pil_to_data_uri(image: Image.Image, max_long_edge: int) -> str:
+    """Resize and JPEG-encode an in-memory image without touching the source file."""
+    width, height = image.size
+    longest = max(width, height)
+    if longest > max_long_edge:
+        scale = max_long_edge / float(longest)
+        resized = (
+            max(1, int(round(width * scale))),
+            max(1, int(round(height * scale))),
+        )
+        image = image.resize(resized, Image.Resampling.LANCZOS)
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=85, optimize=True)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}"
+
+
+def encode_image_data_uri(image_path: Path, config: RecognitionConfig) -> str:
+    """Enhance (in memory) and JPEG-encode a keyframe for VLM requests."""
+    with Image.open(image_path) as source:
+        if source.mode in {"RGBA", "LA"} or (
+            source.mode == "P" and "transparency" in source.info
+        ):
+            rgba = source.convert("RGBA")
+            image = Image.new("RGB", rgba.size, (255, 255, 255))
+            image.paste(rgba, mask=rgba.split()[-1])
+        elif source.mode != "RGB":
+            image = source.convert("RGB")
+        else:
+            image = source.copy()
+    if config.photo_enhance != "off":
+        enhanced, _result = enhance_pil_image(image, mode=config.photo_enhance)
+        image = enhanced
+    return _encode_pil_to_data_uri(image, config.max_image_long_edge)
+
+
+def repair_json_text(snippet: str) -> str:
+    """Repair common LLM JSON defects in a single string-aware pass."""
+    output: list[str] = []
+    index = 0
+    in_string = False
+    length = len(snippet)
+    while index < length:
+        char = snippet[index]
+        if in_string:
+            if char == "\\":
+                if index + 1 >= length:
+                    output.append("\\\\")
+                    index += 1
+                    continue
+                nxt = snippet[index + 1]
+                if nxt in '"\\/bfnrt':
+                    output.append(char)
+                    output.append(nxt)
+                    index += 2
+                    continue
+                if nxt == "u":
+                    hex_digits = snippet[index + 2 : index + 6]
+                    if len(hex_digits) == 4 and all(
+                        digit in "0123456789abcdefABCDEF" for digit in hex_digits
+                    ):
+                        output.append(snippet[index : index + 6])
+                        index += 6
+                        continue
+                    output.append("\\\\")
+                    index += 1
+                    continue
+                output.append("\\\\")
+                index += 1
+                continue
+            if char == '"':
+                output.append(char)
+                in_string = False
+                index += 1
+                continue
+            if char == "\n":
+                output.append("\\n")
+                index += 1
+                continue
+            if char == "\r":
+                output.append("\\r")
+                index += 1
+                continue
+            if char == "\t":
+                output.append("\\t")
+                index += 1
+                continue
+            output.append(char)
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            output.append(char)
+            index += 1
+            continue
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < length and snippet[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead < length and snippet[lookahead] in "}]":
+                index += 1
+                continue
+        output.append(char)
+        index += 1
+    if in_string:
+        output.append('"')
+    return "".join(output)
+
+
+def _strip_think_blocks(text: str, *, allow_list: bool) -> str:
+    cleaned = re.sub(
+        r"<think\b[^>]*>.*?</think\s*>",
+        "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    unclosed = re.search(r"<think\b", cleaned, re.IGNORECASE)
+    if unclosed is None:
+        return cleaned
+    starts = [cleaned.find("{", unclosed.end())]
+    if allow_list:
+        starts.append(cleaned.find("[", unclosed.end()))
+    found = [position for position in starts if position >= 0]
+    if not found:
+        return cleaned
+    return cleaned[min(found) :]
+
+
+def _decode_json_object(content: str, *, allow_list: bool = True) -> dict[str, Any]:
+    """Extract a JSON object from noisy model output, repairing common defects.
+
+    A strict parse of the whole payload runs first so legitimate JSON that
+    contains ``<think>`` text inside a string is never rewritten.
+    """
+    text = (content or "").strip()
+    if not text:
+        raise VLMResponseError("Model response did not contain a valid JSON object")
+
+    def accept(value: Any) -> dict[str, Any] | None:
+        if isinstance(value, dict):
+            return value
+        if allow_list and isinstance(value, list):
+            return {"blocks": value}
+        return None
+
+    try:
+        direct = accept(json.loads(text))
+    except json.JSONDecodeError:
+        direct = None
+    if direct is not None:
+        return direct
+
+    cleaned = _strip_think_blocks(text, allow_list=allow_list)
+    candidates: list[str] = [
+        match.group(1).strip() for match in _JSON_FENCED_BLOCK_RE.finditer(cleaned)
+    ]
+    fence = _JSON_FENCE_RE.match(cleaned)
+    if fence:
+        candidates.append(fence.group(1).strip())
+    candidates.append(cleaned)
+
+    decoder = json.JSONDecoder()
+    for raw_candidate in candidates:
+        candidate = _strip_think_blocks(raw_candidate, allow_list=allow_list).strip()
+        if not candidate:
+            continue
+        if not allow_list and candidate.lstrip().startswith("["):
+            continue
+        try:
+            parsed = accept(json.loads(candidate))
+        except json.JSONDecodeError:
+            parsed = None
+        if parsed is not None:
+            return parsed
+
+        starts: list[int] = []
+        position = candidate.find("{")
+        while position != -1:
+            starts.append(position)
+            position = candidate.find("{", position + 1)
+        if allow_list:
+            position = candidate.find("[")
+            while position != -1:
+                starts.append(position)
+                position = candidate.find("[", position + 1)
+        for start in sorted(starts):
+            suffix = candidate[start:]
+            try:
+                parsed, _end = decoder.raw_decode(suffix)
+            except json.JSONDecodeError:
+                try:
+                    parsed, _end = decoder.raw_decode(repair_json_text(suffix))
+                except json.JSONDecodeError:
+                    continue
+            accepted = accept(parsed)
+            if accepted is not None:
+                return accepted
+    raise VLMResponseError("Model response did not contain a valid JSON object")
+
+
 def _stringify_cell(value: Any) -> str:
     if value is None:
         return ""
@@ -138,48 +388,6 @@ def _parse_gfm_table(text: str) -> tuple[list[str], list[list[str]]]:
     if not rows:
         return [], []
     return rows[0], rows[1:]
-
-
-def _decode_json_object(content: str) -> dict[str, Any]:
-    """Extract the first JSON object/array from a noisy model response.
-
-    Prefers an inner fenced ```json block and then scans with
-    ``json.JSONDecoder.raw_decode`` so prose before or after the payload
-    (including stray ``{...}`` examples) cannot break parsing.
-    """
-    text = content.strip()
-    candidates: list[str] = [
-        match.group(1).strip() for match in _JSON_FENCED_BLOCK_RE.finditer(text)
-    ]
-    fence = _JSON_FENCE_RE.match(text)
-    if fence:
-        candidates.append(fence.group(1).strip())
-    candidates.append(text)
-
-    decoder = json.JSONDecoder()
-    for candidate in candidates:
-        if not candidate:
-            continue
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, dict):
-            return parsed
-        if isinstance(parsed, list):
-            return {"blocks": parsed}
-
-        start = candidate.find("{")
-        while start != -1:
-            try:
-                parsed, _end = decoder.raw_decode(candidate, start)
-            except json.JSONDecodeError:
-                start = candidate.find("{", start + 1)
-                continue
-            if isinstance(parsed, dict):
-                return parsed
-            start = candidate.find("{", start + 1)
-    raise VLMResponseError("Model response did not contain a valid JSON object")
 
 
 def parse_blocks_payload(
@@ -426,22 +634,21 @@ class OpenAIVLMRecognizer:
 
     def _ensure_api_key(self) -> str:
         api_key = (self.config.api_key or "").strip()
-        if not api_key:
-            raise VLMResponseError(
-                "Recognition API key is not configured; set VIDEO_SCRIBE_VLM_API_KEY "
-                "or recognition.api_key"
-            )
-        return api_key
+        if api_key:
+            return api_key
+        if is_local_endpoint(self.config.base_url):
+            return ""
+        raise VLMResponseError(
+            "Recognition API key is not configured; set VIDEO_SCRIBE_VLM_API_KEY "
+            "or recognition.api_key"
+        )
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            api_key = self._ensure_api_key()
+            self._ensure_api_key()
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.config.request_timeout_sec),
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=build_auth_headers(self.config),
                 transport=self._transport,
             )
         return self._client
@@ -460,30 +667,7 @@ class OpenAIVLMRecognizer:
         await self.aclose()
 
     def _encode_image(self, image_path: Path) -> str:
-        with Image.open(image_path) as image:
-            if image.mode in {"RGBA", "LA"} or (
-                image.mode == "P" and "transparency" in image.info
-            ):
-                rgba = image.convert("RGBA")
-                flattened = Image.new("RGB", rgba.size, (255, 255, 255))
-                flattened.paste(rgba, mask=rgba.split()[-1])
-                image = flattened
-            elif image.mode != "RGB":
-                image = image.convert("RGB")
-            width, height = image.size
-            longest = max(width, height)
-            limit = self.config.max_image_long_edge
-            if longest > limit:
-                scale = limit / float(longest)
-                resized = (
-                    max(1, int(round(width * scale))),
-                    max(1, int(round(height * scale))),
-                )
-                image = image.resize(resized, Image.Resampling.LANCZOS)
-            buffer = BytesIO()
-            image.save(buffer, format="JPEG", quality=85, optimize=True)
-        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-        return f"data:image/jpeg;base64,{encoded}"
+        return encode_image_data_uri(image_path, self.config)
 
     def _build_messages(
         self,
@@ -501,15 +685,12 @@ class OpenAIVLMRecognizer:
                     "text": f"Frame {index} — {record.frame_id} at t={record.timestamp_sec:.3f}s",
                 }
             )
-            content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": self._encode_image(Path(record.image_path)),
-                        "detail": "high",
-                    },
-                }
-            )
+            image_url: dict[str, Any] = {
+                "url": self._encode_image(Path(record.image_path)),
+            }
+            if self.config.image_detail != "omit":
+                image_url["detail"] = self.config.image_detail
+            content.append({"type": "image_url", "image_url": image_url})
         return [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": content},
@@ -531,10 +712,14 @@ class OpenAIVLMRecognizer:
                 response = await client.post(self._endpoint(), json=payload)
                 status = response.status_code
                 if status == 429 or status >= 500:
-                    snippet = response.text[:400].replace("\n", " ")
+                    snippet = _redact_secret(
+                        response.text[:400].replace("\n", " "), self.config.api_key
+                    )
                     raise _RetryableVLMError(f"HTTP {status} from vision endpoint: {snippet}")
                 if status >= 400:
-                    snippet = response.text[:400].replace("\n", " ")
+                    snippet = _redact_secret(
+                        response.text[:400].replace("\n", " "), self.config.api_key
+                    )
                     raise VLMResponseError(f"HTTP {status} from vision endpoint: {snippet}")
                 try:
                     parsed = response.json()
@@ -584,6 +769,12 @@ class OpenAIVLMRecognizer:
             input_price=self._input_price,
             output_price=self._output_price,
         )
+        if (
+            is_local_endpoint(self.config.base_url)
+            and self._input_price == 0.0
+            and self._output_price == 0.0
+        ):
+            cost = 0.0
         return BatchRecognitionResult(
             batch_id=batch_id,
             batch_index=batch_index,
@@ -641,15 +832,11 @@ class SyncOpenAIBoundaryArbiter:
 
     def _get_client(self) -> httpx.Client:
         if self._client is None:
-            api_key = (self.config.api_key or "").strip()
-            if not api_key:
+            if not recognition_is_configured(self.config):
                 raise VLMResponseError("Recognition API key is not configured")
             self._client = httpx.Client(
                 timeout=httpx.Timeout(self.config.request_timeout_sec),
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=build_auth_headers(self.config),
                 transport=self._transport,
             )
         return self._client
@@ -681,10 +868,14 @@ class SyncOpenAIBoundaryArbiter:
                 response = client.post(self._endpoint(), json=payload)
                 status = response.status_code
                 if status == 429 or status >= 500:
-                    snippet = response.text[:400].replace("\n", " ")
+                    snippet = _redact_secret(
+                        response.text[:400].replace("\n", " "), self.config.api_key
+                    )
                     raise _RetryableVLMError(f"HTTP {status} from arbiter endpoint: {snippet}")
                 if status >= 400:
-                    snippet = response.text[:400].replace("\n", " ")
+                    snippet = _redact_secret(
+                        response.text[:400].replace("\n", " "), self.config.api_key
+                    )
                     raise VLMResponseError(f"HTTP {status} from arbiter endpoint: {snippet}")
                 parsed = response.json()
                 if not isinstance(parsed, dict):
@@ -700,7 +891,7 @@ class SyncOpenAIBoundaryArbiter:
         combined = list(left_blocks) + list(right_blocks)
         if not left_blocks or not right_blocks:
             return combined, "arbiter skipped: one side of the boundary was empty"
-        if not (self.config.api_key or "").strip():
+        if not recognition_is_configured(self.config):
             return combined, "arbiter skipped: no API key configured"
 
         request_payload = {
@@ -757,4 +948,205 @@ class SyncOpenAIBoundaryArbiter:
                 detail = f"{detail} ({'; '.join(warnings)})"
             return merged, detail
         except Exception as exc:
-            return combined, f"arbiter fallback ({exc.__class__.__name__}): {exc}"[:500]
+            redacted = _redact_secret(str(exc), self.config.api_key)
+            return combined, f"arbiter fallback ({exc.__class__.__name__}): {redacted}"[:500]
+
+
+@dataclass(frozen=True, slots=True)
+class VLMHealthCheck:
+    """Result of probing an OpenAI-compatible ``/models`` endpoint."""
+
+    provider: str
+    base_url: str
+    model: str
+    is_local: bool
+    configured: bool
+    reachable: bool
+    model_found: bool | None
+    available_models: list[str]
+    latency_ms: float | None
+    error: str | None = None
+    hint: str | None = None
+
+
+def _normalize_model_name(name: str) -> str:
+    normalized = name.strip()
+    if normalized.endswith(":latest"):
+        normalized = normalized[: -len(":latest")]
+    return normalized
+
+
+def _model_is_available(target: str, available: Sequence[str]) -> bool:
+    wanted = _normalize_model_name(target)
+    return any(_normalize_model_name(candidate) == wanted for candidate in available)
+
+
+def _health_hint(config: RecognitionConfig, *, is_local: bool) -> str:
+    if is_local:
+        return (
+            "Start the local server (for example `ollama serve`) and pull the model "
+            f"(`ollama pull {config.model}`), then retry."
+        )
+    return (
+        "Check recognition.base_url, that the server exposes /v1/models, and that "
+        "recognition.api_key / VIDEO_SCRIBE_VLM_API_KEY is valid."
+    )
+
+
+def check_vlm_endpoint(
+    config: RecognitionConfig,
+    *,
+    timeout_sec: float = 10.0,
+    transport: httpx.BaseTransport | None = None,
+) -> VLMHealthCheck:
+    """Probe the configured endpoint without ever performing real work blindly.
+
+    An unconfigured remote backend performs zero network I/O.
+    """
+    is_local = is_local_endpoint(config.base_url)
+    if not recognition_is_configured(config):
+        return VLMHealthCheck(
+            provider=config.provider,
+            base_url=config.base_url,
+            model=config.model,
+            is_local=is_local,
+            configured=False,
+            reachable=False,
+            model_found=None,
+            available_models=[],
+            latency_ms=None,
+            error="Endpoint is not configured",
+            hint=(
+                "Set recognition.api_key (or VIDEO_SCRIBE_VLM_API_KEY) or use a "
+                "loopback base_url such as http://127.0.0.1:11434/v1."
+            ),
+        )
+
+    url = f"{config.base_url.strip().rstrip('/')}/models"
+    started = time.perf_counter()
+    try:
+        with httpx.Client(
+            timeout=httpx.Timeout(timeout_sec),
+            headers=build_auth_headers(config),
+            transport=transport,
+        ) as client:
+            response = client.get(url)
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return VLMHealthCheck(
+            provider=config.provider,
+            base_url=config.base_url,
+            model=config.model,
+            is_local=is_local,
+            configured=True,
+            reachable=False,
+            model_found=None,
+            available_models=[],
+            latency_ms=latency_ms,
+            error=f"Request failed: {type(exc).__name__}",
+            hint=_health_hint(config, is_local=is_local),
+        )
+
+    latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    status = response.status_code
+    base_result = {
+        "provider": config.provider,
+        "base_url": config.base_url,
+        "model": config.model,
+        "is_local": is_local,
+        "configured": True,
+        "latency_ms": latency_ms,
+    }
+
+    if status in {401, 403}:
+        return VLMHealthCheck(
+            **base_result,
+            reachable=True,
+            model_found=None,
+            available_models=[],
+            error=f"Authentication failed (HTTP {status})",
+            hint=(
+                "Check recognition.api_key / VIDEO_SCRIBE_VLM_API_KEY; local servers "
+                "usually need no key."
+            ),
+        )
+    if status == 404:
+        return VLMHealthCheck(
+            **base_result,
+            reachable=True,
+            model_found=None,
+            available_models=[],
+            error="Models endpoint not found (HTTP 404)",
+            hint=(
+                "Check recognition.base_url; OpenAI-compatible servers expose "
+                "<base_url>/models (usually a /v1 prefix)."
+            ),
+        )
+    if status >= 500:
+        return VLMHealthCheck(
+            **base_result,
+            reachable=False,
+            model_found=None,
+            available_models=[],
+            error=f"Server error (HTTP {status})",
+            hint=_health_hint(config, is_local=is_local),
+        )
+    if status >= 400:
+        return VLMHealthCheck(
+            **base_result,
+            reachable=True,
+            model_found=None,
+            available_models=[],
+            error=f"Request rejected (HTTP {status})",
+            hint=_health_hint(config, is_local=is_local),
+        )
+    if status != 200:
+        return VLMHealthCheck(
+            **base_result,
+            reachable=False,
+            model_found=None,
+            available_models=[],
+            error=f"Unexpected HTTP {status}",
+            hint=_health_hint(config, is_local=is_local),
+        )
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return VLMHealthCheck(
+            **base_result,
+            reachable=True,
+            model_found=None,
+            available_models=[],
+            error="Models response was not valid JSON",
+            hint=_health_hint(config, is_local=is_local),
+        )
+
+    models: list[str] = []
+    if isinstance(payload, dict):
+        for entry in payload.get("data") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                models.append(entry["id"])
+        for entry in payload.get("models") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                models.append(entry["name"])
+
+    if not models:
+        return VLMHealthCheck(
+            **base_result,
+            reachable=True,
+            model_found=None,
+            available_models=[],
+            error="Endpoint returned no models",
+            hint=_health_hint(config, is_local=is_local),
+        )
+
+    model_found = _model_is_available(config.model, models)
+    return VLMHealthCheck(
+        **base_result,
+        reachable=True,
+        model_found=model_found,
+        available_models=models[:50],
+        error=None,
+        hint=None if model_found else _health_hint(config, is_local=is_local),
+    )

@@ -139,6 +139,27 @@ uv run video-scribe revise --apply-patch patch.json --work-dir work/<job_id> --e
 
 省略 `--enhance` 时继承 YAML 的 `ingest.photo_enhance` / `export.photo_enhance`（默认 `auto`）。增强只作用于派生的 `assets/fig_*.png`；`keyframes/kf_*.png` 始终保持原始抓帧，`export --enhance` 会从原始关键帧重裁到本次导出目录，绝不覆盖工作目录中的关键帧或素材。
 
+### 7. 本地 GPU VLM 后端（Phase 7）
+
+除云端 OpenAI 兼容接口外，可直接使用 Ollama / LM Studio / vLLM / llama.cpp 的本地 OpenAI 兼容端点，无需 API Key：
+
+```powershell
+# 1) 启动本地服务并拉取模型（以 Ollama + 16 GB 显存为例）
+ollama serve
+ollama pull qwen2.5vl:7b
+
+# 2) 先做健康检查（/models 探测，退出码 0 表示端点可达且模型存在）
+uv run video-scribe check-vlm -c config/local_ollama.yaml
+uv run video-scribe check-vlm --provider ollama --json
+
+# 3) 用本地后端提取
+uv run video-scribe extract demo.mp4 -c config/local_ollama.yaml
+uv run video-scribe extract demo.mp4 --provider ollama --model qwen2.5vl:7b
+uv run video-scribe revise --vlm -r review.json --work-dir work/<job_id> --provider ollama
+```
+
+`--provider` 可选 `openai_compatible`、`ollama`、`lmstudio`、`vllm`、`llama_cpp`，会自动套用各后端的默认 `base_url`、模型名、批大小、并发与超时；`--base-url` / `--model` 可继续覆盖。`config/local_ollama.yaml` 已针对单卡 RTX 5070 Ti（16 GB）设置为 `batch_size_scroll: 1`、`concurrency: 1`、`request_timeout_sec: 300`。仅回环地址（`localhost`、`127.0.0.1`、`::1`）允许省略 API Key；指向远程地址时仍必须配置 Key。`check-vlm --json` 在失败时同样输出完整 JSON（退出码 1），非法 `--provider` 退出码 2。
+
 ### 5. 运行检查与三层测试
 
 ```powershell

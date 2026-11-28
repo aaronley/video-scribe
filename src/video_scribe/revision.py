@@ -8,12 +8,10 @@ writes).  ``VideoScribePipeline`` wires it to job storage and export.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import json
 import math
-import mimetypes
 import os
 import re
 import time
@@ -38,6 +36,13 @@ from pydantic import (
 
 from video_scribe.config import RecognitionConfig
 from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
+from video_scribe.recognition.openai_vlm import (
+    VLMResponseError,
+    _decode_json_object,
+    build_auth_headers,
+    encode_image_data_uri,
+    recognition_is_configured,
+)
 from video_scribe.schemas.document_ir import (
     BlockType,
     DocumentBlock,
@@ -1035,38 +1040,18 @@ _SYSTEM_PROMPT = (
 )
 
 
-def _image_data_uri(path: Path) -> str:
-    suffix = path.suffix.lower()
-    mime = mimetypes.guess_type(path.name)[0] or (
-        "image/png" if suffix == ".png" else "image/jpeg"
-    )
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{encoded}"
-
-
 def _parse_json_object(text: str) -> dict[str, Any]:
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        stripped = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", stripped)
-        stripped = re.sub(r"\s*```$", "", stripped)
-    start = stripped.find("{")
-    end = stripped.rfind("}")
-    if start < 0 or end <= start:
-        raise RevisionError("Reviser response did not contain a JSON object")
     try:
-        payload = json.loads(stripped[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise RevisionError(f"Reviser response was not valid JSON: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise RevisionError("Reviser response JSON must be an object")
-    return payload
+        return _decode_json_object(text, allow_list=False)
+    except VLMResponseError as exc:
+        raise RevisionError(f"Reviser response did not contain a valid JSON object: {exc}") from exc
 
 
 class OpenAIBlockReviser:
     """Minimal vision chat block reviser (OpenAI-compatible endpoints)."""
 
     def __init__(self, config: RecognitionConfig, *, client: httpx.Client | None = None) -> None:
-        if not config.api_key:
+        if not recognition_is_configured(config):
             raise RevisionError("No VLM API key configured for block revision")
         self.config = config
         self._client = client
@@ -1079,10 +1064,7 @@ class OpenAIBlockReviser:
         if self._client is None:
             self._client = httpx.Client(
                 timeout=httpx.Timeout(self.config.request_timeout_sec),
-                headers={
-                    "Authorization": f"Bearer {self.config.api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=build_auth_headers(self.config),
             )
         return self._client
 
@@ -1110,9 +1092,12 @@ class OpenAIBlockReviser:
         ]
         for path in request.keyframe_paths[:4]:
             if path.is_file():
-                content.append(
-                    {"type": "image_url", "image_url": {"url": _image_data_uri(path)}}
-                )
+                image_url: dict[str, Any] = {
+                    "url": encode_image_data_uri(path, self.config),
+                }
+                if self.config.image_detail != "omit":
+                    image_url["detail"] = self.config.image_detail
+                content.append({"type": "image_url", "image_url": image_url})
         payload = {
             "model": self.config.model,
             "temperature": self.config.temperature,

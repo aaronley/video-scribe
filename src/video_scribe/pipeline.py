@@ -34,7 +34,12 @@ from video_scribe.ingest.extractor import (
 from video_scribe.ingest.probe import probe_video
 from video_scribe.recognition.base import RecognizerBackend
 from video_scribe.recognition.batcher import BatchRecognizer, plan_batches
-from video_scribe.recognition.openai_vlm import OpenAIVLMRecognizer, SyncOpenAIBoundaryArbiter
+from video_scribe.recognition.openai_vlm import (
+    OpenAIVLMRecognizer,
+    SyncOpenAIBoundaryArbiter,
+    is_local_endpoint,
+    recognition_is_configured,
+)
 from video_scribe.revision import (
     REVISION_PATCH_SCHEMA,
     BlockPatch,
@@ -951,7 +956,7 @@ class VideoScribePipeline:
         owned = reviser is None
         if active is None:
             effective = self._effective_recognition_config()
-            if not effective.api_key:
+            if not recognition_is_configured(effective):
                 raise RecognitionNotConfiguredError(
                     "No VLM API key configured for --vlm; set "
                     "VIDEO_SCRIBE_VLM_API_KEY or recognition.api_key"
@@ -1334,21 +1339,21 @@ class VideoScribePipeline:
     def _effective_recognition_config(self) -> RecognitionConfig:
         """Recognition config with env fallbacks applied (shared with the stitcher)."""
         config = self.config.recognition
-        api_key = (
-            config.api_key
-            or os.environ.get("VIDEO_SCRIBE_VLM_API_KEY", "")
-            or os.environ.get("OPENAI_API_KEY", "")
-        ).strip()
         base_url = (
             config.base_url
             or os.environ.get("VIDEO_SCRIBE_VLM_BASE_URL", "")
             or os.environ.get("OPENAI_BASE_URL", "")
         ).strip()
+        api_key = (
+            config.api_key or os.environ.get("VIDEO_SCRIBE_VLM_API_KEY", "")
+        ).strip()
+        if not api_key and not is_local_endpoint(base_url):
+            api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         return config.model_copy(update={"api_key": api_key, "base_url": base_url})
 
     def _build_recognizer(self) -> OpenAIVLMRecognizer:
         effective = self._effective_recognition_config()
-        if not effective.api_key:
+        if not recognition_is_configured(effective):
             raise RecognitionNotConfiguredError(
                 "No VLM API key configured; set VIDEO_SCRIBE_VLM_API_KEY in the environment "
                 "or recognition.api_key in YAML"
@@ -1359,7 +1364,7 @@ class VideoScribePipeline:
         arbiter = None
         if allow_llm_arbiter and self.config.stitching.enable_llm_arbiter:
             effective = self._effective_recognition_config()
-            if effective.api_key:
+            if recognition_is_configured(effective):
                 arbiter = SyncOpenAIBoundaryArbiter(effective)
                 self._active_arbiter = arbiter
         if self.stitcher_factory is not None:

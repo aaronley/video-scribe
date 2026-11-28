@@ -13,18 +13,11 @@
 - **Phase 4 – 4.1（提案 A）**：审阅回修闭环 — `video-scribe revise`（`--plan-only` / `--apply-patch` / `--vlm` 断点缓存 + 一键级联重导出）、离线报告审阅 JSON 导入、“刚修订”高亮筛选、**块内修订前后 Diff 对比视图**与**左侧修订历史时间轴面板**。
 - **Phase 5 – 5.1（待办 B）**：Word (`.docx`) 与 Markdown 原生嵌入离线 Mermaid 高清重绘图（240 DPI 白底 `.png` + 净化 `.svg`，Pandoc / `python-docx` 双路径）+ 类 Markdown 代码块卡片、行内代码胶囊与引用框样式增强。
 - **Phase 6（待办 C）**：屏摄/翻拍画质增强管线（[enhance.py](../src/video_scribe/ingest/enhance.py)）— 纯本地 OpenCV/NumPy/Pillow（O(1) 内存，`--enhance auto|on|off` 默认 `auto`），自动区分干净数字录屏（亮/暗黑模式 100% 无损直通）与手机屏摄（CIE Lab 色度摩尔纹抑制 + 2D FFT 偏轴周期峰衰减 + 保护深色胶囊的白底去阴影 + ±4° 轻度纠偏 + 温和微锐化），支持 `export --enhance` 基于原始关键帧无损即时重裁。
+- **Phase 7.1**：本地 OpenAI-Compatible 视觉后端增强（[06-local-vlm-contract.md](architecture/06-local-vlm-contract.md)）— 内置 `ollama`/`lmstudio`/`vllm`/`llama_cpp` 预设与 `config/local_ollama.yaml`（零重型 CUDA 依赖）、严格回环免 Key 与云端 `OPENAI_API_KEY` 隔离、上游响应密钥脱敏、`<think>` 剥离与确定性 JSON 修复、Phase 6 内存屏摄增强直喂 VLM、以及 `video-scribe check-vlm` 端点体检命令。
 
 ---
 
 ## 下一阶段排期（Planned Roadmap）
-
-### Phase 7.1（下一优先）：本地 OpenAI-Compatible 视觉后端增强（RTX 5070 Ti 零 API 费用）
-- **定位**：直接对接本机 Ollama / LM Studio / vLLM / llama.cpp 的 `localhost` OpenAI 兼容视觉接口（如 Qwen2.5-VL-7B / Qwen3-VL-8B / olmOCR-7B），**不向主 `.venv` 引入任何 CUDA/PyTorch 重依赖**。
-- **核心改动**：
-  - 允许 `localhost`/`127.0.0.1` 免填云端 `api_key`（内置本地 provider/preset 配置与零费用统计）。
-  - 支持本地模型友好的小批/单帧识别（`batch_size: 1–2`）+ 宽松 JSON 容错修复（兼容无 strict `json_schema` 的本地推理端）。
-  - 串联 Phase 6 `enhance_document_image`（仅对送入 VLM 的内存副本做白底去摩尔纹增强，保持 `keyframes/` 原始无损），提升本地模型小字/公式识别率。
-  - 与 Phase 4 `revise --vlm` 形成 **“本地 95% 零费用初提 + 云端 5% 疑难图/Mermaid 精准返工”** 混合闭环。
 
 ### Phase 7.2（专业文档引擎 + 消化待办 D）：PaddleOCR-VL / MinerU 独立后端插件 & 复杂排版校验
 - **定位**：通过独立 HTTP Sidecar 或独立进程插件接入 **PaddleOCR-VL / MinerU**（独立虚拟环境隔离 CUDA 依赖），输出标准 `BatchRecognitionResult` IR 无缝接入现有拼接、导出与审阅闭环。

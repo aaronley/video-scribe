@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import inspect as inspectlib
 import json
 from pathlib import Path
@@ -12,7 +13,7 @@ from rich.console import Console
 from rich.table import Table
 
 from video_scribe import __version__
-from video_scribe.config import AppConfig, load_config
+from video_scribe.config import PROVIDER_NAMES, AppConfig, load_config
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.pipeline import (
     PipelineError,
@@ -20,6 +21,7 @@ from video_scribe.pipeline import (
     ScanResult,
     VideoScribePipeline,
 )
+from video_scribe.recognition.openai_vlm import check_vlm_endpoint
 from video_scribe.schemas.document_ir import DiagramMode
 from video_scribe.schemas.export import ExportFormat, ExportResult
 from video_scribe.schemas.pipeline import BenchmarkMetrics, InspectReport
@@ -34,9 +36,13 @@ console = Console()
 stderr_console = Console(stderr=True)
 
 
-def _load_config(config_path: Path | None) -> AppConfig:
+def _load_config(
+    config_path: Path | None,
+    *,
+    recognition_overrides: dict[str, object] | None = None,
+) -> AppConfig:
     try:
-        return load_config(config_path)
+        return load_config(config_path, recognition_overrides=recognition_overrides)
     except Exception as exc:
         stderr_console.print(f"[bold red]Config error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -45,16 +51,50 @@ def _load_config(config_path: Path | None) -> AppConfig:
 def _pipeline(
     config_path: Path | None,
     *,
+    recognition_overrides: dict[str, object] | None = None,
     work_root: Path | None = None,
     progress_to_stderr: bool = False,
 ) -> VideoScribePipeline:
     """Build a pipeline whose progress lines stay off stdout when JSON is requested."""
     progress_console = stderr_console if progress_to_stderr else console
     return VideoScribePipeline(
-        _load_config(config_path),
+        _load_config(config_path, recognition_overrides=recognition_overrides),
         work_root=work_root,
         progress=lambda message: progress_console.print(f"[dim]{message}[/dim]"),
     )
+
+
+def _parse_provider(value: str | None) -> str | None:
+    """Normalize ``--provider`` and reject unknown backends with exit code 2."""
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if normalized not in PROVIDER_NAMES:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid provider {value!r}; "
+            f"use {', '.join(PROVIDER_NAMES)}"
+        )
+        raise typer.Exit(code=2)
+    return normalized
+
+
+def _recognition_overrides(
+    *,
+    provider: str | None,
+    base_url: str | None,
+    model: str | None,
+    photo_enhance: str | None = None,
+) -> dict[str, object]:
+    overrides: dict[str, object] = {}
+    if provider is not None:
+        overrides["provider"] = provider
+    if base_url is not None:
+        overrides["base_url"] = base_url
+    if model is not None:
+        overrides["model"] = model
+    if photo_enhance is not None:
+        overrides["photo_enhance"] = photo_enhance
+    return overrides
 
 
 def _fail(exc: Exception) -> None:
@@ -252,6 +292,16 @@ def extract(
     config: Annotated[
         Path | None, typer.Option("--config", "-c", help="YAML configuration file")
     ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+    ] = None,
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="Override the VLM base URL")
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override the VLM model name")
+    ] = None,
     mode: Annotated[
         str,
         typer.Option("--mode", help="Motion mode: auto, page, or scroll"),
@@ -275,6 +325,13 @@ def extract(
 ) -> None:
     """Run the full pipeline: probe, scan, recognize, stitch, and export."""
     enhance_value = _parse_enhance(enhance)
+    provider_value = _parse_provider(provider)
+    recognition_overrides = _recognition_overrides(
+        provider=provider_value,
+        base_url=base_url,
+        model=model,
+        photo_enhance=enhance_value,
+    )
     try:
         requested_mode = MotionMode(mode)
     except ValueError:
@@ -282,7 +339,7 @@ def extract(
             f"[bold red]Error:[/bold red] invalid mode {mode!r}; use auto/page/scroll"
         )
         raise typer.Exit(code=2) from None
-    pipeline = _pipeline(config)
+    pipeline = _pipeline(config, recognition_overrides=recognition_overrides)
     try:
         extract_kwargs: dict[str, object] = {
             "job_id": job_id,
@@ -355,6 +412,16 @@ def resume(
     config: Annotated[
         Path | None, typer.Option("--config", "-c", help="YAML configuration file")
     ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+    ] = None,
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="Override the VLM base URL")
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override the VLM model name")
+    ] = None,
     work_dir: Annotated[
         Path | None, typer.Option("--work-dir", help="Existing job state directory")
     ] = None,
@@ -366,7 +433,13 @@ def resume(
     ] = None,
 ) -> None:
     """Resume an interrupted or completed job without repeating cached VLM calls."""
-    pipeline = _pipeline(config)
+    provider_value = _parse_provider(provider)
+    pipeline = _pipeline(
+        config,
+        recognition_overrides=_recognition_overrides(
+            provider=provider_value, base_url=base_url, model=model
+        ),
+    )
     try:
         result = pipeline.resume(
             job_id,
@@ -619,6 +692,16 @@ def revise_command(
     config: Annotated[
         Path | None, typer.Option("--config", "-c", help="YAML configuration file")
     ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+    ] = None,
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="Override the VLM base URL")
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override the VLM model name")
+    ] = None,
     work_dir: Annotated[
         Path | None, typer.Option("--work-dir", help="Existing job state directory")
     ] = None,
@@ -728,6 +811,12 @@ def revise_command(
             "--format, --diagram-mode, --embed-keyframes, --render-mermaid, "
             "--mermaid-svg, and --enhance"
         )
+    if not vlm and (
+        provider is not None or base_url is not None or model is not None
+    ):
+        usage_error(
+            "--provider, --base-url, and --model are only valid with --vlm"
+        )
     normalized_lang = lang.strip().lower().replace("_", "-").split("-", 1)[0]
     if normalized_lang not in SUPPORTED_REPORT_LOCALES:
         usage_error(
@@ -735,7 +824,15 @@ def revise_command(
             f"{', '.join(SUPPORTED_REPORT_LOCALES)}"
         )
 
-    app_config = _load_config(config)
+    enhance_value = _parse_enhance(enhance)
+    provider_value = _parse_provider(provider)
+    recognition_overrides = _recognition_overrides(
+        provider=provider_value,
+        base_url=base_url,
+        model=model,
+        photo_enhance=enhance_value if vlm else None,
+    )
+    app_config = _load_config(config, recognition_overrides=recognition_overrides)
     export_options = app_config.export
     try:
         if formats:
@@ -758,8 +855,6 @@ def revise_command(
             )
     except ValueError as exc:
         usage_error(str(exc))
-
-    enhance_value = _parse_enhance(enhance)
 
     progress_console = stderr_console if as_json else console
     pipeline = VideoScribePipeline(
@@ -890,6 +985,71 @@ def revise_command(
         console.print(f"Report: {result.report_artifact.path}")
     for warning in result.warnings:
         stderr_console.print(f"[yellow]Warning:[/yellow] {warning}")
+
+
+@app.command("check-vlm")
+def check_vlm_command(
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+    ] = None,
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="Override the VLM base URL")
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override the VLM model name")
+    ] = None,
+    timeout: Annotated[
+        float, typer.Option("--timeout", help="Health probe timeout in seconds")
+    ] = 10.0,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the full health check as JSON")
+    ] = False,
+) -> None:
+    """Check that the configured VLM endpoint is reachable and serves the model."""
+    provider_value = _parse_provider(provider)
+    app_config = _load_config(
+        config,
+        recognition_overrides=_recognition_overrides(
+            provider=provider_value, base_url=base_url, model=model
+        ),
+    )
+    result = check_vlm_endpoint(app_config.recognition, timeout_sec=timeout)
+    ok = result.configured and result.reachable and result.model_found is not False
+    if as_json:
+        typer.echo(
+            json.dumps(dataclasses.asdict(result), ensure_ascii=False, indent=2)
+        )
+    else:
+        table = Table(title="VLM health check", show_header=False)
+        table.add_column("Field", style="bold cyan")
+        table.add_column("Value")
+        table.add_row("Provider", result.provider)
+        table.add_row("Base URL", result.base_url)
+        table.add_row("Model", result.model)
+        table.add_row("Local endpoint", "yes" if result.is_local else "no")
+        table.add_row("Configured", "yes" if result.configured else "no")
+        table.add_row("Reachable", "yes" if result.reachable else "no")
+        table.add_row(
+            "Model found",
+            "unknown" if result.model_found is None else ("yes" if result.model_found else "no"),
+        )
+        if result.latency_ms is not None:
+            table.add_row("Latency", f"{result.latency_ms:.1f} ms")
+        if result.error:
+            table.add_row("Error", result.error)
+        if result.hint:
+            table.add_row("Hint", result.hint)
+        console.print(table)
+        if result.available_models:
+            console.print(
+                "Models: " + ", ".join(result.available_models[:10])
+                + (" ..." if len(result.available_models) > 10 else "")
+            )
+    raise typer.Exit(code=0 if ok else 1)
 
 
 @app.command()
