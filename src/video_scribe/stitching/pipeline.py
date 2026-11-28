@@ -16,7 +16,7 @@ from video_scribe.schemas.document_ir import (
 from video_scribe.schemas.pipeline import StitchDecision, StitchDecisionKind
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
 from video_scribe.stitching.aligner import align_overlap
-from video_scribe.stitching.healer import heal_boundary
+from video_scribe.stitching.healer import heal_boundary, merge_adjacent_tables
 from video_scribe.stitching.normalizer import filter_running_headers, normalize_document_blocks
 
 # Synchronous boundary arbiter (must be called outside any active asyncio event loop,
@@ -119,8 +119,12 @@ class DocumentStitcher:
                 )
                 continue
 
-            # Level 1: Truncation healing
-            heal_res = heal_boundary(merged_blocks, right_blocks)
+            # Level 1: Truncation healing (and implicit cross-batch continuation tables)
+            heal_res = heal_boundary(
+                merged_blocks,
+                right_blocks,
+                allow_implicit_table_merge=self.config.merge_multipage_tables,
+            )
             if heal_res.healed and heal_res.healed_block is not None:
                 merged_blocks[-1] = heal_res.healed_block
                 merged_blocks.extend(heal_res.remaining_right_blocks)
@@ -183,9 +187,15 @@ class DocumentStitcher:
             merged_blocks.extend(remaining_right)
             decisions.append(decision)
 
+        if self.config.merge_multipage_tables:
+            merged_blocks, table_merges = merge_adjacent_tables(merged_blocks)
+            healed_boundaries += table_merges
+
         normalize_document_blocks(
             merged_blocks,
             normalize_headings=self.config.normalize_headings,
+            validate_latex=self.config.validate_latex,
+            check_reading_order=self.config.check_reading_order,
             keyframes_by_id=keyframes_by_id,
             assets_dir=assets_dir,
             warnings=warnings,

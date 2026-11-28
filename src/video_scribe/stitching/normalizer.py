@@ -12,6 +12,10 @@ from PIL import Image
 from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
 from video_scribe.schemas.document_ir import BatchRecognitionResult, BlockType, DocumentBlock
 from video_scribe.schemas.video import KeyframeRecord
+from video_scribe.stitching.validators import (
+    detect_reading_order_anomalies,
+    validate_latex_syntax,
+)
 
 _MERMAID_HEADERS = {
     "flowchart",
@@ -305,12 +309,14 @@ def normalize_document_blocks(
     blocks: list[DocumentBlock],
     *,
     normalize_headings: bool = True,
+    validate_latex: bool = True,
+    check_reading_order: bool = True,
     keyframes_by_id: Mapping[str, KeyframeRecord] | None = None,
     assets_dir: Path | None = None,
     warnings: list[str] | None = None,
     photo_enhance: str = "auto",
 ) -> list[str]:
-    """Normalize heading levels, validate Mermaid blocks, crop figures, and assign block IDs."""
+    """Normalize headings, validate Mermaid/LaTeX/reading-order, crop figures, assign IDs."""
     local_warnings = warnings if warnings is not None else []
     normalize_heading_hierarchy(blocks, enabled=normalize_headings)
 
@@ -323,6 +329,18 @@ def normalize_document_blocks(
                     f"Cleared invalid mermaid_code on {block.block_id}: {reason}"
                 )
                 block.mermaid_code = None
+        if validate_latex and block.block_type == BlockType.EQUATION:
+            ok, reason = validate_latex_syntax(block.text)
+            if not ok:
+                local_warnings.append(
+                    f"Invalid LaTeX syntax on {block.block_id}: {reason}"
+                )
+
+    if check_reading_order:
+        for anomaly in detect_reading_order_anomalies(blocks):
+            local_warnings.append(
+                f"Possible reading-order anomaly on {anomaly.block_id}: {anomaly.detail}"
+            )
 
     crop_figure_assets(
         blocks,

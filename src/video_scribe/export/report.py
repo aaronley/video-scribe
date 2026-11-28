@@ -29,6 +29,10 @@ from video_scribe.export.markdown import format_heading_text
 from video_scribe.schemas.document_ir import BlockType, DocumentBlock, MergedDocument
 from video_scribe.schemas.pipeline import JobManifest, StitchDecision, StitchDecisionKind
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
+from video_scribe.stitching.validators import (
+    detect_reading_order_anomalies,
+    validate_latex_syntax,
+)
 
 _TEMPLATE_PATH = Path(__file__).with_name("templates") / "inspection_report.html"
 _MERMAID_VENDOR_PATH = Path(__file__).with_name("templates") / "vendor" / "mermaid.min.js"
@@ -50,6 +54,8 @@ _RISK_TAG_ORDER = (
     "low_confidence",
     "figure_fallback",
     "empty_provenance",
+    "latex_syntax",
+    "reading_order",
 )
 _RISK_KINDS = {
     StitchDecisionKind.HEALED_SPLIT,
@@ -328,12 +334,14 @@ def _build_blocks(
     decisions: Sequence[StitchDecision],
     figure_srcs: Mapping[str, str | None],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ro_anomaly_indices = {a.block_index for a in detect_reading_order_anomalies(doc.blocks)}
     blocks: list[dict[str, Any]] = []
     for order, block in enumerate(doc.blocks):
         provenance = block.provenance
         block_type = block.block_type
         is_figure = block_type == BlockType.FIGURE
         risk_tags: list[str] = []
+        latex_error: str | None = None
         if (
             is_figure
             and not block.mermaid_code
@@ -344,6 +352,13 @@ def _build_blocks(
             risk_tags.append("low_confidence")
         if not _block_frames(block):
             risk_tags.append("empty_provenance")
+        if block_type == BlockType.EQUATION:
+            ok, reason = validate_latex_syntax(block.text)
+            if not ok:
+                risk_tags.append("latex_syntax")
+                latex_error = reason
+        if order in ro_anomaly_indices:
+            risk_tags.append("reading_order")
         rendered_text = (
             format_heading_text(block)
             if block_type == BlockType.HEADING and block.heading_numbering
@@ -362,6 +377,7 @@ def _build_blocks(
                 "figure_caption": block.text if is_figure and block.text else None,
                 "figure_asset_src": figure_srcs.get(block.block_id),
                 "mermaid_code": block.mermaid_code,
+                "latex_error": latex_error,
                 "confidence": float(block.confidence),
                 "frame_ids": _block_frames(block),
                 "timestamp_start": float(provenance.timestamp_start) if provenance else 0.0,

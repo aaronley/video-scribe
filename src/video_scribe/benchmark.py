@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from video_scribe.config import (
     AppConfig,
@@ -44,6 +45,8 @@ BENCHMARK_SCENARIOS: tuple[str, ...] = (
     "scroll_sticky_chrome",
     "scroll_backtrack",
     "segmented_resume_long",
+    "photo_sequence_moire",
+    "complex_doc_multipage",
 )
 
 _BG = (250, 250, 248)
@@ -1260,6 +1263,469 @@ def _run_segmented_resume_long(scenario_dir: Path) -> BenchmarkMetrics:
     )
 
 
+class _ImageSequenceGroundTruthRecognizer:
+    """Deterministic recognizer for synthetic image-sequence benchmark scenarios.
+
+    Mirrors ``OpenAIVLMRecognizer`` provenance behavior by stamping every block in a
+    batch with the full batch ``frame_ids`` span so multi-frame within-batch merging
+    and cross-batch seam stitching are both exercised realistically.
+    """
+
+    def __init__(self, pages: Sequence[Sequence[DocumentBlock]]) -> None:
+        self._pages = pages
+        self.calls: list[str] = []
+
+    async def recognize_batch(
+        self,
+        batch_id: str,
+        batch_index: int,
+        keyframes: Sequence[KeyframeRecord],
+        anchor: BatchAnchorContext | None = None,
+    ) -> BatchRecognitionResult:
+        del anchor
+        self.calls.append(batch_id)
+        batch_fids = [kf.frame_id for kf in keyframes]
+        timestamps = [kf.timestamp_sec for kf in keyframes]
+        ts_start = min(timestamps) if timestamps else 0.0
+        ts_end = max(timestamps) if timestamps else 0.0
+        blocks: list[DocumentBlock] = []
+        for kf in keyframes:
+            page_idx = min(max(0, kf.seq_index), len(self._pages) - 1)
+            for template in self._pages[page_idx]:
+                blk = template.model_copy(deep=True)
+                blk.provenance = ProvenanceRef(
+                    frame_ids=list(batch_fids),
+                    timestamp_start=ts_start,
+                    timestamp_end=ts_end,
+                    batch_id=batch_id,
+                )
+                blocks.append(blk)
+        return BatchRecognitionResult(
+            batch_id=batch_id,
+            batch_index=batch_index,
+            frame_ids=batch_fids,
+            timestamp_start=ts_start,
+            timestamp_end=ts_end,
+            blocks=blocks,
+            model_name="benchmark-image-seq-gt",
+        )
+
+
+def _render_synthetic_doc_photo(
+    page_idx: int,
+    *,
+    width: int = 640,
+    height: int = 480,
+    tilted_moire: bool = True,
+) -> Image.Image:
+    """Render a distinct synthetic document page, optionally tilted on dark desk with moire."""
+    page_w, page_h = 460, 340
+    sheet = Image.new("RGB", (page_w, page_h), (248, 248, 245))
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default()
+
+    # Distinct visual layout per page so burst dedup never conflates distinct pages.
+    accent_colors = [
+        (36, 72, 148),
+        (28, 118, 86),
+        (146, 62, 34),
+        (98, 46, 134),
+        (42, 96, 118),
+    ]
+    accent = accent_colors[page_idx % len(accent_colors)]
+    draw.rectangle([18, 16, page_w - 18, 52], fill=accent)
+    draw.text((28, 28), f"BENCHMARK DOC PAGE {page_idx + 1}", fill=(252, 252, 250), font=font)
+
+    # Distinct geometric blocks in different quadrants per page
+    qx = 26 + (page_idx % 3) * 120
+    qy = 72 + (page_idx % 2) * 95
+    draw.rectangle([qx, qy, qx + 140, qy + 72], fill=(215, 222, 232), outline=accent, width=3)
+    draw.text((qx + 10, qy + 26), f"SECTION {page_idx + 1}.0", fill=(25, 28, 34), font=font)
+
+    # Distinct horizontal text bars
+    for row in range(6):
+        y = 178 + row * 22
+        bar_left = 26 + ((page_idx * 37 + row * 19) % 70)
+        bar_right = page_w - 28 - ((page_idx * 29 + row * 23) % 90)
+        if bar_right > bar_left + 40:
+            draw.rectangle([bar_left, y, bar_right, y + 8], fill=(42, 46, 52))
+
+    if not tilted_moire:
+        canvas = Image.new("RGB", (width, height), (248, 248, 245))
+        canvas.paste(sheet, ((width - page_w) // 2, (height - page_h) // 2))
+        return canvas
+
+    # Place tilted document sheet on dark desk background + mild RGB chroma moire
+    desk = Image.new("RGB", (width, height), (28, 32, 40))
+    angle = 5.5 if page_idx % 2 == 0 else -5.0
+    rotated = sheet.rotate(
+        angle,
+        resample=Image.Resampling.BICUBIC,
+        expand=True,
+        fillcolor=(28, 32, 40),
+    )
+    ox = (width - rotated.width) // 2
+    oy = (height - rotated.height) // 2
+    desk.paste(rotated, (ox, oy))
+
+    arr = np.asarray(desk, dtype=np.float32)
+    ys = np.arange(height, dtype=np.float32)[:, None]
+    xs = np.arange(width, dtype=np.float32)[None, :]
+    wave = 9.0 * np.sin(0.28 * xs + 0.16 * ys + page_idx * 0.7)
+    arr[:, :, 0] = np.clip(arr[:, :, 0] + wave, 0.0, 255.0)
+    arr[:, :, 2] = np.clip(arr[:, :, 2] - wave, 0.0, 255.0)
+    return Image.fromarray(arr.astype(np.uint8), mode="RGB")
+
+
+def _run_photo_sequence_moire(scenario_dir: Path) -> BenchmarkMetrics:
+    t0 = time.perf_counter()
+    photos_dir = scenario_dir / "photos"
+    photos_dir.mkdir(parents=True, exist_ok=True)
+
+    # 5 distinct tilted moire photos + 1 blurry burst retake of page 2 -> 6 raw photos.
+    rendered = [_render_synthetic_doc_photo(i, tilted_moire=True) for i in range(5)]
+    blurry_retake = rendered[1].filter(ImageFilter.GaussianBlur(radius=2.8))
+    raw_sequence = [
+        rendered[0],
+        rendered[1],
+        blurry_retake,
+        rendered[2],
+        rendered[3],
+        rendered[4],
+    ]
+    for idx, img in enumerate(raw_sequence, start=1):
+        img.save(photos_dir / f"photo_{idx:02d}.png", format="PNG")
+
+    pages_gt: list[list[DocumentBlock]] = [
+        [
+            DocumentBlock(
+                block_type=BlockType.HEADING,
+                heading_level=1,
+                text="Photo Sequence Technical Spec",
+            ),
+            DocumentBlock(
+                block_type=BlockType.PARAGRAPH,
+                text="PHOTO_SEC_1_BODY introduces the camera capture specification.",
+            ),
+        ],
+        [
+            DocumentBlock(
+                block_type=BlockType.HEADING,
+                heading_level=2,
+                heading_numbering="1.1",
+                text="1.1 Signal Table",
+            ),
+            DocumentBlock(
+                block_type=BlockType.TABLE,
+                text="| Signal | Mode |\n| --- | --- |\n| SIG_A | ACTIVE |\n| SIG_B | IDLE |",
+                table_headers=["Signal", "Mode"],
+                table_rows=[["SIG_A", "ACTIVE"], ["SIG_B", "IDLE"]],
+            ),
+        ],
+        [
+            DocumentBlock(
+                block_type=BlockType.TABLE,
+                text="| Signal | Mode |\n| --- | --- |\n| SIG_C | FAULT |\n| SIG_D | READY |",
+                table_headers=["Signal", "Mode"],
+                table_rows=[["SIG_C", "FAULT"], ["SIG_D", "READY"]],
+            ),
+            DocumentBlock(
+                block_type=BlockType.PARAGRAPH,
+                text="PHOTO_SEC_3_BODY summarizes post-table state transitions.",
+            ),
+        ],
+        [
+            DocumentBlock(
+                block_type=BlockType.HEADING,
+                heading_level=2,
+                heading_numbering="1.2",
+                text="1.2 Energy Equation",
+            ),
+            DocumentBlock(
+                block_type=BlockType.EQUATION,
+                text=r"E = \frac{1}{2} m v^{2}",
+            ),
+            DocumentBlock(
+                block_type=BlockType.PARAGRAPH,
+                text="PHOTO_SEC_4_BODY validates kinetic calibration parameters.",
+            ),
+        ],
+        [
+            DocumentBlock(
+                block_type=BlockType.HEADING,
+                heading_level=2,
+                heading_numbering="1.3",
+                text="1.3 Conclusion",
+            ),
+            DocumentBlock(
+                block_type=BlockType.PARAGRAPH,
+                text="PHOTO_SEC_5_BODY concludes the photo sequence verification.",
+            ),
+        ],
+    ]
+
+    config = AppConfig(
+        ingest=IngestConfig(
+            photo_dedup_burst=True,
+            photo_dewarp="auto",
+            photo_enhance="auto",
+        ),
+        recognition=RecognitionConfig(
+            batch_size_page=2,
+            batch_size_scroll=2,
+            concurrency=1,
+            use_sequential_anchor=True,
+        ),
+        stitching=StitchingConfig(enable_llm_arbiter=False),
+        export=ExportConfig(formats=[ExportFormat.MARKDOWN, ExportFormat.JSON_IR]),
+    )
+    recognizer = _ImageSequenceGroundTruthRecognizer(pages_gt)
+    pipeline = VideoScribePipeline(
+        config,
+        work_root=scenario_dir / "work",
+        recognizer=recognizer,
+    )
+    result = pipeline.extract_images(
+        [photos_dir],
+        job_id="bench_photo_sequence_moire",
+        output_dir=scenario_dir / "output",
+        dedup_burst=True,
+        dewarp="auto",
+        photo_enhance="auto",
+    )
+    elapsed = time.perf_counter() - t0
+
+    expected_blocks = [
+        pages_gt[0][0],
+        pages_gt[0][1],
+        pages_gt[1][0],
+        DocumentBlock(
+            block_type=BlockType.TABLE,
+            text="",
+            table_headers=["Signal", "Mode"],
+            table_rows=[
+                ["SIG_A", "ACTIVE"],
+                ["SIG_B", "IDLE"],
+                ["SIG_C", "FAULT"],
+                ["SIG_D", "READY"],
+            ],
+        ),
+        pages_gt[2][1],
+        pages_gt[3][0],
+        pages_gt[3][1],
+        pages_gt[3][2],
+        pages_gt[4][0],
+        pages_gt[4][1],
+    ]
+    expected_markers = [
+        "PHOTO_SEC_1_BODY",
+        "SIG_A",
+        "SIG_D",
+        "PHOTO_SEC_3_BODY",
+        "PHOTO_SEC_4_BODY",
+        "PHOTO_SEC_5_BODY",
+    ]
+    metrics = _evaluate_benchmark(
+        scenario_name="photo_sequence_moire",
+        expected_blocks=expected_blocks,
+        expected_markers=expected_markers,
+        keyframes=result.keyframes,
+        document=result.document,
+        markdown_text=_read_markdown_artifact(result),
+        elapsed_sec=elapsed,
+    )
+    table_count = sum(1 for b in result.document.blocks if b.block_type == BlockType.TABLE)
+    strict_passed = (
+        metrics.passed
+        and len(result.keyframes) == 5
+        and table_count == 1
+        and metrics.expected_section_coverage == 1.0
+        and metrics.duplication_rate == 0.0
+    )
+    return metrics.model_copy(update={"passed": strict_passed})
+
+
+def _run_complex_doc_multipage(scenario_dir: Path) -> BenchmarkMetrics:
+    t0 = time.perf_counter()
+    pages_dir = scenario_dir / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(4):
+        img = _render_synthetic_doc_photo(idx, tilted_moire=False)
+        img.save(pages_dir / f"page_{idx + 1:02d}.png", format="PNG")
+
+    pages_gt: list[list[DocumentBlock]] = [
+        [
+            DocumentBlock(
+                block_type=BlockType.HEADING,
+                heading_level=1,
+                text="Complex Multi-Page Spec",
+            ),
+            DocumentBlock(
+                block_type=BlockType.HEADING,
+                heading_level=2,
+                heading_numbering="1.1",
+                text="1.1 Parameter Reference",
+            ),
+            DocumentBlock(
+                block_type=BlockType.PARAGRAPH,
+                text="COMPLEX_SEC_1_BODY defines the multi-page parameter reference.",
+            ),
+            DocumentBlock(
+                block_type=BlockType.TABLE,
+                text="",
+                table_headers=["Parameter", "Description (Notes)", ""],
+                table_rows=[
+                    ["alpha", "Step size", ""],
+                    ["beta", "Momentum factor", ""],
+                ],
+            ),
+        ],
+        [
+            # Within-batch continuation with NFKC full-width parentheses + overlapping row
+            DocumentBlock(
+                block_type=BlockType.TABLE,
+                text="",
+                table_headers=["Parameter", "Description（Notes）"],
+                table_rows=[
+                    ["beta", "Momentum factor"],
+                    ["gamma", "Decay coefficient"],
+                ],
+            ),
+        ],
+        [
+            # Cross-batch continuation (unflagged!) with overlapping + new row
+            DocumentBlock(
+                block_type=BlockType.TABLE,
+                text="",
+                table_headers=["Parameter", "Description (Notes)"],
+                table_rows=[
+                    ["gamma", "Decay coefficient"],
+                    ["delta", "Tolerance bound"],
+                ],
+            ),
+            DocumentBlock(
+                block_type=BlockType.HEADING,
+                heading_level=2,
+                heading_numbering="2.2",
+                text="2.2 Secondary Results",
+            ),
+            DocumentBlock(
+                block_type=BlockType.PARAGRAPH,
+                text="COMPLEX_SEC_2_BODY presents secondary experiment measurements.",
+            ),
+            DocumentBlock(
+                block_type=BlockType.EQUATION,
+                text=r"\left\lvert x \right\rvert = \frac{a}{b}",
+            ),
+        ],
+        [
+            # Deliberate two-column heading numbering inversion (2.2 -> 2.1)
+            DocumentBlock(
+                block_type=BlockType.HEADING,
+                heading_level=2,
+                heading_numbering="2.1",
+                text="2.1 Primary Results",
+            ),
+            DocumentBlock(
+                block_type=BlockType.PARAGRAPH,
+                text="COMPLEX_SEC_3_BODY presents primary experiment measurements.",
+            ),
+            # Intentionally malformed LaTeX (unclosed environment) preserved with warning
+            DocumentBlock(
+                block_type=BlockType.EQUATION,
+                text=r"\begin{cases} x & x > 0",
+            ),
+        ],
+    ]
+
+    config = AppConfig(
+        ingest=IngestConfig(
+            photo_dedup_burst=False,
+            photo_dewarp="off",
+            photo_enhance="off",
+        ),
+        recognition=RecognitionConfig(
+            batch_size_page=2,
+            batch_size_scroll=2,
+            concurrency=1,
+            use_sequential_anchor=True,
+        ),
+        stitching=StitchingConfig(
+            enable_llm_arbiter=False,
+            merge_multipage_tables=True,
+            validate_latex=True,
+            check_reading_order=True,
+        ),
+        export=ExportConfig(formats=[ExportFormat.MARKDOWN, ExportFormat.JSON_IR]),
+    )
+    recognizer = _ImageSequenceGroundTruthRecognizer(pages_gt)
+    pipeline = VideoScribePipeline(
+        config,
+        work_root=scenario_dir / "work",
+        recognizer=recognizer,
+    )
+    result = pipeline.extract_images(
+        [pages_dir],
+        job_id="bench_complex_doc_multipage",
+        output_dir=scenario_dir / "output",
+        dedup_burst=False,
+        dewarp="off",
+        photo_enhance="off",
+    )
+    elapsed = time.perf_counter() - t0
+
+    expected_blocks = [
+        pages_gt[0][0],
+        pages_gt[0][1],
+        pages_gt[0][2],
+        DocumentBlock(
+            block_type=BlockType.TABLE,
+            text="",
+            table_headers=["Parameter", "Description (Notes)"],
+            table_rows=[
+                ["alpha", "Step size"],
+                ["beta", "Momentum factor"],
+                ["gamma", "Decay coefficient"],
+                ["delta", "Tolerance bound"],
+            ],
+        ),
+        pages_gt[2][1],
+        pages_gt[2][2],
+        pages_gt[2][3],
+        pages_gt[3][0],
+        pages_gt[3][1],
+        pages_gt[3][2],
+    ]
+    expected_markers = [
+        "COMPLEX_SEC_1_BODY",
+        "alpha",
+        "delta",
+        "COMPLEX_SEC_2_BODY",
+        "COMPLEX_SEC_3_BODY",
+    ]
+    metrics = _evaluate_benchmark(
+        scenario_name="complex_doc_multipage",
+        expected_blocks=expected_blocks,
+        expected_markers=expected_markers,
+        keyframes=result.keyframes,
+        document=result.document,
+        markdown_text=_read_markdown_artifact(result),
+        elapsed_sec=elapsed,
+    )
+    table_count = sum(1 for b in result.document.blocks if b.block_type == BlockType.TABLE)
+    has_latex_warning = any("Invalid LaTeX syntax" in w for w in result.document.warnings)
+    has_ro_warning = any("reading-order anomaly" in w for w in result.document.warnings)
+    strict_passed = (
+        metrics.passed
+        and table_count == 1
+        and has_latex_warning
+        and has_ro_warning
+        and metrics.expected_section_coverage == 1.0
+        and metrics.duplication_rate == 0.0
+    )
+    return metrics.model_copy(update={"passed": strict_passed})
+
+
 def run_synthetic_benchmarks(
     work_root: Path,
     *,
@@ -1293,4 +1759,8 @@ def run_synthetic_benchmarks(
             results.append(_run_scroll_scenario(scenario_dir, scenario_name=name, backtrack=True))
         elif name == "segmented_resume_long":
             results.append(_run_segmented_resume_long(scenario_dir))
+        elif name == "photo_sequence_moire":
+            results.append(_run_photo_sequence_moire(scenario_dir))
+        elif name == "complex_doc_multipage":
+            results.append(_run_complex_doc_multipage(scenario_dir))
     return results

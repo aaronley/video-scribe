@@ -436,6 +436,7 @@ details.drawer[open] > summary .chev { transform: rotate(90deg); }
 .fig-media .ph { min-height: 180px; }
 .fig figcaption { margin-top: 6px; font: 13px/1.5 var(--sans); color: var(--ink-2); text-align: center; }
 .fig-note { margin-top: 6px; padding: 6px 10px; border-radius: var(--r-sm); background: var(--amber-soft); color: var(--amber); font: 600 11.5px var(--sans); }
+.fig-note.math-err { background: var(--rose-soft); color: var(--rose); }
 details.mermaid { margin-top: 6px; }
 details.mermaid > summary { cursor: pointer; font: 600 11.5px var(--mono); color: var(--ink-3); padding: 4px 0; }
 details.mermaid > summary:hover { color: var(--ink); }
@@ -503,7 +504,8 @@ details.mermaid > summary:hover { color: var(--ink); }
 .prov .bad { color: var(--rose); font-weight: 650; }
 .prov .sp { flex: 1; }
 .tag { padding: 1px 6px; border-radius: 4px; font: 650 10px/1.5 var(--mono); background: var(--amber-soft); color: var(--amber); }
-.tag.r-low_confidence, .tag.r-empty_provenance { background: var(--rose-soft); color: var(--rose); }
+.tag.r-low_confidence, .tag.r-empty_provenance, .tag.r-latex_syntax { background: var(--rose-soft); color: var(--rose); }
+.tag.r-reading_order { background: var(--amber-soft); color: var(--amber); }
 .tag.r-llm_arbitrated { background: color-mix(in srgb, var(--violet) 14%, transparent); color: var(--violet); }
 .rv { height: 22px; padding: 0 8px; border-radius: var(--r-sm); border: 1px solid var(--line-2); background: var(--paper); cursor: pointer; font: 600 11px/1 var(--sans); color: var(--ink-2); opacity: 0; transition: opacity .15s, background .15s; }
 .blk:hover .rv, .blk.is-active .rv, .rv[aria-pressed="true"], .rv:focus-visible { opacity: 1; }
@@ -929,7 +931,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       mode: { scroll: "滚动", page: "翻页", auto: "自动", unknown: "未知" },
       trigger: { initial: "首帧", page_flip: "翻页", scroll_stride: "滚动", scene_jump: "场景跳变", final: "末帧" },
       blockType: { heading: "标题", title: "标题", paragraph: "段落", table: "表格", code: "代码", equation: "公式", math: "公式", list: "列表", figure: "图表", image: "图表", diagram: "图表", callout: "提示框", quote: "提示框", blockquote: "提示框", note: "提示框", footnote: "脚注" },
-      riskTag: { healed_split: "断裂缝合", fuzzy_dedup: "模糊去重", llm_arbitrated: "模型仲裁", low_confidence: "低置信度", figure_fallback: "图表降级", empty_provenance: "无溯源" },
+      riskTag: { healed_split: "断裂缝合", fuzzy_dedup: "模糊去重", llm_arbitrated: "模型仲裁", low_confidence: "低置信度", figure_fallback: "图表降级", empty_provenance: "无溯源", latex_syntax: "公式语法异常", reading_order: "阅读序异常" },
+      latexErrorPrefix: "公式语法异常：",
       seamKind: { healed_split: "断裂缝合", exact_dedup: "精确去重", fuzzy_dedup: "模糊去重", llm_arbitrated: "模型仲裁", no_overlap: "无重叠" },
       kpi: { duration: "时长", keyframes: "关键帧", blocks: "块", deduped: "去重", healed: "缝合", seams: "接缝", risks: "风险", warnings: "告警" },
       filter: { all: "全部", risk: "风险与接缝", figures: "图表", tablecode: "表格与代码", footnotes: "脚注", flagged: "已标问题", unreviewed: "待核对", revised: "刚修订" },
@@ -1108,7 +1111,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       mode: { scroll: "scroll", page: "page", auto: "auto", unknown: "unknown" },
       trigger: { initial: "initial", page_flip: "page flip", scroll_stride: "scroll", scene_jump: "scene jump", final: "final" },
       blockType: { heading: "heading", title: "title", paragraph: "paragraph", table: "table", code: "code", equation: "equation", math: "math", list: "list", figure: "figure", image: "image", diagram: "diagram", callout: "callout", quote: "quote", blockquote: "quote", note: "note", footnote: "footnote" },
-      riskTag: { healed_split: "healed split", fuzzy_dedup: "fuzzy dedup", llm_arbitrated: "llm arbitrated", low_confidence: "low confidence", figure_fallback: "figure fallback", empty_provenance: "no provenance" },
+      riskTag: { healed_split: "healed split", fuzzy_dedup: "fuzzy dedup", llm_arbitrated: "llm arbitrated", low_confidence: "low confidence", figure_fallback: "figure fallback", empty_provenance: "no provenance", latex_syntax: "LaTeX syntax", reading_order: "reading order" },
+      latexErrorPrefix: "LaTeX syntax issue: ",
       seamKind: { healed_split: "healed_split", exact_dedup: "exact_dedup", fuzzy_dedup: "fuzzy_dedup", llm_arbitrated: "llm_arbitrated", no_overlap: "no_overlap" },
       kpi: { duration: "duration", keyframes: "keyframes", blocks: "blocks", deduped: "deduped", healed: "healed", seams: "seams", risks: "risks", warnings: "warnings" },
       filter: { all: "All", risk: "Risk & Seams", figures: "Figures", tablecode: "Tables & Code", footnotes: "Footnotes", flagged: "Flagged", unreviewed: "Unreviewed", revised: "Revised" },
@@ -2390,6 +2394,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       case "equation": case "math": {
         const tex = String(b.text || "").trim().replace(/^\$\$\s*|\s*\$\$$/g, "");
         body.append(h("div", { class: "math" }, h("span", { class: "math-tag", text: "TEX" }), h("pre", { text: tex })));
+        if (b.latex_error) {
+          body.append(h("div", { class: "fig-note math-err", role: "note", text: t("latexErrorPrefix") + String(b.latex_error) }));
+        }
         break;
       }
       case "footnote": body.append(h("div", { class: "fn" }, rich(b.text))); break;

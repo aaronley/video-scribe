@@ -183,6 +183,9 @@ class StitchingConfig(BaseModel):
     enable_llm_arbiter: bool = True
     normalize_headings: bool = True
     filter_running_headers: bool = True
+    merge_multipage_tables: bool = True
+    validate_latex: bool = True
+    check_reading_order: bool = True
 
     @model_validator(mode="after")
     def _validate_thresholds(self) -> StitchingConfig:
