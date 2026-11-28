@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,7 +8,7 @@
 <title>Video-Scribe · Inspection Report</title>
 <script>
 /* Theme bootstrap before first paint (no flash). Default = light paper. */
-(function () { try { var t = localStorage.getItem("vs_theme"); if (t === "dark" || t === "light") document.documentElement.setAttribute("data-theme", t); } catch (e) {} })();
+(function () { var t = null; try { t = localStorage.getItem("vs_theme"); } catch (e) {} document.documentElement.setAttribute("data-theme", t === "dark" ? "dark" : "light"); })();
 </script>
 <style>
 /* =====================================================================
@@ -64,7 +64,7 @@ kbd { font: 600 10.5px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--
 
 /* ---------- Top bar ---------- */
 .topbar {
-  display: flex; align-items: center; gap: 11px; padding: 8px 14px;
+  display: flex; align-items: center; gap: 9px; padding: 8px 14px;
   background: var(--paper); border-bottom: 1px solid var(--line); min-width: 0;
 }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 0 1 auto; }
@@ -74,19 +74,19 @@ kbd { font: 600 10.5px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--
 .doc-title { margin: 0; font: 650 14.5px/1.25 var(--sans); letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34ch; }
 .doc-sub { font: 11px/1.3 var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46ch; }
 .mode-pill { font: 700 10px/1 var(--mono); letter-spacing: .08em; padding: 4px 7px; border-radius: 999px; background: var(--primary-soft); color: var(--primary); border: 1px solid var(--primary-line); flex: none; }
-.kpis { display: flex; gap: 4px; flex: 1 1 auto; flex-shrink: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; padding: 1px 0; }
+.kpis { display: flex; gap: 3px; flex: 1 1 auto; flex-shrink: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; padding: 1px 0; }
 .kpis::-webkit-scrollbar { display: none; }
-.kpi { display: inline-flex; align-items: baseline; gap: 3px; padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); white-space: nowrap; flex: none; }
+.kpi { display: inline-flex; align-items: baseline; gap: 3px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); white-space: nowrap; flex: none; }
 .kpi b { font: 650 12px/1.2 var(--mono); font-variant-numeric: tabular-nums; }
 .kpi span { font-size: 10.5px; letter-spacing: -.01em; color: var(--ink-3); }
 .kpi.tone-amber b { color: var(--amber); } .kpi.tone-rose b { color: var(--rose); } .kpi.tone-emerald b { color: var(--emerald); }
 .top-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .search { position: relative; }
 .search input {
-  width: 210px; height: 30px; padding: 0 30px 0 30px; border-radius: var(--r); border: 1px solid var(--line-2);
+  width: 190px; height: 30px; padding: 0 30px 0 30px; border-radius: var(--r); border: 1px solid var(--line-2);
   background: var(--panel); color: var(--ink); font: 13px var(--sans); transition: width .2s var(--ease), border-color .15s;
 }
-.search input:focus { width: 260px; outline: none; border-color: var(--primary); background: var(--paper); }
+.search input:focus { width: 240px; outline: none; border-color: var(--primary); background: var(--paper); }
 .search svg { position: absolute; left: 9px; top: 8px; width: 14px; height: 14px; color: var(--ink-3); pointer-events: none; }
 .search kbd { position: absolute; right: 7px; top: 7px; }
 .btn {
@@ -99,6 +99,7 @@ kbd { font: 600 10.5px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--
 .btn.primary { background: var(--primary); color: var(--primary-ink); border-color: transparent; }
 .btn.primary:hover { filter: brightness(1.07); }
 .btn.icon { width: 30px; padding: 0; justify-content: center; }
+.lang-btn { min-width: 34px; padding: 0 8px; font: 650 11.5px/1 var(--sans); letter-spacing: .01em; }
 .btn svg { width: 14px; height: 14px; }
 .btn-mini { height: 22px; padding: 0 8px; font: 600 11px/1 var(--sans); border-radius: var(--r-sm); border: 1px solid var(--line-2); background: var(--paper); cursor: pointer; color: var(--ink-2); }
 .btn-mini:hover { color: var(--ink); border-color: var(--ink-4); }
@@ -253,8 +254,8 @@ details.drawer[open] > summary .chev { transform: rotate(90deg); }
 .si-r { font: 600 11.5px var(--mono); color: var(--ink); }
 .si-m { grid-column: 2 / 4; font: 10.5px var(--mono); color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .seam-item.is-risk .si-n { color: var(--rose); }
-.warn-list li { display: flex; gap: 8px; padding: 8px; margin: 2px 0; border-radius: var(--r); background: var(--rose-soft); color: var(--ink); font-size: 12px; line-height: 1.45; }
-.warn-list li::before { content: "!"; flex: none; width: 16px; height: 16px; border-radius: 50%; background: var(--rose); color: #fff; font: 800 11px/16px var(--sans); text-align: center; }
+.warn-list li:not(.empty-note) { display: flex; gap: 8px; padding: 8px; margin: 2px 0; border-radius: var(--r); background: var(--rose-soft); color: var(--ink); font-size: 12px; line-height: 1.45; }
+.warn-list li:not(.empty-note)::before { content: "!"; flex: none; width: 16px; height: 16px; border-radius: 50%; background: var(--rose); color: #fff; font: 800 11px/16px var(--sans); text-align: center; }
 .empty-note { padding: 8px; color: var(--ink-3); font-size: 12px; }
 
 /* ---------- Document pane ---------- */
@@ -373,9 +374,12 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
 
 /* ---------- Responsive collapse ---------- */
 @media (max-width: 1500px) {
-  .doc-title { max-width: 26ch; }
-  .search input { width: 180px; }
-  .search input:focus { width: 220px; }
+  .doc-title { max-width: 24ch; }
+  .doc-sub { max-width: 28ch; }
+  .search input { width: 160px; }
+  .search input:focus { width: 200px; }
+  .kpi { padding: 2px 5px; }
+  .kpi span { font-size: 10px; }
 }
 @media (max-width: 1180px) { .hints { display: none; } .doc-title { max-width: 22ch; } .doc-sub { display: none; } }
 @media (max-width: 980px) {
@@ -415,39 +419,40 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   <div class="kpis" id="kpis" aria-label="Extraction statistics"></div>
   <div class="top-actions">
     <label class="search">
-      <span class="sr">Search blocks</span>
+      <span class="sr" id="searchSr">Search blocks</span>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
       <input id="search" type="search" placeholder="Search text, id, code…" autocomplete="off" spellcheck="false">
       <kbd>/</kbd>
     </label>
+    <button class="btn lang-btn" id="langBtn" type="button" title="切换英文界面" aria-label="Switch language">EN</button>
     <button class="btn icon" id="themeBtn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
     </button>
     <button class="btn primary" id="exportBtn" type="button" title="Download review checklist JSON">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
-      Export Review JSON
+      <span id="exportLabel">Export Review JSON</span>
     </button>
   </div>
 </header>
 
 <!-- ================= FILTER & TRIAGE STRIP ================= -->
-<nav class="strip" aria-label="Filters and triage">
+<nav class="strip" id="stripNav" aria-label="Filters and triage">
   <div class="filters" id="filters" role="toolbar" aria-label="Block filters"></div>
   <span class="vsep" aria-hidden="true"></span>
   <div class="risknav">
-    <button class="btn" id="prevRisk" type="button" title="Previous risk / seam (Shift+K)">↑ Prev risk <kbd>⇧K</kbd></button>
+    <button class="btn" id="prevRisk" type="button" title="Previous risk / seam (Shift+K)"><span id="prevRiskLabel">↑ Prev risk</span> <kbd>⇧K</kbd></button>
     <span class="risk-pos" id="riskPos">–</span>
-    <button class="btn" id="nextRisk" type="button" title="Next risk / seam (Shift+J)">Next risk <kbd>⇧J</kbd> ↓</button>
+    <button class="btn" id="nextRisk" type="button" title="Next risk / seam (Shift+J)"><span id="nextRiskLabel">Next risk ↓</span> <kbd>⇧J</kbd></button>
   </div>
   <div class="hints" aria-hidden="true">
-    <span><kbd>J</kbd><kbd>K</kbd> block</span>
-    <span><kbd>V</kbd> verify</span>
-    <span><kbd>F</kbd> flag</span>
-    <span><kbd>R</kbd> ROI</span>
-    <span><kbd>[</kbd><kbd>]</kbd> frame</span>
-    <span><kbd>Z</kbd> zoom</span>
+    <span><kbd>J</kbd><kbd>K</kbd> <span id="hintBlock">block</span></span>
+    <span><kbd>V</kbd> <span id="hintVerify">verify</span></span>
+    <span><kbd>F</kbd> <span id="hintFlag">flag</span></span>
+    <span><kbd>R</kbd> <span id="hintRoi">ROI</span></span>
+    <span><kbd>[</kbd><kbd>]</kbd> <span id="hintFrame">frame</span></span>
+    <span><kbd>Z</kbd> <span id="hintZoom">zoom</span></span>
   </div>
-  <div class="progress" title="Review progress (saved locally in this browser)">
+  <div class="progress" id="progress" title="Review progress (saved locally in this browser)">
     <span class="progress-txt" id="progressTxt"></span>
     <span class="pbar" aria-hidden="true"><i class="pv" id="pbarV"></i><i class="pf" id="pbarF"></i></span>
     <button class="btn-mini" id="provToggle" type="button" aria-pressed="true" title="Show provenance strip on every block">Provenance</button>
@@ -458,10 +463,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
 <!-- ================= MAIN SPLIT ================= -->
 <main class="main" id="main">
   <!-- LEFT: Keyframe inspector -->
-  <section class="left" aria-label="Keyframe inspector">
+  <section class="left" id="leftPane" aria-label="Keyframe inspector">
     <div class="card">
       <div class="card-h">
-        <h2>Keyframe</h2>
+        <h2 id="keyframeHeader">Keyframe</h2>
         <span class="grow"></span>
         <button class="btn-mini" id="prevFrame" type="button" title="Previous keyframe ([)" aria-label="Previous keyframe">‹</button>
         <button class="btn-mini" id="nextFrame" type="button" title="Next keyframe (])" aria-label="Next keyframe">›</button>
@@ -480,17 +485,17 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
 
     <div class="card">
       <div class="card-h">
-        <h2>Timeline</h2>
+        <h2 id="timelineHeader">Timeline</h2>
         <span class="grow"></span>
         <button class="btn-mini" id="gridBtn" type="button" aria-pressed="false" title="Toggle filmstrip / grid">Grid</button>
       </div>
       <div class="timeline" id="timeline" aria-label="Keyframe timeline"></div>
       <div class="film" id="film" role="listbox" aria-label="Keyframes"></div>
       <div class="legend" aria-hidden="true">
-        <span><i style="background:var(--amber)"></i>seam</span>
-        <span><i style="background:var(--rose);border-radius:2px;transform:rotate(45deg)"></i>time gap</span>
-        <span><i style="background:var(--rose)"></i>flagged</span>
-        <span><i style="background:var(--emerald)"></i>all verified</span>
+        <span><i style="background:var(--amber)"></i><span id="legendSeam">seam</span></span>
+        <span><i style="background:var(--rose);border-radius:2px;transform:rotate(45deg)"></i><span id="legendGap">time gap</span></span>
+        <span><i style="background:var(--rose)"></i><span id="legendFlagged">flagged</span></span>
+        <span><i style="background:var(--emerald)"></i><span id="legendVerified">all verified</span></span>
       </div>
     </div>
 
@@ -501,7 +506,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       </summary>
       <div class="drawer-body">
         <ul class="warn-list" id="warnList"></ul>
-        <h3>Batch seams</h3>
+        <h3 id="batchSeamsHeader">Batch seams</h3>
         <ul class="seam-list" id="seamList"></ul>
       </div>
     </details>
@@ -513,18 +518,18 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   <section class="doc" id="doc" aria-label="Extracted document">
     <div class="doc-inner">
       <div class="doc-head">
-        <span class="eyebrow">Extracted document</span>
+        <span class="eyebrow" id="docEyebrow">Extracted document</span>
         <span class="count" id="docCount"></span>
       </div>
       <div class="blocks" id="blocks"></div>
-      <div class="doc-empty" id="docEmpty" hidden>No blocks match the current filter.</div>
+      <div class="doc-empty" id="docEmpty" hidden><span id="docEmptyText">No blocks match the current filter.</span> <button class="btn-mini" id="clearFilters" type="button">Clear filters</button></div>
     </div>
   </section>
 </main>
 
 <dialog class="lightbox" id="lightbox" aria-label="Zoom view">
   <div class="lb-inner">
-    <div class="lb-head"><span id="lbTitle"></span><span class="grow"></span><button class="btn-mini" id="lbClose" type="button">Close <kbd>Esc</kbd></button></div>
+    <div class="lb-head"><span id="lbTitle"></span><span class="grow"></span><button class="btn-mini" id="lbClose" type="button"><span id="lbCloseLabel">Close</span> <kbd>Esc</kbd></button></div>
     <div class="lb-body" id="lbBody"></div>
   </div>
 </dialog>
@@ -544,7 +549,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
 /* =====================================================================
    VIDEO-SCRIBE INSPECTION REPORT RUNTIME (vanilla ES2020, no deps)
    Security: untrusted text is ONLY ever assigned via textContent /
-   createTextNode. No HTML-string assignment or eval of any kind.
+   createTextNode. No HTML-string assignment or dynamic code execution.
    ===================================================================== */
 (() => {
   "use strict";
@@ -553,6 +558,264 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   const $ = (sel, root = document) => root.querySelector(sel);
   const SVGNS = "http://www.w3.org/2000/svg";
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  /* ---------- i18n (zh default, instant live 中/EN toggle) ---------- */
+  const I18N = {
+    zh: {
+      titleSuffix: "Video-Scribe 抽检报告",
+      job: "任务",
+      statsAria: "提取统计",
+      searchSr: "搜索文档块",
+      searchPlaceholder: "搜索正文、块 ID、代码…",
+      themeTitle: "切换明暗主题",
+      exportLabel: "导出审阅 JSON",
+      exportTitle: "下载审阅清单 JSON",
+      stripAria: "筛选与抽检",
+      filtersAria: "文档块筛选",
+      prevRisk: "↑ 上一风险",
+      nextRisk: "下一风险 ↓",
+      prevRiskTitle: "上一处风险 / 接缝（Shift+K）",
+      nextRiskTitle: "下一处风险 / 接缝（Shift+J）",
+      hintBlock: "切块",
+      hintVerify: "已核对",
+      hintFlag: "标问题",
+      hintRoi: "视口框",
+      hintFrame: "切帧",
+      hintZoom: "放大",
+      progressTitle: "审阅进度（保存在本浏览器本地）",
+      provenance: "溯源信息",
+      provenanceTitle: "在每个文档块上显示溯源信息",
+      reset: "重置",
+      resetTitle: "清除本任务的全部本地审阅标记",
+      keyframeHeader: "关键帧预览",
+      prevFrameTitle: "上一关键帧（[）",
+      nextFrameTitle: "下一关键帧（]）",
+      roi: "视口框",
+      roiTitle: "切换 ROI 叠加层（R）",
+      stageAria: "在放大视图中打开关键帧",
+      timelineHeader: "时间轴",
+      grid: "网格",
+      filmstrip: "胶片",
+      gridTitle: "切换胶片 / 网格视图",
+      timelineAria: "关键帧时间轴",
+      filmAria: "关键帧",
+      legendSeam: "接缝",
+      legendGap: "时间异常",
+      legendFlagged: "已标问题",
+      legendVerified: "已全核对",
+      seamsTitle: "接缝 ({n}) · 告警 ({m})",
+      batchSeams: "批次接缝",
+      splitAria: "调整面板宽度",
+      docSectionAria: "提取文档",
+      docEyebrow: "提取文档",
+      docCount: "{n} 个文档块",
+      docCountFiltered: "{shown} / {total} 个文档块",
+      docEmpty: "当前筛选条件下没有匹配的文档块",
+      clearFilters: "清除筛选",
+      lightboxAria: "放大视图",
+      close: "关闭",
+      fatalParse: "报告数据无法解析。",
+      noResetMarks: "没有可重置的标记",
+      resetConfirm: '清除任务 "{job}" 的全部本地审阅标记？',
+      reviewCleared: "审阅标记已清除",
+      copy: "复制",
+      copied: "已复制",
+      copyFailed: "复制失败",
+      codeCopied: "代码已复制",
+      copiedId: "已复制 {id}",
+      copyCodeTitle: "复制代码",
+      copyIdTitle: "点击复制块 ID",
+      verified: "已核对",
+      flag: "标问题",
+      verifiedTitle: "标记为已核对（V）",
+      flagTitle: "标记问题（F）",
+      noProvenance: "无溯源",
+      lowConfidence: "低置信度 {score}",
+      sim: "相似度 {sim}",
+      dropped: "去重 {n} 块",
+      mergedBoundary: "边界已合并",
+      review: "需复核",
+      noAnchor: "无锚点",
+      noSeams: "无接缝记录",
+      noWarnings: "无告警",
+      figure: "图表",
+      enlargeFigure: "放大图表",
+      figureFallbackNote: "Mermaid 校验未通过 — 已保留高清裁剪图作为可信来源。",
+      mermaidSource: "查看 Mermaid 源码",
+      mermaidLines: "Mermaid 源码 · {n} 行",
+      keyframeUnavailable: "关键帧不可用",
+      figureCropUnavailable: "图表裁剪图不可用",
+      imageUnavailable: "图片不可用",
+      roiLabel: "ROI（{x},{y},{w},{h}）· 置信度 {conf}",
+      stickyTop: "顶部固定 {n}px",
+      stickyBottom: "底部固定 {n}px",
+      scrollbar: "滚动条 {n}px",
+      metaSeq: "序号 {i}/{total}",
+      metaSharp: "清晰度 {v}",
+      metaDy: "位移 {v}px",
+      metaY: "坐标 y {v}",
+      metaBlocks: "关联 {n} 块",
+      metaGap: "⚠ 间隔 {v}s",
+      tickAria: "关键帧 {id}",
+      captureGap: "采集间隔 {v}s",
+      anomalousGap: "异常间隔 {v}s",
+      hasSeam: "批次接缝",
+      hasFlagged: "含已标问题块",
+      exportToast: "已导出审阅 · ✓{v} ⚑{f}",
+      noLinkedBlocks: "关键帧 {fid} 未关联任何文档块",
+      noRisks: "本报告中无风险或接缝",
+      seamNoAnchor: "该接缝没有可定位的锚点块",
+      reviewed: "已核对 {done}/{total}",
+      mode: { scroll: "滚动", page: "翻页", auto: "自动", unknown: "未知" },
+      trigger: { initial: "首帧", page_flip: "翻页", scroll_stride: "滚动", scene_jump: "场景跳变", final: "末帧" },
+      blockType: { heading: "标题", title: "标题", paragraph: "段落", table: "表格", code: "代码", equation: "公式", math: "公式", list: "列表", figure: "图表", image: "图表", diagram: "图表", callout: "提示框", quote: "提示框", blockquote: "提示框", note: "提示框", footnote: "脚注" },
+      riskTag: { healed_split: "断裂缝合", fuzzy_dedup: "模糊去重", llm_arbitrated: "模型仲裁", low_confidence: "低置信度", figure_fallback: "图表降级", empty_provenance: "无溯源" },
+      seamKind: { healed_split: "断裂缝合", exact_dedup: "精确去重", fuzzy_dedup: "模糊去重", llm_arbitrated: "模型仲裁", no_overlap: "无重叠" },
+      kpi: { duration: "时长", keyframes: "关键帧", blocks: "块", deduped: "去重", healed: "缝合", seams: "接缝", risks: "风险", warnings: "告警" },
+      filter: { all: "全部", risk: "风险与接缝", figures: "图表", tablecode: "表格与代码", footnotes: "脚注", flagged: "已标问题", unreviewed: "待核对" },
+    },
+    en: {
+      titleSuffix: "Video-Scribe Inspection",
+      job: "job",
+      statsAria: "Extraction statistics",
+      searchSr: "Search blocks",
+      searchPlaceholder: "Search text, id, code…",
+      themeTitle: "Toggle light / dark theme",
+      exportLabel: "Export Review JSON",
+      exportTitle: "Download review checklist JSON",
+      stripAria: "Filters and triage",
+      filtersAria: "Block filters",
+      prevRisk: "↑ Prev risk",
+      nextRisk: "Next risk ↓",
+      prevRiskTitle: "Previous risk / seam (Shift+K)",
+      nextRiskTitle: "Next risk / seam (Shift+J)",
+      hintBlock: "block",
+      hintVerify: "verify",
+      hintFlag: "flag",
+      hintRoi: "ROI",
+      hintFrame: "frame",
+      hintZoom: "zoom",
+      progressTitle: "Review progress (saved locally in this browser)",
+      provenance: "Provenance",
+      provenanceTitle: "Show provenance strip on every block",
+      reset: "Reset",
+      resetTitle: "Clear all local review marks for this job",
+      keyframeHeader: "Keyframe",
+      prevFrameTitle: "Previous keyframe ([)",
+      nextFrameTitle: "Next keyframe (])",
+      roi: "ROI",
+      roiTitle: "Toggle ROI overlay (R)",
+      stageAria: "Open keyframe in zoom view",
+      timelineHeader: "Timeline",
+      grid: "Grid",
+      filmstrip: "Filmstrip",
+      gridTitle: "Toggle filmstrip / grid",
+      timelineAria: "Keyframe timeline",
+      filmAria: "Keyframes",
+      legendSeam: "seam",
+      legendGap: "time gap",
+      legendFlagged: "flagged",
+      legendVerified: "all verified",
+      seamsTitle: "Seams ({n}) · Warnings ({m})",
+      batchSeams: "Batch seams",
+      splitAria: "Resize panes",
+      docSectionAria: "Extracted document",
+      docEyebrow: "Extracted document",
+      docCount: "{n} blocks",
+      docCountFiltered: "{shown} / {total} blocks",
+      docEmpty: "No blocks match the current filter.",
+      clearFilters: "Clear filters",
+      lightboxAria: "Zoom view",
+      close: "Close",
+      fatalParse: "Report data could not be parsed.",
+      noResetMarks: "Nothing to reset",
+      resetConfirm: 'Clear all local review marks for job "{job}"?',
+      reviewCleared: "Review marks cleared",
+      copy: "Copy",
+      copied: "Copied",
+      copyFailed: "Copy failed",
+      codeCopied: "Code copied",
+      copiedId: "Copied {id}",
+      copyCodeTitle: "Copy code",
+      copyIdTitle: "Click to copy block id",
+      verified: "Verified",
+      flag: "Flag",
+      verifiedTitle: "Mark verified (V)",
+      flagTitle: "Flag issue (F)",
+      noProvenance: "no provenance",
+      lowConfidence: "low confidence {score}",
+      sim: "similarity {sim}",
+      dropped: "deduped {n} blocks",
+      mergedBoundary: "merged boundary",
+      review: "REVIEW",
+      noAnchor: "no anchor",
+      noSeams: "No seams recorded",
+      noWarnings: "No warnings",
+      figure: "Figure",
+      enlargeFigure: "Enlarge figure",
+      figureFallbackNote: "Mermaid validation failed — high-res crop retained as the source of truth.",
+      mermaidSource: "Mermaid source",
+      mermaidLines: "Mermaid source · {n} lines",
+      keyframeUnavailable: "Keyframe unavailable",
+      figureCropUnavailable: "Figure crop unavailable",
+      imageUnavailable: "Image unavailable",
+      roiLabel: "ROI ({x},{y},{w},{h}) · conf {conf}",
+      stickyTop: "sticky top {n}px",
+      stickyBottom: "sticky bottom {n}px",
+      scrollbar: "scrollbar {n}px",
+      metaSeq: "seq {i}/{total}",
+      metaSharp: "sharp {v}",
+      metaDy: "dy {v}px",
+      metaY: "y {v}",
+      metaBlocks: "{n} blocks",
+      metaGap: "⚠ gap {v}s",
+      tickAria: "Keyframe {id}",
+      captureGap: "Capture gap {v}s",
+      anomalousGap: "Anomalous gap {v}s",
+      hasSeam: "Batch seam",
+      hasFlagged: "Has flagged block",
+      exportToast: "Exported review · ✓{v} ⚑{f}",
+      noLinkedBlocks: "No document blocks sourced from {fid}",
+      noRisks: "No risks or seams in this report",
+      seamNoAnchor: "Seam has no resolvable anchor block",
+      reviewed: "Reviewed {done}/{total}",
+      mode: { scroll: "scroll", page: "page", auto: "auto", unknown: "unknown" },
+      trigger: { initial: "initial", page_flip: "page flip", scroll_stride: "scroll", scene_jump: "scene jump", final: "final" },
+      blockType: { heading: "heading", title: "title", paragraph: "paragraph", table: "table", code: "code", equation: "equation", math: "math", list: "list", figure: "figure", image: "image", diagram: "diagram", callout: "callout", quote: "quote", blockquote: "quote", note: "note", footnote: "footnote" },
+      riskTag: { healed_split: "healed split", fuzzy_dedup: "fuzzy dedup", llm_arbitrated: "llm arbitrated", low_confidence: "low confidence", figure_fallback: "figure fallback", empty_provenance: "no provenance" },
+      seamKind: { healed_split: "healed_split", exact_dedup: "exact_dedup", fuzzy_dedup: "fuzzy_dedup", llm_arbitrated: "llm_arbitrated", no_overlap: "no_overlap" },
+      kpi: { duration: "duration", keyframes: "keyframes", blocks: "blocks", deduped: "deduped", healed: "healed", seams: "seams", risks: "risks", warnings: "warnings" },
+      filter: { all: "All", risk: "Risk & Seams", figures: "Figures", tablecode: "Tables & Code", footnotes: "Footnotes", flagged: "Flagged", unreviewed: "Unreviewed" },
+    },
+  };
+  let lang = "zh";
+
+  function normalizeLang(value) {
+    const raw = String(value == null ? "" : value).trim().toLowerCase().replace(/_/g, "-");
+    if (!raw) return null;
+    const base = raw.split("-")[0];
+    return base === "zh" || base === "en" ? base : null;
+  }
+  function resolveLang(data) {
+    let saved = null;
+    try { saved = localStorage.getItem("vs_lang"); } catch (e) { saved = null; }
+    return normalizeLang(saved) || normalizeLang(data && data.locale) || "zh";
+  }
+  function t(key, vars) {
+    const dict = I18N[lang] || I18N.zh;
+    let text = dict[key];
+    if (text == null) text = I18N.zh[key];
+    if (text == null) text = key;
+    if (typeof text !== "string") return String(text);
+    if (vars) text = text.replace(/\{(\w+)\}/g, (m, name) => (vars[name] != null ? String(vars[name]) : ""));
+    return text;
+  }
+  function tn(group, key, fallback) {
+    const dict = I18N[lang] || I18N.zh;
+    const table = dict[group] || (I18N.zh && I18N.zh[group]);
+    const value = table && table[key];
+    return value != null ? value : (fallback != null ? fallback : String(key));
+  }
 
   /* ---------- Safe DOM builders ---------- */
   function h(tag, props, ...kids) {
@@ -656,7 +919,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     try { return JSON.parse(raw); }
     catch (err) {
       $("#blocks").append(h("div", { class: "fatal" },
-        h("strong", { text: "Report data could not be parsed." }), h("br"),
+        h("strong", { text: t("fatalParse") }), h("br"),
         h("code", { class: "ic", text: String((err && err.message) || err) })));
       return null;
     }
@@ -665,6 +928,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   const D = loadData();
   if (!D) return;
   window.__VIDEO_SCRIBE_REPORT__ = D;
+  lang = resolveLang(D);
+  document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
 
   const job = D.job || {};
   const stats = D.stats || {};
@@ -707,15 +972,15 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   let linkedNodes = [], fromFrameNodes = [];
 
   const FILTERS = [
-    ["all", "All", () => true],
-    ["risk", "Risk & Seams", isRiskOrSeam],
-    ["figures", "Figures", (b) => /figure|image|diagram/.test(typeOf(b))],
-    ["tablecode", "Tables & Code", (b) => /table|code|equation|math/.test(typeOf(b))],
-    ["footnotes", "Footnotes", (b) => typeOf(b) === "footnote"],
-    ["flagged", "Flagged", (b) => statusOf(b.block_id) === "flagged"],
-    ["unreviewed", "Unreviewed", (b) => !statusOf(b.block_id)],
+    ["all", () => true],
+    ["risk", isRiskOrSeam],
+    ["figures", (b) => /figure|image|diagram/.test(typeOf(b))],
+    ["tablecode", (b) => /table|code|equation|math/.test(typeOf(b))],
+    ["footnotes", (b) => typeOf(b) === "footnote"],
+    ["flagged", (b) => statusOf(b.block_id) === "flagged"],
+    ["unreviewed", (b) => !statusOf(b.block_id)],
   ];
-  const filterFn = (key) => (FILTERS.find((f) => f[0] === key) || FILTERS[0])[2];
+  const filterFn = (key) => (FILTERS.find((f) => f[0] === key) || FILTERS[0])[1];
 
   /* ---------- Toast ---------- */
   let toastTimer = 0;
@@ -724,13 +989,99 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 1800);
   }
 
+  /* =================== CHROME / LANGUAGE =================== */
+  function renderChrome() {
+    const set = (sel, text) => { const el = $(sel); if (el) el.textContent = text; };
+    const attr = (sel, name, value) => { const el = $(sel); if (el) el.setAttribute(name, value); };
+    set("#searchSr", t("searchSr"));
+    attr("#search", "placeholder", t("searchPlaceholder"));
+    attr("#kpis", "aria-label", t("statsAria"));
+    set("#exportLabel", t("exportLabel"));
+    attr("#exportBtn", "title", t("exportTitle"));
+    attr("#themeBtn", "title", t("themeTitle"));
+    attr("#themeBtn", "aria-label", t("themeTitle"));
+    set("#langBtn", lang === "zh" ? "EN" : "中文");
+    attr("#langBtn", "title", lang === "zh" ? "切换英文界面" : "Switch to Chinese");
+    attr("#langBtn", "aria-label", lang === "zh" ? "切换英文界面" : "Switch to Chinese");
+    attr("#stripNav", "aria-label", t("stripAria"));
+    attr("#filters", "aria-label", t("filtersAria"));
+    set("#prevRiskLabel", t("prevRisk"));
+    set("#nextRiskLabel", t("nextRisk"));
+    attr("#prevRisk", "title", t("prevRiskTitle"));
+    attr("#nextRisk", "title", t("nextRiskTitle"));
+    set("#hintBlock", t("hintBlock"));
+    set("#hintVerify", t("hintVerify"));
+    set("#hintFlag", t("hintFlag"));
+    set("#hintRoi", t("hintRoi"));
+    set("#hintFrame", t("hintFrame"));
+    set("#hintZoom", t("hintZoom"));
+    attr("#progress", "title", t("progressTitle"));
+    set("#provToggle", t("provenance"));
+    attr("#provToggle", "title", t("provenanceTitle"));
+    set("#resetBtn", t("reset"));
+    attr("#resetBtn", "title", t("resetTitle"));
+    set("#keyframeHeader", t("keyframeHeader"));
+    attr("#prevFrame", "title", t("prevFrameTitle"));
+    attr("#prevFrame", "aria-label", t("prevFrameTitle"));
+    attr("#nextFrame", "title", t("nextFrameTitle"));
+    attr("#nextFrame", "aria-label", t("nextFrameTitle"));
+    set("#roiBtn", t("roi"));
+    attr("#roiBtn", "title", t("roiTitle"));
+    attr("#stageFrame", "aria-label", t("stageAria"));
+    attr("#leftPane", "aria-label", t("keyframeHeader"));
+    set("#timelineHeader", t("timelineHeader"));
+    set("#gridBtn", $("#gridBtn") && $("#gridBtn").getAttribute("aria-pressed") === "true" ? t("filmstrip") : t("grid"));
+    attr("#gridBtn", "title", t("gridTitle"));
+    attr("#timeline", "aria-label", t("timelineAria"));
+    attr("#film", "aria-label", t("filmAria"));
+    set("#legendSeam", t("legendSeam"));
+    set("#legendGap", t("legendGap"));
+    set("#legendFlagged", t("legendFlagged"));
+    set("#legendVerified", t("legendVerified"));
+    set("#batchSeamsHeader", t("batchSeams"));
+    attr("#split", "aria-label", t("splitAria"));
+    attr("#doc", "aria-label", t("docSectionAria"));
+    set("#docEyebrow", t("docEyebrow"));
+    set("#docEmptyText", t("docEmpty"));
+    set("#clearFilters", t("clearFilters"));
+    attr("#lightbox", "aria-label", t("lightboxAria"));
+    set("#lbCloseLabel", t("close"));
+  }
+
+  function toggleLang() {
+    lang = lang === "zh" ? "en" : "zh";
+    try { localStorage.setItem("vs_lang", lang); } catch (e) { /* storage unavailable */ }
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    relocalize();
+  }
+
+  /* Re-render every localizable surface while preserving all review/UI state. */
+  function relocalize() {
+    const keepBlock = activeBlockId;
+    const keepFrame = activeFrameId;
+    renderChrome();
+    renderTop();
+    renderFilters();
+    renderBlocks();
+    renderFilm();
+    renderTimeline();
+    renderDrawer();
+    KF.forEach((k) => updateFrameMarks(k.frame_id));
+    applyFilters();
+    updateProgress();
+    if (keepFrame && frameById.has(keepFrame)) setFrame(keepFrame);
+    if (keepBlock && blockById.has(keepBlock)) activateBlock(keepBlock, { scroll: false, focus: false, keepFrame: true, resetHidden: false });
+    else if (BL.length) activateBlock(BL[0].block_id, { scroll: false, focus: false });
+  }
+
   /* =================== TOP BAR =================== */
   function renderTop() {
     const title = job.title || jobId;
-    document.title = `${title} · Video-Scribe Inspection`;
+    const modeRaw = String(job.detected_mode || "unknown").toLowerCase();
+    document.title = `${title} · ${t("titleSuffix")}`;
     $("#docTitle").textContent = title;
-    $("#docSub").textContent = `${job.source_video || ""} · ${job.resolution || ""} @ ${fmtNum(job.fps, 0)}fps · job ${jobId}`;
-    $("#modePill").textContent = String(job.detected_mode || "unknown").toUpperCase();
+    $("#docSub").textContent = `${job.source_video || ""} · ${job.resolution || ""} @ ${fmtNum(job.fps, 0)}fps · ${t("job")} ${jobId}`;
+    $("#modePill").textContent = tn("mode", modeRaw, modeRaw.toUpperCase());
     const risks = stats.risk_count ?? BL.filter(isRiskOrSeam).length;
     const warns = stats.warning_count ?? WARN.length;
     const kpis = [
@@ -743,13 +1094,13 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       [risks, "risks", risks ? "tone-amber" : "tone-emerald"],
       [warns, "warnings", warns ? "tone-rose" : "tone-emerald"],
     ];
-    $("#kpis").replaceChildren(...kpis.map(([v, l, tone]) => h("span", { class: "kpi " + tone }, h("b", { text: v }), h("span", { text: l }))));
+    $("#kpis").replaceChildren(...kpis.map(([v, l, tone]) => h("span", { class: "kpi " + tone }, h("b", { text: v }), h("span", { text: tn("kpi", l) }))));
   }
 
   /* =================== FILTER STRIP =================== */
   function renderFilters() {
-    $("#filters").replaceChildren(...FILTERS.map(([key, label]) =>
-      h("button", { type: "button", class: "fpill", "data-filter": key, "aria-pressed": String(key === filter) }, label, h("span", { class: "c", text: "0" }))));
+    $("#filters").replaceChildren(...FILTERS.map(([key]) =>
+      h("button", { type: "button", class: "fpill", "data-filter": key, "aria-pressed": String(key === filter) }, tn("filter", key), h("span", { class: "c", text: "0" }))));
     updateFilterCounts();
   }
   function updateFilterCounts() {
@@ -773,7 +1124,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       if (el.hidden === ok) el.hidden = !ok;
       if (ok) visible.push(b.block_id);
     }
-    $("#docCount").textContent = visible.length === BL.length ? `${BL.length} blocks` : `${visible.length} / ${BL.length} blocks`;
+    $("#docCount").textContent = visible.length === BL.length
+      ? t("docCount", { n: BL.length })
+      : t("docCountFiltered", { shown: visible.length, total: BL.length });
     $("#docEmpty").hidden = visible.length > 0;
     updateRiskPos();
   }
@@ -782,48 +1135,50 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     let v = 0, f = 0;
     for (const b of BL) { const s = statusOf(b.block_id); if (s === "verified") v++; else if (s === "flagged") f++; }
     const total = BL.length || 1;
-    $("#progressTxt").replaceChildren(`Reviewed ${v + f}/${BL.length} · `, h("span", { class: "v", text: `✓${v}` }), " ", h("span", { class: "f", text: `⚑${f}` }));
+    $("#progressTxt").replaceChildren(t("reviewed", { done: v + f, total: BL.length }) + " · ", h("span", { class: "v", text: `✓${v}` }), " ", h("span", { class: "f", text: `⚑${f}` }));
     $("#pbarV").style.width = (v / total) * 100 + "%";
     $("#pbarF").style.width = (f / total) * 100 + "%";
   }
 
   /* =================== DOCUMENT =================== */
-  function codeBlock(code, lang) {
+  function codeBlock(code, codeLang) {
     return h("div", { class: "code" },
       h("div", { class: "code-h" },
-        h("span", { class: "lang", text: lang || "text" }),
-        h("button", { type: "button", class: "btn-mini", "data-act": "copy", title: "Copy code", text: "Copy" })),
+        h("span", { class: "lang", text: codeLang || "text" }),
+        h("button", { type: "button", class: "btn-mini", "data-act": "copy", title: t("copyCodeTitle"), text: t("copy") })),
       h("pre", null, h("code", { text: code || "" })));
   }
   function seamBanner(sm) {
     const ico = sv("svg", { viewBox: "0 0 24 24", class: "seam-ico", fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "aria-hidden": "true" });
     ico.append(sv("path", { d: "M4 12h4M16 12h4M10 8l-2 4 2 4M14 8l2 4-2 4" }));
-    return h("div", { class: `seam k-${sm.kind}${sm.is_risk ? " is-risk" : ""}`, role: "note", "aria-label": `Batch seam ${sm.seam_index}` },
+    return h("div", { class: `seam k-${sm.kind}${sm.is_risk ? " is-risk" : ""}`, role: "note", "aria-label": `${t("hasSeam")} ${sm.seam_index}` },
       ico,
       h("span", { class: "seam-route" }, h("code", { text: sm.left_batch_id }), " → ", h("code", { text: sm.right_batch_id })),
-      h("span", { class: `badge k-${sm.kind}`, text: sm.kind }),
-      h("span", { class: "seam-m", text: `sim ${fmtNum(sm.similarity_score)}` }),
-      h("span", { class: "seam-m", text: `dropped ${sm.dropped_right_blocks ?? 0}` }),
-      sm.merged_boundary_block ? h("span", { class: "seam-m", text: "merged boundary" }) : null,
-      sm.is_risk ? h("span", { class: "risk-dot", text: "REVIEW" }) : null,
+      h("span", { class: `badge k-${sm.kind}`, text: tn("seamKind", sm.kind, sm.kind) }),
+      h("span", { class: "seam-m", text: t("sim", { sim: fmtNum(sm.similarity_score) }) }),
+      h("span", { class: "seam-m", text: t("dropped", { n: sm.dropped_right_blocks ?? 0 }) }),
+      sm.merged_boundary_block ? h("span", { class: "seam-m", text: t("mergedBoundary") }) : null,
+      sm.is_risk ? h("span", { class: "risk-dot", text: t("review") }) : null,
       sm.detail ? h("span", { class: "seam-d", text: sm.detail }) : null);
   }
   function provBar(b) {
     const f = b.frame_ids || [];
-    const frames = f.length ? (f.length > 1 ? `${f[0]}–${f[f.length - 1]}` : f[0]) : "no provenance";
+    const frames = f.length ? (f.length > 1 ? `${f[0]}–${f[f.length - 1]}` : f[0]) : t("noProvenance");
     const ts = (b.timestamp_end != null && b.timestamp_end !== b.timestamp_start)
       ? `${fmtTime(b.timestamp_start)}–${fmtTime(b.timestamp_end)}` : (b.timestamp_label || fmtTime(b.timestamp_start));
-    const tags = (b.risk_tags || []).map((t) => h("span", { class: "tag r-" + t,
-      text: t === "low_confidence" && b.confidence != null ? `low confidence ${fmtNum(b.confidence)}` : t.replace(/_/g, " ") }));
+    const tags = (b.risk_tags || []).map((tag) => h("span", { class: "tag r-" + tag,
+      text: tag === "low_confidence" && b.confidence != null ? t("lowConfidence", { score: fmtNum(b.confidence) }) : tn("riskTag", tag, tag.replace(/_/g, " ")) }));
+    const type = typeOf(b);
     return h("footer", { class: "prov" },
-      h("span", { class: "pid", title: "Click to copy block id", "data-act": "copy-id", text: b.block_id }),
+      h("span", { class: "badge bt-" + type.replace(/[^a-z0-9_-]/g, ""), text: tn("blockType", type, type) }),
+      h("span", { class: "pid", title: t("copyIdTitle"), "data-act": "copy-id", text: b.block_id }),
       h("span", { class: f.length ? "pf" : "bad", text: frames }),
       h("span", { class: "pt", text: ts }),
       b.batch_id ? h("span", { text: b.batch_id }) : null,
       ...tags,
       h("span", { class: "sp" }),
-      h("button", { type: "button", class: "rv rv-v", "data-act": "verified", "aria-pressed": "false", title: "Mark verified (V)" }, "✓ Verified"),
-      h("button", { type: "button", class: "rv rv-f", "data-act": "flagged", "aria-pressed": "false", title: "Flag issue (F)" }, "⚑ Flag"));
+      h("button", { type: "button", class: "rv rv-v", "data-act": "verified", "aria-pressed": "false", title: t("verifiedTitle") }, "✓ " + t("verified")),
+      h("button", { type: "button", class: "rv rv-f", "data-act": "flagged", "aria-pressed": "false", title: t("flagTitle") }, "⚑ " + t("flag")));
   }
   function buildBlock(b) {
     const type = typeOf(b);
@@ -847,15 +1202,15 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
         break;
       }
       case "figure": case "image": case "diagram": {
-        const cap = b.figure_caption || "Figure";
+        const cap = b.figure_caption || t("figure");
         const fig = h("figure", { class: "fig" },
-          h("button", { type: "button", class: "fig-media", "data-act": "zoom-fig", title: "Enlarge figure" }, media(b.figure_asset_src, cap, b.block_id)),
+          h("button", { type: "button", class: "fig-media", "data-act": "zoom-fig", title: t("enlargeFigure") }, media(b.figure_asset_src, t("figureCropUnavailable"), cap)),
           b.figure_caption ? h("figcaption", null, inline(b.figure_caption)) : null);
         if ((b.risk_tags || []).includes("figure_fallback"))
-          fig.append(h("div", { class: "fig-note", text: "Mermaid validation failed — high-res crop retained as the source of truth." }));
+          fig.append(h("div", { class: "fig-note", text: t("figureFallbackNote") }));
         if (b.mermaid_code) {
           const n = String(b.mermaid_code).split("\n").length;
-          fig.append(h("details", { class: "mermaid" }, h("summary", { text: `Mermaid source · ${n} lines` }), codeBlock(b.mermaid_code, "mermaid")));
+          fig.append(h("details", { class: "mermaid" }, h("summary", { text: t("mermaidLines", { n }) }), codeBlock(b.mermaid_code, "mermaid")));
         }
         body.append(fig);
         break;
@@ -919,9 +1274,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const k = frameById.get(fid), el = frameEls.get(fid); if (!k || !el) return;
     const m = frameMarks(k);
     el.querySelector(".kf-marks").replaceChildren(
-      ...[m.seam ? h("i", { class: "mk-seam", title: "Batch seam" }) : null,
-        m.gap ? h("i", { class: "mk-gap", title: `Anomalous gap ${fmtNum(k.gap_sec_from_prev, 1)}s` }) : null,
-        m.flag ? h("i", { class: "mk-flag", title: "Has flagged block" }) : null].filter(Boolean));
+      ...[m.seam ? h("i", { class: "mk-seam", title: t("hasSeam") }) : null,
+        m.gap ? h("i", { class: "mk-gap", title: t("anomalousGap", { v: fmtNum(k.gap_sec_from_prev, 1) }) }) : null,
+        m.flag ? h("i", { class: "mk-flag", title: t("hasFlagged") }) : null].filter(Boolean));
     el.classList.toggle("all-done", m.done);
     const tick = tickEls.get(fid);
     if (tick) { tick.classList.toggle("has-seam", m.seam); tick.classList.toggle("has-flag", m.flag); }
@@ -930,9 +1285,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const frag = document.createDocumentFragment();
     for (const k of KF) {
       const label = k.timestamp_label || fmtTime(k.timestamp_sec);
+      const trigger = tn("trigger", String(k.trigger_kind || ""), k.trigger_kind || "");
       const btn = h("button", { type: "button", class: "kf", role: "option", "aria-selected": "false", "data-fid": k.frame_id,
-        title: `${k.frame_id} · ${label} · ${k.trigger_kind || ""}` },
-        h("span", { class: "kf-th" }, media(k.thumb_src, k.frame_id, null, true)),
+        title: `${k.frame_id} · ${label} · ${trigger}` },
+        h("span", { class: "kf-th" }, media(k.thumb_src, t("keyframeUnavailable"), k.frame_id, true)),
         h("span", { class: "kf-cap" }, h("b", { text: "#" + k.seq_index }), h("span", { text: label })),
         h("span", { class: "kf-marks" }));
       frameEls.set(k.frame_id, btn);
@@ -949,10 +1305,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     KF.forEach((k, i) => {
       if (k.is_anomalous_gap && i > 0) {
         const a = pct(KF[i - 1].timestamp_sec), b = pct(k.timestamp_sec);
-        frag.append(h("span", { class: "tl-gap", style: `left:${a}%;width:${b - a}%`, title: `Capture gap ${fmtNum(k.gap_sec_from_prev, 1)}s` }));
+        frag.append(h("span", { class: "tl-gap", style: `left:${a}%;width:${b - a}%`, title: t("captureGap", { v: fmtNum(k.gap_sec_from_prev, 1) }) }));
       }
       const tick = h("button", { type: "button", class: "tl-tick", "data-fid": k.frame_id, style: `left:${pct(k.timestamp_sec)}%`,
-        title: `${k.frame_id} · ${k.timestamp_label || fmtTime(k.timestamp_sec)}`, "aria-label": `Keyframe ${k.frame_id}` });
+        title: `${k.frame_id} · ${k.timestamp_label || fmtTime(k.timestamp_sec)}`, "aria-label": t("tickAria", { id: k.frame_id }) });
       tickEls.set(k.frame_id, tick);
       frag.append(tick);
     });
@@ -960,14 +1316,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   }
   function renderDrawer() {
     seamEls.clear(); anchorSeamEls.clear();
-    $("#drawerTitle").textContent = `Seams (${SEAMS.length}) · Warnings (${WARN.length})`;
-    $("#warnList").replaceChildren(...WARN.map((w) => h("li", { text: w })));
+    $("#drawerTitle").textContent = t("seamsTitle", { n: SEAMS.length, m: WARN.length });
+    $("#warnList").replaceChildren(...(WARN.length ? WARN.map((w) => h("li", { text: w })) : [h("li", { class: "empty-note", text: t("noWarnings") })]));
     const items = SEAMS.map((sm) => {
       const btn = h("button", { type: "button", class: "seam-item" + (sm.is_risk ? " is-risk" : ""), "data-seam": sm.seam_index },
         h("span", { class: "si-n", text: "#" + sm.seam_index }),
         h("span", { class: "si-r", text: `${sm.left_batch_id} → ${sm.right_batch_id}` }),
-        h("span", { class: `badge k-${sm.kind}`, text: sm.kind }),
-        h("span", { class: "si-m", text: `dropped ${sm.dropped_right_blocks ?? 0} · sim ${fmtNum(sm.similarity_score)} · ${sm.anchor_block_id || "no anchor"}${sm.detail ? " · " + sm.detail : ""}` }));
+        h("span", { class: `badge k-${sm.kind}`, text: tn("seamKind", sm.kind, sm.kind) }),
+        h("span", { class: "si-m", text: `${t("dropped", { n: sm.dropped_right_blocks ?? 0 })} · ${t("sim", { sim: fmtNum(sm.similarity_score) })} · ${sm.anchor_block_id || t("noAnchor")}${sm.detail ? " · " + sm.detail : ""}` }));
       if (sm.anchor_block_id) {
         seamEls.set(sm.seam_index, btn);
         const anchored = anchorSeamEls.get(sm.anchor_block_id) || [];
@@ -976,7 +1332,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       }
       return h("li", null, btn);
     });
-    $("#seamList").replaceChildren(...(items.length ? items : [h("li", { class: "empty-note", text: "Single batch — no seams." })]));
+    $("#seamList").replaceChildren(...(items.length ? items : [h("li", { class: "empty-note", text: t("noSeams") })]));
   }
 
   function drawRoi(W, H) {
@@ -994,10 +1350,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     nodes.push(sv("rect", { class: "roi-box", x: x + 1, y: y + 1, width: Math.max(0, w - 2), height: Math.max(0, hh - 2), "vector-effect": "non-scaling-stroke" }));
     svg.replaceChildren(...nodes);
     label.replaceChildren(...[
-      h("span", { class: "lg-r", text: `ROI (${r.x},${r.y},${r.width},${r.height}) · conf ${fmtNum(r.confidence)}` }),
-      r.sticky_top_px ? h("span", { class: "lg-s", text: `sticky top ${r.sticky_top_px}px` }) : null,
-      r.sticky_bottom_px ? h("span", { class: "lg-s", text: `sticky bottom ${r.sticky_bottom_px}px` }) : null,
-      r.scrollbar_right_px ? h("span", { class: "lg-b", text: `scrollbar ${r.scrollbar_right_px}px` }) : null].filter(Boolean));
+      h("span", { class: "lg-r", text: t("roiLabel", { x: r.x, y: r.y, w: r.width, h: r.height, conf: fmtNum(r.confidence) }) }),
+      r.sticky_top_px ? h("span", { class: "lg-s", text: t("stickyTop", { n: r.sticky_top_px }) }) : null,
+      r.sticky_bottom_px ? h("span", { class: "lg-s", text: t("stickyBottom", { n: r.sticky_bottom_px }) }) : null,
+      r.scrollbar_right_px ? h("span", { class: "lg-b", text: t("scrollbar", { n: r.scrollbar_right_px }) }) : null].filter(Boolean));
   }
 
   function setFrame(fid) {
@@ -1009,21 +1365,22 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const stage = $("#stageFrame");
     stage.style.aspectRatio = `${W} / ${H}`;
     stage.style.setProperty("--ar", String(W / H));
-    $("#stageMedia").replaceChildren(media(k.thumb_src, k.frame_id, `${label} · ${W}×${H}`));
+    $("#stageMedia").replaceChildren(media(k.thumb_src, t("keyframeUnavailable"), `${label} · ${W}×${H}`));
     drawRoi(W, H);
 
     const linked = sortedBlocksOf(fid);
-    const m = (i, v) => h("span", { class: "m" }, h("i", { text: i }), v);
+    const m = (label, v) => h("span", { class: "m" }, h("i", { text: label }), v);
+    const trigger = tn("trigger", String(k.trigger_kind || "unknown").toLowerCase(), k.trigger_kind || "unknown");
     $("#frameMeta").replaceChildren(...[
       h("span", { class: "fid", text: k.frame_id }),
       h("span", { class: "ts", text: label }),
-      h("span", { class: "badge tr-" + String(k.trigger_kind || "unknown").replace(/[^a-z0-9_-]/gi, ""), text: k.trigger_kind || "unknown" }),
-      m("seq", `${(frameIndex.get(fid) ?? 0) + 1}/${KF.length}`),
-      m("sharp", fmtNum(k.sharpness, 1)),
-      m("dy", `${fmtNum(k.scroll_dy_from_prev, 0)}px`),
-      m("y", fmtNum(k.virtual_y, 0)),
-      m("blocks", String(linked.length)),
-      k.is_anomalous_gap ? h("span", { class: "gapwarn", text: `⚠ gap ${fmtNum(k.gap_sec_from_prev, 1)}s` }) : null].filter(Boolean));
+      h("span", { class: "badge tr-" + String(k.trigger_kind || "unknown").replace(/[^a-z0-9_-]/gi, ""), text: trigger }),
+      m(t("metaSeq", { i: (frameIndex.get(fid) ?? 0) + 1, total: KF.length })),
+      m(t("metaSharp", { v: fmtNum(k.sharpness, 1) })),
+      m(t("metaDy", { v: fmtNum(k.scroll_dy_from_prev, 0) })),
+      m(t("metaY", { v: fmtNum(k.virtual_y, 0) })),
+      m(t("metaBlocks", { n: linked.length })),
+      k.is_anomalous_gap ? h("span", { class: "gapwarn", text: t("metaGap", { v: fmtNum(k.gap_sec_from_prev, 1) }) }) : null].filter(Boolean));
 
     if (prev && frameEls.get(prev)) { frameEls.get(prev).classList.remove("is-active"); frameEls.get(prev).setAttribute("aria-selected", "false"); }
     if (prev && tickEls.get(prev)) tickEls.get(prev).classList.remove("is-active");
@@ -1041,10 +1398,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     fromFrameNodes.forEach((n) => n.classList.add("from-frame"));
   }
 
-  function activateBlock(id, { scroll = true, keepFrame = false, focus = true } = {}) {
+  function activateBlock(id, { scroll = true, keepFrame = false, focus = true, resetHidden = true } = {}) {
     const el = blockEls.get(id), b = blockById.get(id);
     if (!el || !b) return;
-    if (el.hidden) { query = ""; $("#search").value = ""; setFilter("all"); }
+    if (resetHidden && el.hidden) { query = ""; $("#search").value = ""; setFilter("all"); }
     if (activeBlockId && blockEls.get(activeBlockId)) blockEls.get(activeBlockId).classList.remove("is-active");
     activeBlockId = id;
     el.classList.add("is-active");
@@ -1067,7 +1424,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   function activateFrame(fid) {
     setFrame(fid);
     const linked = sortedBlocksOf(fid);
-    if (!linked.length) { toast(`No document blocks sourced from ${fid}`); return; }
+    if (!linked.length) { toast(t("noLinkedBlocks", { fid })); return; }
     const target = linked.find((b) => !blockEls.get(b.block_id).hidden) || linked[0];
     activateBlock(target.block_id, { keepFrame: true });
   }
@@ -1077,7 +1434,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     let list = riskOnly ? visible.filter((id) => isRiskOrSeam(blockById.get(id))) : visible;
     if (riskOnly && !list.length) {
       list = BL.filter(isRiskOrSeam).map((b) => b.block_id);
-      if (!list.length) { toast("No risks or seams in this report"); return; }
+      if (!list.length) { toast(t("noRisks")); return; }
     }
     if (!list.length) return;
     let idx = list.indexOf(activeBlockId);
@@ -1106,7 +1463,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const clone = node.cloneNode(true);
     clone.removeAttribute("id"); clone.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
     clone.removeAttribute("tabindex"); clone.removeAttribute("role"); clone.removeAttribute("data-act");
-    clone.querySelectorAll("img").forEach((img) => img.addEventListener("error", () => img.replaceWith(placeholder(img.alt || "image")), { once: true }));
+    clone.querySelectorAll("img").forEach((img) => img.addEventListener("error", () => img.replaceWith(placeholder(img.alt || t("imageUnavailable"))), { once: true }));
     $("#lbBody").replaceChildren(clone);
     $("#lbTitle").textContent = title;
     if (typeof lb.showModal === "function") lb.showModal(); else lb.setAttribute("open", "");
@@ -1114,7 +1471,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   const closeLightbox = () => { const lb = $("#lightbox"); if (lb.open) { if (lb.close) lb.close(); else lb.removeAttribute("open"); } };
   function zoomStage() {
     const k = frameById.get(activeFrameId); if (!k) return;
-    openLightbox($("#stageFrame"), `${k.frame_id} · ${k.timestamp_label || fmtTime(k.timestamp_sec)} · ${k.trigger_kind || ""}`);
+    openLightbox($("#stageFrame"), `${k.frame_id} · ${k.timestamp_label || fmtTime(k.timestamp_sec)} · ${tn("trigger", String(k.trigger_kind || ""), k.trigger_kind || "")}`);
   }
 
   /* =================== CLIPBOARD / EXPORT =================== */
@@ -1123,7 +1480,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     catch {
       const ta = h("textarea", { style: "position:fixed;opacity:0;left:-9999px" }); ta.value = text;
       document.body.append(ta); ta.select();
-      try { document.execCommand("copy"); toast(okMsg); } catch { toast("Copy failed"); }
+      try { document.execCommand("copy"); toast(okMsg); } catch { toast(t("copyFailed")); }
       ta.remove();
     }
   }
@@ -1154,7 +1511,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const a = h("a", { href: url, download: `video-scribe-review-${jobId.replace(/[^\w.-]+/g, "_")}.json` });
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
-    toast(`Exported review · ✓${v} ⚑${f}`);
+    toast(t("exportToast", { v, f }));
   }
 
   /* =================== EVENTS =================== */
@@ -1177,11 +1534,12 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     $("#nextRisk").addEventListener("click", () => step(1, true));
     $("#exportBtn").addEventListener("click", exportReview);
     $("#themeBtn").addEventListener("click", toggleTheme);
+    $("#langBtn").addEventListener("click", toggleLang);
     $("#resetBtn").addEventListener("click", () => {
-      if (!Object.keys(review).length) { toast("Nothing to reset"); return; }
-      if (!confirm(`Clear all local review marks for job "${jobId}"?`)) return;
+      if (!Object.keys(review).length) { toast(t("noResetMarks")); return; }
+      if (!confirm(t("resetConfirm", { job: jobId }))) return;
       review = {}; saveReview(); BL.forEach((b) => applyReviewUI(b.block_id)); KF.forEach((k) => updateFrameMarks(k.frame_id));
-      updateProgress(); updateFilterCounts(); applyFilters(); toast("Review marks cleared");
+      updateProgress(); updateFilterCounts(); applyFilters(); toast(t("reviewCleared"));
     });
     $("#provToggle").addEventListener("click", (e) => {
       const on = e.currentTarget.getAttribute("aria-pressed") !== "true";
@@ -1191,7 +1549,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     $("#gridBtn").addEventListener("click", (e) => {
       const on = e.currentTarget.getAttribute("aria-pressed") !== "true";
       e.currentTarget.setAttribute("aria-pressed", String(on)); $("#film").classList.toggle("grid", on);
+      e.currentTarget.textContent = on ? t("filmstrip") : t("grid");
     });
+    $("#clearFilters").addEventListener("click", () => { query = ""; $("#search").value = ""; setFilter("all"); });
     $("#prevFrame").addEventListener("click", () => stepFrame(-1));
     $("#nextFrame").addEventListener("click", () => stepFrame(1));
 
@@ -1202,9 +1562,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       if (act) {
         const a = act.dataset.act;
         if (a === "verified" || a === "flagged") { setReview(id, a); if (activeBlockId !== id) activateBlock(id, { scroll: false }); return; }
-        if (a === "copy") { copyText(act.closest(".code").querySelector("pre").textContent, "Code copied"); return; }
-        if (a === "copy-id") { copyText(id, `Copied ${id}`); return; }
-        if (a === "zoom-fig") { const b = blockById.get(id); activateBlock(id, { scroll: false }); openLightbox(act, `${id} · ${b.figure_caption || "Figure"}`); return; }
+        if (a === "copy") {
+          copyText(act.closest(".code").querySelector("pre").textContent, t("codeCopied"));
+          act.textContent = t("copied");
+          setTimeout(() => { act.textContent = t("copy"); }, 1500);
+          return;
+        }
+        if (a === "copy-id") { copyText(id, t("copiedId", { id })); return; }
+        if (a === "zoom-fig") { const b = blockById.get(id); activateBlock(id, { scroll: false }); openLightbox(act, `${id} · ${b.figure_caption || t("figure")}`); return; }
       }
       if (e.target.closest("summary, a, button")) return;
       if (window.getSelection && String(window.getSelection()).length > 0) return; /* allow text selection */
@@ -1216,7 +1581,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       const s = e.target.closest("[data-seam]"); if (!s) return;
       const sm = SEAMS.find((x) => String(x.seam_index) === s.dataset.seam);
       if (sm && sm.anchor_block_id && blockById.has(sm.anchor_block_id)) activateBlock(sm.anchor_block_id);
-      else toast("Seam has no resolvable anchor block");
+      else toast(t("seamNoAnchor"));
     });
     const stage = $("#stageFrame");
     stage.addEventListener("click", zoomStage);
@@ -1266,6 +1631,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   }
 
   /* =================== BOOT =================== */
+  renderChrome();
   renderTop();
   renderFilters();
   renderBlocks();

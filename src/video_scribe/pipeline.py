@@ -504,6 +504,7 @@ class VideoScribePipeline:
         output_dir: Path | None = None,
         embed_keyframes: bool = False,
         report_filename: str = "inspection_report.html",
+        locale: str = "zh",
     ) -> ReportArtifact:
         """Render the offline interactive inspection report for a stored job."""
         store = JobStore(self._resolve_work_dir(job_id, work_dir))
@@ -550,6 +551,7 @@ class VideoScribePipeline:
             source_assets_dir=store.assets_dir,
             embed_keyframes=embed_keyframes,
             report_filename=report_filename,
+            locale=locale,
         )
 
     # ------------------------------------------------------------------ internals

@@ -32,6 +32,9 @@ _TEMPLATE_PATH = Path(__file__).with_name("templates") / "inspection_report.html
 _DATA_TAG = '<script id="vs-report-data" type="application/json">/*__REPORT_DATA_JSON__*/</script>'
 _DATA_TAG_PREFIX = '<script id="vs-report-data" type="application/json">'
 
+#: UI locales supported by the offline inspection report.
+SUPPORTED_REPORT_LOCALES: tuple[str, ...] = ("zh", "en")
+
 #: Risk tags in the order the blueprint renders them.
 _RISK_TAG_ORDER = (
     "healed_split",
@@ -69,6 +72,23 @@ _IMAGE_ERRORS = (
 def _quote_segment(name: str) -> str:
     """Percent-encode one relative path segment so ``#``/``?``/``%`` never break URLs."""
     return quote(name, safe="")
+
+
+def _validate_locale(locale: str) -> str:
+    """Normalize a report locale (``zh-CN``/``zh_cn`` -> ``zh``) or raise."""
+    if not isinstance(locale, str):
+        raise ValueError(
+            f"Unsupported report locale {locale!r}; supported locales: "
+            f"{', '.join(SUPPORTED_REPORT_LOCALES)}"
+        )
+    normalized = locale.strip().lower().replace("_", "-")
+    base = normalized.split("-", 1)[0]
+    if base not in SUPPORTED_REPORT_LOCALES:
+        raise ValueError(
+            f"Unsupported report locale {locale!r}; supported locales: "
+            f"{', '.join(SUPPORTED_REPORT_LOCALES)}"
+        )
+    return base
 
 
 def _validate_report_filename(report_filename: str) -> str:
@@ -344,8 +364,10 @@ def build_report_payload(
     thumb_srcs: Mapping[str, str | None] | None = None,
     figure_srcs: Mapping[str, str | None] | None = None,
     generated_at: str | None = None,
+    locale: str = "zh",
 ) -> dict[str, Any]:
     """Assemble the JSON payload matching the frozen ``window.__VIDEO_SCRIBE_REPORT__``."""
+    normalized_locale = _validate_locale(locale)
     keyframe_list = list(keyframes) if keyframes is not None else []
     decisions = list(stitch_decisions) if stitch_decisions is not None else []
     blocks, seams = _build_blocks(doc, decisions, figure_srcs or {})
@@ -382,6 +404,7 @@ def build_report_payload(
     return {
         "schema_version": "1.0",
         "generated_at": generated_at or datetime.now(UTC).isoformat(timespec="seconds"),
+        "locale": normalized_locale,
         "job": _job_metadata(doc, manifest, keyframe_list, blocks),
         "stats": stats,
         "warnings": warnings,
@@ -585,6 +608,8 @@ def _render_html(payload: Mapping[str, Any]) -> str:
         raise RuntimeError(
             "inspection report template is missing its unique data injection hook"
         )
+    lang = "zh-CN" if payload.get("locale") == "zh" else "en"
+    template = template.replace('<html lang="en">', f'<html lang="{lang}">', 1)
     json_text = _safe_json_for_script(payload)
     return template.replace(
         _DATA_TAG,
@@ -605,10 +630,12 @@ def export_inspection_report(
     thumb_max_width: int = 480,
     thumb_quality: int = 78,
     report_filename: str = "inspection_report.html",
+    locale: str = "zh",
 ) -> ReportArtifact:
     """Render ``inspection_report.html`` plus lightweight JPEG thumbnails (or data URIs)."""
     output = Path(output_dir)
     report_filename = _validate_report_filename(report_filename)
+    normalized_locale = _validate_locale(locale)
     output_resolved = output.resolve()
     report_path = output / report_filename
     try:
@@ -646,6 +673,7 @@ def export_inspection_report(
         stitch_decisions=stitch_decisions,
         thumb_srcs=thumb_srcs,
         figure_srcs=figure_srcs,
+        locale=normalized_locale,
     )
     if warnings:
         payload["warnings"] = list(payload["warnings"]) + warnings
@@ -668,6 +696,7 @@ def export_inspection_report(
 
 
 __all__ = [
+    "SUPPORTED_REPORT_LOCALES",
     "ReportArtifact",
     "build_report_payload",
     "export_inspection_report",

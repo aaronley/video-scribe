@@ -12,6 +12,7 @@ from rich.table import Table
 
 from video_scribe import __version__
 from video_scribe.config import AppConfig, load_config
+from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.pipeline import (
     PipelineError,
     PipelineResult,
@@ -464,8 +465,23 @@ def report_command(
     as_json: Annotated[
         bool, typer.Option("--json", help="Print the report summary as pure JSON on stdout")
     ] = False,
+    lang: Annotated[
+        str,
+        typer.Option(
+            "--lang",
+            "-l",
+            help="Report UI initial language: zh or en (page also has live toggle)",
+        ),
+    ] = "zh",
 ) -> None:
     """Render the offline interactive HTML inspection report (no video or VLM calls)."""
+    normalized_lang = lang.strip().lower().replace("_", "-").split("-", 1)[0]
+    if normalized_lang not in SUPPORTED_REPORT_LOCALES:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] Unsupported report language {lang!r}; "
+            f"supported: {', '.join(SUPPORTED_REPORT_LOCALES)}"
+        )
+        raise typer.Exit(code=2)
     pipeline = _pipeline(config, progress_to_stderr=as_json)
     try:
         artifact = pipeline.generate_report(
@@ -473,6 +489,7 @@ def report_command(
             work_dir=work_dir,
             output_dir=output_dir,
             embed_keyframes=embed_keyframes,
+            locale=normalized_lang,
         )
     except Exception as exc:
         _fail(exc)

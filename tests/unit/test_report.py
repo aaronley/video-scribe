@@ -420,6 +420,39 @@ def test_export_inspection_report_tolerates_missing_keyframes(tmp_path: Path) ->
     assert srcs[2] is None
 
 
+# --------------------------------------------------------------- locale
+
+
+def test_export_inspection_report_default_locale_is_zh(tmp_path: Path) -> None:
+    artifact = export_inspection_report(_document(), tmp_path / "output")
+    html = artifact.path.read_text(encoding="utf-8")
+    assert '<html lang="zh-CN">' in html
+    assert _extract_payload(html)["locale"] == "zh"
+
+
+def test_export_inspection_report_locale_en(tmp_path: Path) -> None:
+    artifact = export_inspection_report(_document(), tmp_path / "output", locale="en")
+    html = artifact.path.read_text(encoding="utf-8")
+    assert '<html lang="en">' in html
+    assert _extract_payload(html)["locale"] == "en"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("zh-CN", "zh"), ("zh_cn", "zh"), ("EN-us", "en"), (" en ", "en")],
+)
+def test_export_inspection_report_normalizes_locale(
+    tmp_path: Path, raw: str, expected: str
+) -> None:
+    artifact = export_inspection_report(_document(), tmp_path / "output", locale=raw)
+    assert _extract_payload(artifact.path.read_text(encoding="utf-8"))["locale"] == expected
+
+
+def test_export_inspection_report_rejects_unknown_locale(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="supported locales"):
+        export_inspection_report(_document(), tmp_path / "output", locale="fr")
+
+
 # --------------------------------------------------------------- pipeline
 
 
@@ -502,3 +535,38 @@ def test_cli_report_human_and_json(tmp_path: Path) -> None:
     assert payload["keyframe_count"] == 2
     assert payload["embedded_keyframes"] is False
     assert payload["thumbs_dir"].replace("\\", "/").endswith("output/report_thumbs")
+
+
+def test_cli_report_lang_option(tmp_path: Path) -> None:
+    work_dir = _seed_job(tmp_path)
+    runner = CliRunner()
+
+    zh = runner.invoke(cli_app, ["report", "--work-dir", str(work_dir), "--json"])
+    assert zh.exit_code == 0, zh.output
+    zh_html = Path(json.loads(zh.stdout)["path"]).read_text(encoding="utf-8")
+    assert '<html lang="zh-CN">' in zh_html
+    assert _extract_payload(zh_html)["locale"] == "zh"
+
+    en = runner.invoke(
+        cli_app, ["report", "--work-dir", str(work_dir), "--lang", "en", "--json"]
+    )
+    assert en.exit_code == 0, en.output
+    en_html = Path(json.loads(en.stdout)["path"]).read_text(encoding="utf-8")
+    assert '<html lang="en">' in en_html
+    assert _extract_payload(en_html)["locale"] == "en"
+
+    short = runner.invoke(
+        cli_app, ["report", "--work-dir", str(work_dir), "-l", "zh-cn", "--json"]
+    )
+    assert short.exit_code == 0, short.output
+    assert _extract_payload(Path(json.loads(short.stdout)["path"]).read_text("utf-8"))[
+        "locale"
+    ] == "zh"
+
+    invalid = runner.invoke(
+        cli_app, ["report", "--work-dir", str(work_dir), "--lang", "fr"]
+    )
+    assert invalid.exit_code == 2
+    assert invalid.stdout == ""
+    assert "fr" in invalid.stderr
+    assert "supported" in invalid.stderr.lower()

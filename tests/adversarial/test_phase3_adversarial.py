@@ -172,6 +172,43 @@ def test_hook_token_in_javascript_is_not_clobbered(tmp_path: Path) -> None:
     )
 
 
+def test_runtime_is_bilingual_and_has_no_html_string_apis(tmp_path: Path) -> None:
+    doc = _hostile_document()
+    _, html = _export(tmp_path, doc, [_keyframe(0, tmp_path / "kf_00000.png", 0.0)])
+
+    # Safe DOM-only runtime: no raw HTML-string APIs and no dynamic code execution.
+    assert "innerHTML" not in html
+    assert "insertAdjacentHTML" not in html
+    assert "eval" not in html
+    assert _HOOK_LINE in html
+
+    # Both complete dictionaries ship inside the template runtime.
+    assert re.search(r"zh:\s*\{", html) is not None
+    assert re.search(r"en:\s*\{", html) is not None
+    assert 'titleSuffix: "Video-Scribe 抽检报告"' in html
+    assert 'titleSuffix: "Video-Scribe Inspection"' in html
+    assert 'searchPlaceholder: "搜索正文、块 ID、代码…"' in html
+    assert 'searchPlaceholder: "Search text, id, code…"' in html
+    assert 'exportLabel: "导出审阅 JSON"' in html
+    assert 'exportLabel: "Export Review JSON"' in html
+
+
+@pytest.mark.parametrize("locale", ["zh", "en"])
+def test_rendered_html_lang_matches_locale(tmp_path: Path, locale: str) -> None:
+    doc = _hostile_document()
+    artifact = export_inspection_report(
+        doc,
+        tmp_path / f"output_{locale}",
+        keyframes=[_keyframe(0, tmp_path / "kf_00000.png", 0.0)],
+        locale=locale,
+    )
+    html = artifact.path.read_text(encoding="utf-8")
+    expected = '<html lang="zh-CN">' if locale == "zh" else '<html lang="en">'
+    assert expected in html
+    _, payload = _payload_from(html)
+    assert payload["locale"] == locale
+
+
 def test_missing_and_corrupt_assets_degrade_gracefully(tmp_path: Path) -> None:
     doc = _hostile_document()
     missing = _keyframe(0, tmp_path / "nope" / "kf_00000.png", 0.0)
