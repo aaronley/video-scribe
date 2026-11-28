@@ -387,6 +387,25 @@ details.mermaid > summary:hover { color: var(--ink); }
 .rv-f[aria-pressed="true"] { background: var(--rose); border-color: var(--rose); color: #fff; }
 .rv-v:hover { border-color: var(--emerald); color: var(--emerald); } .rv-f:hover { border-color: var(--rose); color: var(--rose); }
 .rv[aria-pressed="true"]:hover { color: #fff; }
+.rv-n { display: inline-flex; align-items: center; gap: 4px; }
+.rv-n.has-note { opacity: 1; color: var(--amber); border-color: var(--amber-line); }
+.rv-n.has-note::after { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--amber); }
+.rv-n[aria-pressed="true"] { background: var(--amber); border-color: var(--amber); color: #fff; }
+.rv-n[aria-pressed="true"]::after { background: #fff; }
+.note-row { margin: 2px 0 4px; padding: 6px 0 0; border-top: 1px dashed var(--line-2); }
+.note-row[hidden] { display: none; }
+.note-head { display: flex; align-items: center; gap: 8px; padding: 0 1px 4px; }
+.note-k { font: 650 10.5px/1 var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
+.note-saved { font: 10.5px/1 var(--mono); color: var(--ink-3); }
+.note-ta {
+  width: 100%; min-height: 46px; max-height: 140px; resize: vertical; overflow-y: auto;
+  padding: 6px 9px; border: 1px solid var(--line-2); border-radius: var(--r-sm);
+  background: var(--panel); color: var(--ink); font: 12.5px/1.55 var(--sans);
+}
+.note-ta:focus { outline: none; border-color: var(--primary); background: var(--paper); box-shadow: 0 0 0 2px var(--primary-soft); }
+.note-foot { display: flex; align-items: center; gap: 8px; padding: 4px 1px 0; }
+.note-clear[hidden] { display: none; }
+.note-hint { font: 10.5px/1.3 var(--mono); color: var(--ink-4); }
 .doc.prov-off .blk:not(.is-active):not(:hover) .prov { display: none; }
 .doc-empty { padding: 60px 20px; text-align: center; color: var(--ink-3); font-size: 13px; }
 .fatal { margin: 40px auto; max-width: 560px; padding: 18px 20px; border-radius: var(--r-lg); border: 1px solid var(--rose); background: var(--rose-soft); color: var(--ink); }
@@ -483,6 +502,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     <span><kbd>J</kbd><kbd>K</kbd> <span id="hintBlock">block</span></span>
     <span><kbd>V</kbd> <span id="hintVerify">verify</span></span>
     <span><kbd>F</kbd> <span id="hintFlag">flag</span></span>
+    <span><kbd>N</kbd> <span id="hintNote">note</span></span>
     <span><kbd>R</kbd> <span id="hintRoi">ROI</span></span>
     <span><kbd>[</kbd><kbd>]</kbd> <span id="hintFrame">frame</span></span>
     <span><kbd>Z</kbd> <span id="hintZoom">zoom</span></span>
@@ -617,6 +637,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       hintBlock: "切块",
       hintVerify: "已核对",
       hintFlag: "标问题",
+      hintNote: "批注",
       hintRoi: "视口框",
       hintFrame: "切帧",
       hintZoom: "放大",
@@ -667,6 +688,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       flag: "标问题",
       verifiedTitle: "标记为已核对（V）",
       flagTitle: "标记问题（F）",
+      note: "批注",
+      noteTitle: "为本块添加修改批注（N）",
+      noteAria: "修改批注",
+      noteLabel: "修订批注",
+      notePlaceholder: "输入修改意见（如：这里改成 xxx、此处漏了一行、Mermaid 缺少节点）…",
+      noteClear: "清除",
+      noteSaved: "已保存",
+      noteHint: "输入时自动保存 · Ctrl+Enter 完成",
       noProvenance: "无溯源",
       lowConfidence: "低置信度 {score}",
       sim: "相似度 {sim}",
@@ -707,7 +736,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       anomalousGap: "异常间隔 {v}s",
       hasSeam: "批次接缝",
       hasFlagged: "含已标问题块",
-      exportToast: "已导出审阅 · ✓{v} ⚑{f}",
+      exportToast: "已导出审阅 JSON（已核对 {v} · 问题 {f} · 批注 {n}）",
       noLinkedBlocks: "关键帧 {fid} 未关联任何文档块",
       noRisks: "本报告中无风险或接缝",
       seamNoAnchor: "该接缝没有可定位的锚点块",
@@ -738,6 +767,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       hintBlock: "block",
       hintVerify: "verify",
       hintFlag: "flag",
+      hintNote: "note",
       hintRoi: "ROI",
       hintFrame: "frame",
       hintZoom: "zoom",
@@ -788,6 +818,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       flag: "Flag",
       verifiedTitle: "Mark verified (V)",
       flagTitle: "Flag issue (F)",
+      note: "Note",
+      noteTitle: "Add a revision note (N)",
+      noteAria: "Revision note",
+      noteLabel: "Revision note",
+      notePlaceholder: "Add revision note (e.g. change X to Y, missing line, Mermaid node fix)…",
+      noteClear: "Clear",
+      noteSaved: "Saved",
+      noteHint: "Auto-saves while typing · Ctrl+Enter to finish",
       noProvenance: "no provenance",
       lowConfidence: "low confidence {score}",
       sim: "similarity {sim}",
@@ -828,7 +866,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       anomalousGap: "Anomalous gap {v}s",
       hasSeam: "Batch seam",
       hasFlagged: "Has flagged block",
-      exportToast: "Exported review · ✓{v} ⚑{f}",
+      exportToast: "Exported review JSON ({v} verified · {f} flagged · {n} noted)",
       noLinkedBlocks: "No document blocks sourced from {fid}",
       noRisks: "No risks or seams in this report",
       seamNoAnchor: "Seam has no resolvable anchor block",
@@ -1284,6 +1322,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   try { review = JSON.parse(localStorage.getItem(RKEY) || "{}") || {}; } catch { review = {}; }
   const saveReview = () => { try { localStorage.setItem(RKEY, JSON.stringify(review)); } catch { /* quota / privacy mode */ } };
   const statusOf = (id) => (review[id] && review[id].s) || null;
+  const noteOf = (id) => String((review[id] && review[id].n) || "");
+  const noteOpen = new Set();
+  const noteEls = new Map();
+  const noteTimers = new Map();
 
   /* ---------- UI state ---------- */
   let filter = "all", query = "", visible = [], activeBlockId = null, activeFrameId = null, roiOn = true;
@@ -1332,6 +1374,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     set("#hintBlock", t("hintBlock"));
     set("#hintVerify", t("hintVerify"));
     set("#hintFlag", t("hintFlag"));
+    set("#hintNote", t("hintNote"));
     set("#hintRoi", t("hintRoi"));
     set("#hintFrame", t("hintFrame"));
     set("#hintZoom", t("hintZoom"));
@@ -1379,6 +1422,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   function relocalize() {
     const keepBlock = activeBlockId;
     const keepFrame = activeFrameId;
+    const active = document.activeElement;
+    let keepNote = null;
+    for (const [id, ref] of noteEls) if (ref.ta === active) { keepNote = id; break; }
+    flushPendingNotes();
     renderChrome();
     renderTop();
     renderFilters();
@@ -1392,6 +1439,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     if (keepFrame && frameById.has(keepFrame)) setFrame(keepFrame);
     if (keepBlock && blockById.has(keepBlock)) activateBlock(keepBlock, { scroll: false, focus: false, keepFrame: true, resetHidden: false });
     else if (BL.length) activateBlock(BL[0].block_id, { scroll: false, focus: false });
+    if (keepNote && noteEls.has(keepNote)) setNoteOpen(keepNote, true, true);
   }
 
   /* =================== TOP BAR =================== */
@@ -1440,7 +1488,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     visible = [];
     for (const b of BL) {
       const el = blockEls.get(b.block_id);
-      const ok = fn(b) && (!q || haystack.get(b.block_id).includes(q));
+      const hay = haystack.get(b.block_id) || "";
+      const ok = fn(b) && (!q || hay.includes(q) || noteOf(b.block_id).toLowerCase().includes(q));
       if (el.hidden === ok) el.hidden = !ok;
       if (ok) visible.push(b.block_id);
     }
@@ -1498,7 +1547,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       ...tags,
       h("span", { class: "sp" }),
       h("button", { type: "button", class: "rv rv-v", "data-act": "verified", "aria-pressed": "false", title: t("verifiedTitle") }, "✓ " + t("verified")),
-      h("button", { type: "button", class: "rv rv-f", "data-act": "flagged", "aria-pressed": "false", title: t("flagTitle") }, "⚑ " + t("flag")));
+      h("button", { type: "button", class: "rv rv-f", "data-act": "flagged", "aria-pressed": "false", title: t("flagTitle") }, "⚑ " + t("flag")),
+      h("button", { type: "button", class: "rv rv-n", "data-act": "note", "aria-pressed": "false", title: t("noteTitle") }, "✎ " + t("note")));
   }
   function buildBlock(b) {
     const type = typeOf(b);
@@ -1537,11 +1587,17 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       default: body.append(rich(b.text));
     }
     art.append(body, provBar(b));
+    const bar = art.querySelector(".prov");
+    const noteRef = buildNoteRow(b.block_id);
+    noteRef.btn = bar ? bar.querySelector(".rv-n") : null;
+    noteEls.set(b.block_id, noteRef);
+    art.append(noteRef.row);
     return art;
   }
   function renderBlocks() {
     const frag = document.createDocumentFragment();
     mermaidRefreshers = [];
+    noteEls.clear();
     for (const b of BL) {
       const el = buildBlock(b);
       blockEls.set(b.block_id, el);
@@ -1559,13 +1615,139 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     el.classList.toggle("is-flagged", s === "flagged");
     el.querySelector(".rv-v").setAttribute("aria-pressed", String(s === "verified"));
     el.querySelector(".rv-f").setAttribute("aria-pressed", String(s === "flagged"));
+    syncNoteUI(id);
   }
   function setReview(id, status) {
     if (!blockById.has(id)) return;
-    if (statusOf(id) === status) delete review[id];
-    else review[id] = { s: status, t: new Date().toISOString() };
+    const current = review[id];
+    if (statusOf(id) === status) {
+      /* NEVER lose a typed note when its flag is toggled off. */
+      if (current && current.n) review[id] = { s: null, t: new Date().toISOString(), n: current.n };
+      else delete review[id];
+    } else {
+      const next = { s: status, t: new Date().toISOString() };
+      if (current && current.n) next.n = current.n;
+      review[id] = next;
+    }
     saveReview(); applyReviewUI(id); updateProgress(); updateFilterCounts();
     (blockById.get(id).frame_ids || []).forEach(updateFrameMarks);
+  }
+
+  /* ---------- Per-block revision notes ---------- */
+  function autoGrowNote(ta) {
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = Math.min(140, Math.max(46, ta.scrollHeight)) + "px";
+  }
+  function syncNoteUI(id) {
+    const ref = noteEls.get(id), r = review[id];
+    if (!ref) return;
+    const note = String((r && r.n) || "");
+    const open = noteOpen.has(id) || note !== "";
+    ref.row.hidden = !open;
+    ref.btn.setAttribute("aria-pressed", String(noteOpen.has(id)));
+    ref.btn.classList.toggle("has-note", note !== "");
+    ref.clear.hidden = note === "";
+    ref.saved.textContent = note !== "" ? t("noteSaved") : "";
+    if (document.activeElement !== ref.ta && ref.ta.value !== note) ref.ta.value = note;
+    if (note !== "" && document.activeElement !== ref.ta) autoGrowNote(ref.ta);
+  }
+  function commitNote(id, rawValue) {
+    if (!blockById.has(id)) return;
+    const ref = noteEls.get(id);
+    const value = String(rawValue != null ? rawValue : (ref ? ref.ta.value : ""));
+    const note = value.trim();
+    const current = review[id];
+    const prevNote = String((current && current.n) || "");
+    if (note === prevNote) {
+      /* Nothing changed: never mutate review here, so blur / Escape /
+         relocalize cannot silently re-flag an explicitly unflagged block. */
+      syncNoteUI(id);
+      return;
+    }
+    let next = current ? { s: current.s || null, t: current.t || new Date().toISOString() } : null;
+    if (note !== "") {
+      if (!next) next = { s: null, t: new Date().toISOString() };
+      next.n = note;
+      next.t = new Date().toISOString();
+      /* Auto-flag only first-time note creation on an untouched block.
+         `verified` and explicitly unflagged noted blocks keep their status. */
+      if (!next.s && prevNote === "") next.s = "flagged";
+      review[id] = next;
+    } else if (next) {
+      delete next.n;
+      if (!next.s) delete review[id];
+      else review[id] = next;
+    }
+    saveReview();
+    applyReviewUI(id);
+    updateProgress();
+    updateFilterCounts();
+    const b = blockById.get(id);
+    ((b && b.frame_ids) || []).forEach(updateFrameMarks);
+  }
+  function flushPendingNotes() {
+    const dirty = new Set([...noteOpen, ...noteTimers.keys()]);
+    for (const [id, ref] of noteEls) {
+      if (ref.ta && ref.ta.value.trim() !== noteOf(id)) dirty.add(id);
+    }
+    for (const id of dirty) flushNote(id);
+  }
+  function flushNote(id) {
+    const timer = noteTimers.get(id);
+    if (timer) { clearTimeout(timer); noteTimers.delete(id); }
+    commitNote(id);
+  }
+  function queueNoteSave(id) {
+    const timer = noteTimers.get(id);
+    if (timer) clearTimeout(timer);
+    noteTimers.set(id, setTimeout(() => { noteTimers.delete(id); commitNote(id); }, 120));
+  }
+  function setNoteOpen(id, open, focus) {
+    const ref = noteEls.get(id);
+    if (!ref) return;
+    if (open) noteOpen.add(id); else noteOpen.delete(id);
+    syncNoteUI(id);
+    if (open && focus) { ref.ta.focus({ preventScroll: true }); autoGrowNote(ref.ta); }
+  }
+  function buildNoteRow(id) {
+    const ta = h("textarea", { class: "note-ta", rows: "2", placeholder: t("notePlaceholder"), "aria-label": t("noteAria") });
+    const clear = h("button", { type: "button", class: "btn-mini note-clear", "data-act": "note-clear", text: t("noteClear") });
+    const saved = h("span", { class: "note-saved", text: "" });
+    const row = h("div", { class: "note-row", "data-note-for": id, hidden: true },
+      h("div", { class: "note-head" }, h("span", { class: "note-k", text: t("noteLabel") }), h("span", { style: "flex:1" }), saved),
+      ta,
+      h("div", { class: "note-foot" }, clear, h("span", { class: "note-hint", text: t("noteHint") })));
+    ta.addEventListener("input", () => {
+      autoGrowNote(ta);
+      saved.textContent = "";
+      clear.hidden = ta.value.trim() === "";
+      queueNoteSave(id);
+    });
+    ta.addEventListener("blur", () => {
+      /* A re-render may detach the focused textarea and fire blur while the
+         map already points at the fresh (still empty) textarea. Never let that
+         stale event delete the note that was just flushed. */
+      const mapped = noteEls.get(id);
+      if (mapped && mapped.ta !== ta) return;
+      flushNote(id);
+      if (noteOf(id) === "") setNoteOpen(id, false, false);
+    });
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault(); e.stopPropagation();
+        flushNote(id);
+        if (noteOf(id) === "") setNoteOpen(id, false, false);
+        ta.blur();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault(); e.stopPropagation();
+        flushNote(id);
+        ta.blur();
+      }
+    });
+    return { row, ta, clear, saved, btn: null };
   }
 
   /* =================== KEYFRAME INSPECTOR =================== */
@@ -1863,35 +2045,55 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       ta.remove();
     }
   }
-  function exportReview() {
-    let v = 0, f = 0;
+  function buildReviewPayload() {
+    let v = 0, f = 0, noted = 0;
     const items = [];
     for (const b of BL) {
-      const r = review[b.block_id]; if (!r) continue;
-      if (r.s === "verified") v++; else f++;
-      items.push({ block_id: b.block_id, status: r.s, reviewed_at: r.t || null, block_type: b.block_type, batch_id: b.batch_id || null,
+      const r = review[b.block_id];
+      if (!r) continue;
+      const note = String(r.n || "");
+      const status = r.s === "verified" || r.s === "flagged" ? r.s : (note !== "" ? "noted" : null);
+      if (status === null && note === "") continue;
+      if (status === "verified") v++;
+      else if (status === "flagged") f++;
+      if (note !== "") noted++;
+      items.push({ block_id: b.block_id, status: status || "noted", note, reviewed_at: r.t || null, block_type: b.block_type, batch_id: b.batch_id || null,
         frame_ids: b.frame_ids || [], timestamp_label: b.timestamp_label || null, risk_tags: b.risk_tags || [],
         excerpt: String(b.text || b.figure_caption || "").slice(0, 80) });
     }
     const riskIds = BL.filter(isRiskOrSeam).map((b) => b.block_id);
-    const payload = {
-      schema: "video-scribe-review/1.0",
+    const unreviewedRiskIds = riskIds.filter((id) => !statusOf(id));
+    const actionable_items = items
+      .filter((item) => item.status === "flagged" || item.note !== "")
+      .map((item) => ({ block_id: item.block_id, status: item.status, note: item.note, batch_id: item.batch_id,
+        frame_ids: item.frame_ids, timestamp_label: item.timestamp_label, block_type: item.block_type,
+        risk_tags: item.risk_tags, excerpt: item.excerpt }));
+    return {
+      schema: "video-scribe-review/1.1",
       job_id: jobId, title: job.title || null, source_video: job.source_video || null,
       report_schema_version: D.schema_version || null, report_generated_at: D.generated_at || null,
       exported_at: new Date().toISOString(),
-      summary: { total_blocks: BL.length, verified: v, flagged: f, unreviewed: BL.length - v - f,
-        risk_blocks: riskIds.length, risk_unreviewed: riskIds.filter((id) => !review[id]).length },
-      unreviewed_risk_block_ids: riskIds.filter((id) => !review[id]),
+      summary: { total_blocks: BL.length, verified: v, flagged: f, unreviewed: BL.length - v - f, noted,
+        risk_blocks: riskIds.length, risk_unreviewed: unreviewedRiskIds.length },
+      unreviewed_risk_block_ids: unreviewedRiskIds,
       flagged_block_ids: items.filter((i) => i.status === "flagged").map((i) => i.block_id),
+      actionable_items,
       items,
     };
+  }
+  function exportReview() {
+    flushPendingNotes();
+    const payload = buildReviewPayload();
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = h("a", { href: url, download: `video-scribe-review-${jobId.replace(/[^\w.-]+/g, "_")}.json` });
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
-    toast(t("exportToast", { v, f }));
+    toast(t("exportToast", { v: payload.summary.verified, f: payload.summary.flagged, n: payload.summary.noted }));
+    return payload;
   }
+  /* Read-only builder hook for behavioral DOM tests / external automation. */
+  window.__VIDEO_SCRIBE_EXPORT_REVIEW__ = buildReviewPayload;
 
   /* =================== EVENTS =================== */
   function toggleRoi() {
@@ -1918,7 +2120,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     $("#resetBtn").addEventListener("click", () => {
       if (!Object.keys(review).length) { toast(t("noResetMarks")); return; }
       if (!confirm(t("resetConfirm", { job: jobId }))) return;
-      review = {}; saveReview(); BL.forEach((b) => applyReviewUI(b.block_id)); KF.forEach((k) => updateFrameMarks(k.frame_id));
+      review = {}; saveReview(); noteOpen.clear(); BL.forEach((b) => applyReviewUI(b.block_id)); KF.forEach((k) => updateFrameMarks(k.frame_id));
       updateProgress(); updateFilterCounts(); applyFilters(); toast(t("reviewCleared"));
     });
     $("#provToggle").addEventListener("click", (e) => {
@@ -1941,7 +2143,25 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       const act = e.target.closest("[data-act]");
       if (act) {
         const a = act.dataset.act;
-        if (a === "verified" || a === "flagged") { setReview(id, a); if (activeBlockId !== id) activateBlock(id, { scroll: false }); return; }
+        if (a === "verified" || a === "flagged") {
+          const was = statusOf(id);
+          setReview(id, a);
+          if (activeBlockId !== id) activateBlock(id, { scroll: false, focus: false });
+          if (a === "flagged" && was !== "flagged") setNoteOpen(id, true, true);
+          return;
+        }
+        if (a === "note") {
+          if (activeBlockId !== id) activateBlock(id, { scroll: false, focus: false });
+          setNoteOpen(id, true, true);
+          return;
+        }
+        if (a === "note-clear") {
+          const ref = noteEls.get(id);
+          if (ref) { ref.ta.value = ""; autoGrowNote(ref.ta); }
+          flushNote(id);
+          setNoteOpen(id, false, false);
+          return;
+        }
         if (a === "copy") {
           copyText(act.closest(".code").querySelector("pre").textContent, t("codeCopied"));
           act.textContent = t("copied");
@@ -1950,6 +2170,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
         }
         if (a === "copy-id") { copyText(id, t("copiedId", { id })); return; }
         if (a === "zoom-fig") { const b = blockById.get(id); activateBlock(id, { scroll: false }); openLightbox(act, `${id} · ${b.figure_caption || t("figure")}`); return; }
+      }
+      if (e.target.closest(".note-row")) {
+        if (activeBlockId !== id) activateBlock(id, { scroll: false, focus: false });
+        return;
       }
       if (e.target.closest("summary, a, button")) return;
       if (window.getSelection && String(window.getSelection()).length > 0) return; /* allow text selection */
@@ -2005,7 +2229,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
         case "J": step(1, true); break;
         case "K": step(-1, true); break;
         case "v": case "V": if (activeBlockId) setReview(activeBlockId, "verified"); break;
-        case "f": case "F": if (activeBlockId) setReview(activeBlockId, "flagged"); break;
+        case "f": case "F":
+          if (activeBlockId) {
+            const was = statusOf(activeBlockId);
+            setReview(activeBlockId, "flagged");
+            if (was !== "flagged") setNoteOpen(activeBlockId, true, true);
+          }
+          break;
+        case "n": case "N": if (activeBlockId) setNoteOpen(activeBlockId, true, true); break;
         case "r": case "R": toggleRoi(); break;
         case "[": stepFrame(-1); break;
         case "]": stepFrame(1); break;

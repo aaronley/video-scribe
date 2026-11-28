@@ -972,3 +972,301 @@ def test_svg_sanitizer_and_lightbox_clone_in_real_dom(tmp_path: Path) -> None:
     check_names = {entry["name"] for entry in results}
     missing = [name for name in _REQUIRED_DOM_CHECKS if name not in check_names]
     assert not missing, missing
+
+
+# --------------------------- per-block revision notes (real DOM, headless Edge)
+
+_NOTE_DOM_JS = r"""
+(() => {
+  "use strict";
+  const results = [];
+  function check(name, cond, detail) {
+    results.push({ name: name, ok: !!cond, detail: detail == null ? "" : String(detail) });
+  }
+  const KEY = "vs_review_job_xss";
+  function stored() {
+    try { return JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) { return {}; }
+  }
+  function item(payload, id) {
+    const list = (payload && payload.items) || [];
+    for (const entry of list) if (entry.block_id === id) return entry;
+    return null;
+  }
+  function field(payload, id, name) {
+    const entry = item(payload, id);
+    return entry ? entry[name] : undefined;
+  }
+  function blockOf(id) { return document.getElementById("b-" + id); }
+  function taOf(id) {
+    const b = blockOf(id);
+    return b ? b.querySelector("textarea.note-ta") : null;
+  }
+  function rowOf(id) { const b = blockOf(id); return b ? b.querySelector(".note-row") : null; }
+  function typeNote(id, text) {
+    const ta = taOf(id);
+    ta.focus();
+    ta.value = text;
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    return ta;
+  }
+  function commitViaKeys(id) {
+    const ta = taOf(id);
+    ta.focus();
+    ta.dispatchEvent(new KeyboardEvent("keydown",
+      { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }));
+  }
+  try {
+    const NOTE = __NOTE__;
+    const PARA_NOTE = __PARA__;
+    const CODE_NOTE = __CODE2__;
+
+    /* ---- 1. Legacy v1.0 {s, t} localStorage entries load cleanly ---- */
+    const boot = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    check("schema is 1.1", boot.schema === "video-scribe-review/1.1", boot.schema);
+    const legacyVerified = item(boot, "b_heading");
+    const legacyFlagged = item(boot, "b_para");
+    const legacyNoted = item(boot, "b_code");
+    check("legacy verified loads without note",
+      !!(legacyVerified && legacyVerified.status === "verified" && legacyVerified.note === ""),
+      JSON.stringify(legacyVerified));
+    check("legacy flagged loads without note",
+      !!(legacyFlagged && legacyFlagged.status === "flagged" && legacyFlagged.note === ""),
+      JSON.stringify(legacyFlagged));
+    check("legacy note-only entry exports",
+      !!(legacyNoted && legacyNoted.status === "noted" && legacyNoted.note === "预加载批注 seeded"),
+      JSON.stringify(legacyNoted));
+    check("boot summary counts legacy state",
+      boot.summary.verified === 1 && boot.summary.flagged === 1 && boot.summary.noted === 1,
+      JSON.stringify(boot.summary));
+
+    /* ---- 2. verified block: hostile note preserved, never downgrades ---- */
+    blockOf("b_heading").querySelector('[data-act="note"]').click();
+    const hta = taOf("b_heading");
+    check("note button opens editor", !!(hta && rowOf("b_heading") && !rowOf("b_heading").hidden));
+    check("note button focuses editor", document.activeElement === hta);
+    hta.value = NOTE;
+    hta.dispatchEvent(new Event("input", { bubbles: true }));
+    for (const key of ["j", "k", "f", "v", "n", "r", "z", "[", "]", "/"]) {
+      hta.dispatchEvent(
+        new KeyboardEvent("keydown", { key: key, bubbles: true, cancelable: true }));
+    }
+    check("shortcuts do not misfire while typing",
+      document.activeElement === hta
+        && document.querySelector(".blk.is-active") === blockOf("b_heading"));
+    hta.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    check("escape blurs without closing a non-empty note",
+      document.activeElement !== hta && rowOf("b_heading") && !rowOf("b_heading").hidden);
+
+    let payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    const headingItem = item(payload, "b_heading");
+    check("verified block stays verified with note",
+      !!(headingItem && headingItem.status === "verified" && headingItem.note === NOTE),
+      JSON.stringify(headingItem));
+    check("verified note increments noted count",
+      payload.summary.noted === 2, payload.summary.noted);
+    check("verified block stays in verified count",
+      payload.summary.verified === 1, payload.summary.verified);
+    const headingAction = payload.actionable_items.filter((i) => i.block_id === "b_heading")[0];
+    check("verified note exported as actionable",
+      !!(headingAction && headingAction.note === NOTE && headingAction.status === "verified"));
+    check("hostile note never executes", typeof window.__pwned === "undefined");
+
+    /* ---- 3. Unflagged noted block must stay unflagged ---- */
+    typeNote("b_para", PARA_NOTE);
+    commitViaKeys("b_para");
+    payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    check("adding note keeps explicit flagged status",
+      field(payload, "b_para", "status") === "flagged");
+
+    blockOf("b_para").querySelector('[data-act="flagged"]').click();
+    payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    let state = stored();
+    check("unflag keeps typed note",
+      field(payload, "b_para", "status") === "noted"
+        && field(payload, "b_para", "note") === PARA_NOTE);
+    check("unflag stores s null with note",
+      !!(state.b_para && state.b_para.s === null && state.b_para.n === PARA_NOTE),
+      JSON.stringify(state.b_para));
+
+    let pta = taOf("b_para");
+    pta.focus();
+    pta.blur();
+    payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    state = stored();
+    check("blur does not reflag noted block",
+      field(payload, "b_para", "status") === "noted" && state.b_para && state.b_para.s === null,
+      JSON.stringify(state.b_para));
+
+    pta = taOf("b_para");
+    pta.focus();
+    pta.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    state = stored();
+    check("escape does not reflag noted block",
+      field(payload, "b_para", "status") === "noted" && state.b_para && state.b_para.s === null,
+      JSON.stringify(state.b_para));
+
+    document.getElementById("langBtn").click();
+    payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    state = stored();
+    check("relocalize does not reflag noted block",
+      field(payload, "b_para", "status") === "noted" && state.b_para && state.b_para.s === null,
+      JSON.stringify(state.b_para));
+    document.getElementById("langBtn").click();
+
+    /* ---- 4. Pre-loaded note edit flushed by immediate relocalize ---- */
+    const cta = taOf("b_code");
+    check("preloaded note editor visible on boot",
+      !!(cta && cta.value === "预加载批注 seeded" && rowOf("b_code") && !rowOf("b_code").hidden),
+      cta && cta.value);
+    cta.focus();
+    cta.value = CODE_NOTE;
+    cta.dispatchEvent(new Event("input", { bubbles: true }));
+    document.getElementById("langBtn").click();
+    payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    state = stored();
+    check("immediate relocalize keeps edited preloaded note",
+      field(payload, "b_code", "note") === CODE_NOTE
+        && field(payload, "b_code", "status") === "noted",
+      JSON.stringify(item(payload, "b_code")));
+    check("immediate relocalize does not reflag preloaded note",
+      !!(state.b_code && state.b_code.s === null && state.b_code.n === CODE_NOTE),
+      JSON.stringify(state.b_code));
+
+    /* ---- 5. Note-clear semantics ---- */
+    blockOf("b_code").querySelector('[data-act="note-clear"]').click();
+    payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    state = stored();
+    check("clear deletes note-only entry from storage",
+      !("b_code" in state) && item(payload, "b_code") === null,
+      JSON.stringify(state.b_code));
+
+    blockOf("b_heading").querySelector('[data-act="note-clear"]').click();
+    payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    state = stored();
+    check("clear on verified block keeps verified status",
+      !!(state.b_heading && state.b_heading.s === "verified" && !("n" in state.b_heading)),
+      JSON.stringify(state.b_heading));
+    check("clear on verified block empties exported note",
+      !!(item(payload, "b_heading") && item(payload, "b_heading").status === "verified"
+        && item(payload, "b_heading").note === ""));
+
+    /* ---- 6. Note-only risk blocks stay in unreviewed risk list ---- */
+    payload = window.__VIDEO_SCRIBE_EXPORT_REVIEW__();
+    state = stored();
+    check("note-only risk block stays unreviewed",
+      payload.unreviewed_risk_block_ids.indexOf("b_para") >= 0
+        && state.b_para && state.b_para.s === null,
+      JSON.stringify(payload.unreviewed_risk_block_ids));
+    check("risk_unreviewed matches unreviewed risk ids",
+      payload.summary.risk_unreviewed === payload.unreviewed_risk_block_ids.length,
+      payload.summary.risk_unreviewed + "/" + payload.unreviewed_risk_block_ids.length);
+  } catch (err) {
+    check("note harness completed", false, (err && err.stack) || err);
+  }
+  const out = document.createElement("pre");
+  out.id = "vs-results";
+  out.textContent = JSON.stringify(results);
+  document.body.appendChild(out);
+  document.title = results.every((r) => r.ok) ? "PASS" : "FAIL";
+})();
+"""
+
+_LEGACY_BOOT_JS = """
+try {
+  localStorage.clear();
+  localStorage.setItem("vs_lang", "zh");
+  localStorage.setItem("vs_review_job_xss", JSON.stringify({
+    b_heading: { s: "verified", t: "2026-01-01T00:00:00.000Z" },
+    b_para: { s: "flagged", t: "2026-01-01T00:00:00.000Z" },
+    b_code: { s: null, t: "2026-01-01T00:00:00.000Z", n: "预加载批注 seeded" }
+  }));
+} catch (e) {}
+"""
+
+
+@pytest.mark.skipif(
+    _headless_browser() is None, reason="no headless Chromium/Edge available"
+)
+def test_per_block_revision_notes_in_real_dom(tmp_path: Path) -> None:
+    browser = _headless_browser()
+    assert browser is not None
+
+    artifact, html = _export(
+        tmp_path, _hostile_document(), [_keyframe(0, tmp_path / "kf_00000.png", 0.0)]
+    )
+    note = '这里改成 <script>alert(1)</script> & "新标题"'
+    replacements = {
+        "__NOTE__": note,
+        "__PARA__": "段落需要补一行",
+        "__CODE2__": "预加载批注 seeded-修改",
+    }
+    checks = _NOTE_DOM_JS
+    for token, value in replacements.items():
+        checks = checks.replace(token, json.dumps(value).replace("<", "\\u003c"))
+    assert "__NOTE__" not in checks
+
+    boot = f"<script>{_LEGACY_BOOT_JS}</script>"
+    assert html.count('<meta charset="utf-8">') == 1
+    assert html.count("</body>") == 1
+    harness_html = html.replace(
+        '<meta charset="utf-8">', f'<meta charset="utf-8">{boot}', 1
+    ).replace("</body>", f"<script>{checks}</script></body>", 1)
+
+    harness = artifact.path.parent / "note_harness.html"
+    harness.write_text(harness_html, encoding="utf-8")
+
+    completed = subprocess.run(
+        [
+            str(browser),
+            "--headless",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--no-first-run",
+            "--no-default-browser-check",
+            f"--user-data-dir={tmp_path / 'note_browser_profile'}",
+            "--virtual-time-budget=5000",
+            "--dump-dom",
+            harness.resolve().as_uri(),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+
+    dump = completed.stdout or ""
+    match = re.search(r'<pre id="vs-results">(.*?)</pre>', dump, re.DOTALL)
+    assert match is not None, (completed.stderr or "")[-2000:] or dump[-2000:]
+
+    results = json.loads(unescape(match.group(1)))
+    failures = [entry for entry in results if not entry["ok"]]
+    assert not failures, failures
+    check_names = {entry["name"] for entry in results}
+    required = {
+        "legacy verified loads without note",
+        "legacy flagged loads without note",
+        "legacy note-only entry exports",
+        "note button opens editor",
+        "shortcuts do not misfire while typing",
+        "verified block stays verified with note",
+        "verified note exported as actionable",
+        "unflag stores s null with note",
+        "blur does not reflag noted block",
+        "escape does not reflag noted block",
+        "relocalize does not reflag noted block",
+        "immediate relocalize keeps edited preloaded note",
+        "immediate relocalize does not reflag preloaded note",
+        "clear deletes note-only entry from storage",
+        "clear on verified block keeps verified status",
+        "note-only risk block stays unreviewed",
+        "risk_unreviewed matches unreviewed risk ids",
+        "hostile note never executes",
+    }
+    assert required <= check_names, required - check_names
+
+

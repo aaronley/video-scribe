@@ -668,3 +668,55 @@ def test_cli_report_lang_option(tmp_path: Path) -> None:
     assert invalid.stdout == ""
     assert "fr" in invalid.stderr
     assert "supported" in invalid.stderr.lower()
+
+
+# --------------------------------------------------------------- revision notes
+
+
+def test_template_supports_per_block_revision_notes(tmp_path: Path) -> None:
+    artifact = export_inspection_report(_document(), tmp_path / "output")
+    html = artifact.path.read_text(encoding="utf-8")
+
+    # Localized note UI keys (zh + en) ship inside the runtime dictionaries.
+    assert (
+        'notePlaceholder: "输入修改意见（如：这里改成 xxx、此处漏了一行、Mermaid 缺少节点）…"'
+        in html
+    )
+    assert (
+        'notePlaceholder: "Add revision note (e.g. change X to Y, missing line, '
+        'Mermaid node fix)…"' in html
+    )
+    assert 'note: "批注"' in html
+    assert 'note: "Note"' in html
+    assert 'noteClear: "清除"' in html
+    assert 'noteClear: "Clear"' in html
+    assert 'noteSaved: "已保存"' in html
+    assert 'noteSaved: "Saved"' in html
+
+    # Per-block note trigger and revision JSON v1.1 with actionable items.
+    assert '"data-act": "note"' in html
+    assert '"video-scribe-review/1.1"' in html
+    assert "actionable_items" in html
+    assert "window.__VIDEO_SCRIBE_EXPORT_REVIEW__ = buildReviewPayload;" in html
+    assert (
+        'exportToast: "已导出审阅 JSON（已核对 {v} · 问题 {f} · 批注 {n}）"' in html
+    )
+    assert (
+        'exportToast: "Exported review JSON ({v} verified · {f} flagged · {n} noted)"'
+        in html
+    )
+
+    # Still a DOM-only runtime.
+    assert "innerHTML" not in html
+    assert "eval" not in html
+
+    # Round-2 red-team fixes: status-stable note commits, consistent
+    # unreviewed-risk accounting, and pending-note flushing on re-render/export.
+    assert 'const prevNote = String((current && current.n) || "");' in html
+    assert 'if (!next.s && prevNote === "") next.s = "flagged";' in html
+    assert "const unreviewedRiskIds = riskIds.filter((id) => !statusOf(id));" in html
+    assert "risk_unreviewed: unreviewedRiskIds.length" in html
+    assert "unreviewed_risk_block_ids: unreviewedRiskIds" in html
+    assert "function flushPendingNotes()" in html
+    assert "flushPendingNotes();" in html
+
