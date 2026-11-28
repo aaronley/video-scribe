@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect as inspectlib
 import json
 from pathlib import Path
 from typing import Annotated
@@ -59,6 +60,37 @@ def _pipeline(
 def _fail(exc: Exception) -> None:
     stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
     raise typer.Exit(code=1) from exc
+
+
+_ENHANCE_VALUES = ("auto", "on", "off")
+
+
+def _accepts_keyword(func: object, name: str) -> bool:
+    """True when ``func`` declares ``name`` or takes arbitrary keyword args."""
+    try:
+        parameters = inspectlib.signature(func).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return True
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind is inspectlib.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _parse_enhance(value: str | None) -> str | None:
+    """Normalize ``--enhance`` case-insensitively; reject unknown values with exit 2."""
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if normalized not in _ENHANCE_VALUES:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid enhance mode {value!r}; "
+            "use auto/on/off"
+        )
+        raise typer.Exit(code=2)
+    return normalized
 
 
 def _artifact_table(result: ExportResult) -> Table:
@@ -233,8 +265,16 @@ def extract(
     output_dir: Annotated[
         Path | None, typer.Option("--output", "-o", help="Export output directory")
     ] = None,
+    enhance: Annotated[
+        str | None,
+        typer.Option(
+            "--enhance",
+            help="Figure enhancement: auto, on, or off (default: config value)",
+        ),
+    ] = None,
 ) -> None:
     """Run the full pipeline: probe, scan, recognize, stitch, and export."""
+    enhance_value = _parse_enhance(enhance)
     try:
         requested_mode = MotionMode(mode)
     except ValueError:
@@ -244,13 +284,15 @@ def extract(
         raise typer.Exit(code=2) from None
     pipeline = _pipeline(config)
     try:
-        result = pipeline.extract(
-            video,
-            job_id=job_id,
-            mode=requested_mode,
-            work_dir=work_dir,
-            output_dir=output_dir,
-        )
+        extract_kwargs: dict[str, object] = {
+            "job_id": job_id,
+            "mode": requested_mode,
+            "work_dir": work_dir,
+            "output_dir": output_dir,
+        }
+        if _accepts_keyword(pipeline.extract, "photo_enhance"):
+            extract_kwargs["photo_enhance"] = enhance_value
+        result = pipeline.extract(video, **extract_kwargs)  # type: ignore[arg-type]
     except Exception as exc:
         _fail(exc)
         return
@@ -359,16 +401,27 @@ def import_batches_command(
         bool,
         typer.Option("--no-export", help="Import batches only; skip stitching and export"),
     ] = False,
+    enhance: Annotated[
+        str | None,
+        typer.Option(
+            "--enhance",
+            help="Figure enhancement: auto, on, or off (default: config value)",
+        ),
+    ] = None,
 ) -> None:
     """Import externally recognized batches and stitch/export without a VLM."""
+    enhance_value = _parse_enhance(enhance)
     pipeline = _pipeline(config)
     try:
+        import_kwargs: dict[str, object] = {
+            "work_dir": work_dir,
+            "output_dir": output_dir,
+            "run_stitch_export": not no_export,
+        }
+        if _accepts_keyword(pipeline.import_batches, "photo_enhance"):
+            import_kwargs["photo_enhance"] = enhance_value
         result = pipeline.import_batches(
-            batches_path,
-            job_id,
-            work_dir=work_dir,
-            output_dir=output_dir,
-            run_stitch_export=not no_export,
+            batches_path, job_id, **import_kwargs  # type: ignore[arg-type]
         )
     except Exception as exc:
         _fail(exc)
@@ -421,8 +474,16 @@ def export_command(
             help="Also export sanitized Mermaid SVGs for Markdown (default: config value)",
         ),
     ] = None,
+    enhance: Annotated[
+        str | None,
+        typer.Option(
+            "--enhance",
+            help="Figure enhancement: auto, on, or off (default: config value)",
+        ),
+    ] = None,
 ) -> None:
     """Re-export a stored merged document offline (no video or VLM calls)."""
+    enhance_value = _parse_enhance(enhance)
     app_config = _load_config(config)
     try:
         summary = app_config.export
@@ -439,6 +500,8 @@ def export_command(
             )
         if mermaid_svg is not None:
             summary = summary.model_copy(update={"export_mermaid_svg": mermaid_svg})
+        if enhance_value is not None:
+            summary = summary.model_copy(update={"photo_enhance": enhance_value})
     except ValueError as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=2) from None
@@ -629,6 +692,13 @@ def revise_command(
         str,
         typer.Option("--lang", "-l", help="Report UI language: zh or en"),
     ] = "zh",
+    enhance: Annotated[
+        str | None,
+        typer.Option(
+            "--enhance",
+            help="Figure enhancement: auto, on, or off (default: config value)",
+        ),
+    ] = None,
 ) -> None:
     """Plan, apply, or VLM-revise extracted blocks from an offline review."""
 
@@ -651,10 +721,12 @@ def revise_command(
         or embed_keyframes
         or render_mermaid is not None
         or mermaid_svg is not None
+        or enhance is not None
     ):
         usage_error(
             "--plan-only only writes the plan; drop --no-export, --no-report, "
-            "--format, --diagram-mode, --embed-keyframes, --render-mermaid, and --mermaid-svg"
+            "--format, --diagram-mode, --embed-keyframes, --render-mermaid, "
+            "--mermaid-svg, and --enhance"
         )
     normalized_lang = lang.strip().lower().replace("_", "-").split("-", 1)[0]
     if normalized_lang not in SUPPORTED_REPORT_LOCALES:
@@ -686,6 +758,8 @@ def revise_command(
             )
     except ValueError as exc:
         usage_error(str(exc))
+
+    enhance_value = _parse_enhance(enhance)
 
     progress_console = stderr_console if as_json else console
     pipeline = VideoScribePipeline(
@@ -734,29 +808,35 @@ def revise_command(
 
     try:
         if apply_patch is not None:
+            patch_kwargs: dict[str, object] = {
+                "work_dir": work_dir,
+                "output_dir": output_dir,
+                "review_path": review,
+                "export_options": export_options,
+                "run_export": not no_export,
+                "generate_report": not no_report,
+                "report_locale": normalized_lang,
+                "embed_keyframes": embed_keyframes,
+            }
+            if _accepts_keyword(pipeline.apply_revision_patch, "photo_enhance"):
+                patch_kwargs["photo_enhance"] = enhance_value
             result = pipeline.apply_revision_patch(
-                apply_patch,
-                job_id,
-                work_dir=work_dir,
-                output_dir=output_dir,
-                review_path=review,
-                export_options=export_options,
-                run_export=not no_export,
-                generate_report=not no_report,
-                report_locale=normalized_lang,
-                embed_keyframes=embed_keyframes,
+                apply_patch, job_id, **patch_kwargs  # type: ignore[arg-type]
             )
         else:
+            vlm_kwargs: dict[str, object] = {
+                "work_dir": work_dir,
+                "output_dir": output_dir,
+                "export_options": export_options,
+                "run_export": not no_export,
+                "generate_report": not no_report,
+                "report_locale": normalized_lang,
+                "embed_keyframes": embed_keyframes,
+            }
+            if _accepts_keyword(pipeline.revise_with_vlm, "photo_enhance"):
+                vlm_kwargs["photo_enhance"] = enhance_value
             result = pipeline.revise_with_vlm(
-                review,
-                job_id,
-                work_dir=work_dir,
-                output_dir=output_dir,
-                export_options=export_options,
-                run_export=not no_export,
-                generate_report=not no_report,
-                report_locale=normalized_lang,
-                embed_keyframes=embed_keyframes,
+                review, job_id, **vlm_kwargs  # type: ignore[arg-type]
             )
     except Exception as exc:
         _fail(exc)

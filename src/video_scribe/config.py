@@ -6,10 +6,21 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from video_scribe.schemas.export import ExportOptions
+
+
+def _normalize_photo_enhance(value: Any) -> Any:
+    """Accept YAML 1.1 booleans (``off``/``on``) and case-insensitive strings."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"auto", "on", "off"}:
+            return lowered
+    return value
 
 
 class IngestConfig(BaseModel):
@@ -32,6 +43,12 @@ class IngestConfig(BaseModel):
     page_flip_settle_sec: float = Field(default=0.5, ge=0.0, le=5.0)
     keyframe_format: Literal["png", "jpg", "webp"] = "png"
     crop_keyframes_to_roi: bool = False
+    photo_enhance: Literal["auto", "on", "off"] = "auto"
+
+    @field_validator("photo_enhance", mode="before")
+    @classmethod
+    def _photo_enhance_values(cls, value: Any) -> Any:
+        return _normalize_photo_enhance(value)
 
     @model_validator(mode="after")
     def _validate_segments(self) -> IngestConfig:
@@ -77,6 +94,12 @@ class ExportConfig(ExportOptions):
 
     render_mermaid_for_docx: bool = True
     export_mermaid_svg: bool = False
+    photo_enhance: Literal["auto", "on", "off"] = "auto"
+
+    @field_validator("photo_enhance", mode="before")
+    @classmethod
+    def _photo_enhance_values(cls, value: Any) -> Any:
+        return _normalize_photo_enhance(value)
 
 
 class EnvOverrides(BaseSettings):

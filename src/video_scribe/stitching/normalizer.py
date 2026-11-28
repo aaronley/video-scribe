@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
 from video_scribe.schemas.document_ir import BlockType, DocumentBlock
 from video_scribe.schemas.video import KeyframeRecord
 
@@ -137,11 +138,18 @@ def crop_figure_assets(
     keyframes_by_id: Mapping[str, KeyframeRecord] | None,
     assets_dir: Path | None,
     warnings: list[str],
+    photo_enhance: str = "auto",
 ) -> None:
-    """Always-crop valid figure bounding boxes into assets_dir as PNGs when assets_dir is set."""
+    """Always-crop valid figure bounding boxes into assets_dir as PNGs when assets_dir is set.
+
+    When ``photo_enhance`` is not ``"off"`` each derived crop is passed through
+    the pure in-memory screen-photo enhancer before saving.  The source keyframe
+    is only ever read, never modified.
+    """
     if assets_dir is None:
         return
 
+    enhance_mode = EnhanceMode(photo_enhance)
     assets_dir.mkdir(parents=True, exist_ok=True)
     fig_idx = 1
     for block in blocks:
@@ -176,6 +184,7 @@ def crop_figure_assets(
             px2 = max(px1 + 1, min(img_w, int(round(bbox.x2 * img_w))))
             py2 = max(py1 + 1, min(img_h, int(round(bbox.y2 * img_h))))
             cropped = img.crop((px1, py1, px2, py2))
+            cropped, _ = enhance_pil_image(cropped, mode=enhance_mode)
             filename = f"fig_{fig_idx:03d}.png"
             out_path = assets_dir / filename
             cropped.save(out_path, format="PNG")
@@ -191,6 +200,7 @@ def normalize_document_blocks(
     keyframes_by_id: Mapping[str, KeyframeRecord] | None = None,
     assets_dir: Path | None = None,
     warnings: list[str] | None = None,
+    photo_enhance: str = "auto",
 ) -> list[str]:
     """Normalize heading levels, validate Mermaid blocks, crop figures, and assign block IDs."""
     local_warnings = warnings if warnings is not None else []
@@ -211,5 +221,6 @@ def normalize_document_blocks(
         keyframes_by_id=keyframes_by_id,
         assets_dir=assets_dir,
         warnings=local_warnings,
+        photo_enhance=photo_enhance,
     )
     return local_warnings

@@ -122,6 +122,23 @@ uv run video-scribe revise --vlm -r review.json --work-dir work/<job_id>
 
 `--plan-only` 仅写出 `revision_plan.json`（`video-scribe-revision-plan/1.0`，含 `targets[]`、上下文前后块、可用关键帧与图表裁剪资产），空 actionable 时 `targets` 为空并以 0 退出；它不接受导出/报告相关参数。`--apply-patch` 读取 `video-scribe-revision-patch/1.0`（`edits[]` 的 `action: update|delete`，`fields` 仅允许 13 个可修订字段，禁止改写 `block_id` / `figure_asset_path` / `provenance`），在内存中完成全部校验、Mermaid 语法检查与图表重裁剪编码后才原子替换文件，并追加 `revision_history.json`（`rev_0001` 递增）；`--vlm` 先对未知 `block_id` 快速失败，逐块结果通过同一套 dry-run 才写入 `revision_cache.json`，中断后可命中缓存续跑而不重复调用 API。三种模式都只允许一个 `[JOB_ID]` 位置参数或 `--work-dir`，冲突参数组合统一以退出码 2 结束，`--json` 保证 stdout 为纯 JSON（进度输出到 stderr）。
 
+### 6. 屏摄/翻拍图表增强（Phase 6）
+
+`extract` / `import-batches` / `export` / `revise` 均支持三态 `--enhance auto|on|off`（大小写不敏感，非法值退出码 2；`revise --plan-only` 不接受该参数）：
+
+- `auto`（默认）：仅当裁剪图被判定为手机/相机翻拍屏摄（灰雾、光照不均、彩虹摩尔纹、轻微倾斜）时才增强；干净数字录屏（亮色或暗色主题）零改动直通。
+- `on`：对每个图表裁剪强制做白底去阴影、摩尔纹抑制、轻度纠偏与锐化，并保护深色标题胶囊与高饱和图表颜色不被漂白/去色。
+- `off`：保持原始裁剪像素不变。
+
+```powershell
+uv run video-scribe extract demo.mp4 --enhance auto
+uv run video-scribe import-batches batches.json demo_offline --enhance on
+uv run video-scribe export --work-dir work/<job_id> --enhance on
+uv run video-scribe revise --apply-patch patch.json --work-dir work/<job_id> --enhance off
+```
+
+省略 `--enhance` 时继承 YAML 的 `ingest.photo_enhance` / `export.photo_enhance`（默认 `auto`）。增强只作用于派生的 `assets/fig_*.png`；`keyframes/kf_*.png` 始终保持原始抓帧，`export --enhance` 会从原始关键帧重裁到本次导出目录，绝不覆盖工作目录中的关键帧或素材。
+
 ### 5. 运行检查与三层测试
 
 ```powershell

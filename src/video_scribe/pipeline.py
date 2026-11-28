@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
+import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from PIL import Image
 from pydantic import ValidationError
 
 from video_scribe.config import AppConfig, RecognitionConfig
@@ -19,6 +23,7 @@ from video_scribe.export import (
     export_document,
     export_inspection_report,
 )
+from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
 from video_scribe.ingest.extractor import (
     ExtractionOutcome,
     RoiDetectorFn,
@@ -53,6 +58,7 @@ from video_scribe.revision import (
 )
 from video_scribe.schemas.document_ir import (
     BatchRecognitionResult,
+    BlockType,
     DocumentBlock,
     MergedDocument,
 )
@@ -132,6 +138,20 @@ def _plain_job_dir_name(value: str) -> str:
             f"Unsafe job id {value!r}: must be a plain directory name"
         )
     return name
+
+
+def _accepts_keyword(func: Callable[..., Any], name: str) -> bool:
+    """True when ``func`` declares ``name`` or accepts arbitrary keyword args."""
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return True
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
@@ -221,6 +241,7 @@ class VideoScribePipeline:
         mode: MotionMode = MotionMode.AUTO,
         work_dir: Path | None = None,
         output_dir: Path | None = None,
+        photo_enhance: str | None = None,
     ) -> PipelineResult:
         path = Path(video_path)
         meta = probe_video(path)
@@ -259,7 +280,13 @@ class VideoScribePipeline:
                 updated_at=now,
             )
         store.save_manifest(manifest)
-        return self._continue(store, manifest, path, output_dir=output_dir)
+        return self._continue(
+            store,
+            manifest,
+            path,
+            output_dir=output_dir,
+            photo_enhance=photo_enhance,
+        )
 
     def scan(
         self,
@@ -374,6 +401,7 @@ class VideoScribePipeline:
         work_dir: Path | None = None,
         output_dir: Path | None = None,
         run_stitch_export: bool = True,
+        photo_enhance: str | None = None,
     ) -> PipelineResult | list[BatchRecognitionResult]:
         """Import externally recognized batches, then stitch/export offline."""
         source = Path(batches_source)
@@ -431,15 +459,23 @@ class VideoScribePipeline:
             try:
                 # Imported batches are stitched offline: never construct a network arbiter.
                 stitcher = self._build_stitcher(allow_llm_arbiter=False)
-                stitched = stitcher.stitch(
-                    batches,
-                    job_id=manifest.job_id,
-                    source_video=manifest.video_meta.path,
-                    detected_mode=manifest.detected_mode,
-                    keyframes_by_id={record.frame_id: record for record in keyframes},
-                    assets_dir=store.assets_dir,
-                    diagram_mode=self.config.export.diagram_mode,
-                )
+                stitch_kwargs: dict[str, Any] = {
+                    "job_id": manifest.job_id,
+                    "source_video": manifest.video_meta.path,
+                    "detected_mode": manifest.detected_mode,
+                    "keyframes_by_id": {
+                        record.frame_id: record for record in keyframes
+                    },
+                    "assets_dir": store.assets_dir,
+                    "diagram_mode": self.config.export.diagram_mode,
+                }
+                if _accepts_keyword(stitcher.stitch, "photo_enhance"):
+                    stitch_kwargs["photo_enhance"] = (
+                        photo_enhance
+                        if photo_enhance is not None
+                        else self.config.ingest.photo_enhance
+                    )
+                stitched = stitcher.stitch(batches, **stitch_kwargs)
             finally:
                 if self._active_arbiter is not None:
                     self._active_arbiter.close()
@@ -532,6 +568,7 @@ class VideoScribePipeline:
         work_dir: Path | None = None,
         output_dir: Path | None = None,
         options: ExportOptions | None = None,
+        photo_enhance: str | None = None,
     ) -> ExportResult:
         store = JobStore(self._resolve_work_dir(job_id, work_dir))
         manifest = store.load_manifest()
@@ -551,13 +588,120 @@ class VideoScribePipeline:
                 f"No merged document found in {store.work_dir}; run extract/resume first"
             )
         export_options = options if options is not None else self.config.export
+        effective_enhance = (
+            photo_enhance
+            if photo_enhance is not None
+            else getattr(export_options, "photo_enhance", None)
+        )
+        explicit_enhance = photo_enhance is not None or (
+            options is not None
+            and getattr(options, "photo_enhance", None) is not None
+        )
         target = Path(output_dir) if output_dir is not None else store.work_dir / "output"
+        if explicit_enhance:
+            keyframes = store.load_keyframes()
+            if keyframes:
+                mode = EnhanceMode(effective_enhance or photo_enhance)
+                # Stage assets outside the job dir so neither keyframes/ nor assets/
+                # is mutated while re-cropping figures for this export.
+                with tempfile.TemporaryDirectory(
+                    prefix="vs-enhanced-assets-",
+                    ignore_cleanup_errors=True,
+                ) as staging_tmp:
+                    staging = Path(staging_tmp)
+                    if store.assets_dir.is_dir():
+                        shutil.copytree(
+                            store.assets_dir, staging, dirs_exist_ok=True
+                        )
+                    self._recrop_figures_for_export(
+                        document, keyframes, store.work_dir, staging, mode
+                    )
+                    return export_document(
+                        document,
+                        target,
+                        export_options,
+                        source_assets_dir=staging,
+                    )
         return export_document(
             document,
             target,
             export_options,
             source_assets_dir=store.assets_dir,
         )
+
+    @staticmethod
+    def _recrop_figures_for_export(
+        document: MergedDocument,
+        keyframes: list[KeyframeRecord],
+        work_dir: Path,
+        staging_dir: Path,
+        mode: EnhanceMode,
+    ) -> int:
+        """Re-crop valid figure blocks from pristine keyframes into ``staging_dir``.
+
+        Returns the number of figures re-cropped.  Hostile or missing paths are
+        skipped silently so a normal ``re_export`` never crashes; nothing outside
+        ``staging_dir`` is ever written and ``work_dir/keyframes`` is read-only.
+        """
+        work = Path(work_dir).resolve()
+        keyframes_dir = (work / "keyframes").resolve()
+        assets_root = (work / "assets").resolve()
+        staging_root = Path(staging_dir).resolve()
+        by_id = {record.frame_id: record for record in keyframes}
+        recropped = 0
+        for block in document.blocks:
+            if (
+                block.block_type != BlockType.FIGURE
+                or block.figure_bbox is None
+                or not block.figure_asset_path
+            ):
+                continue
+            relative = Path(str(block.figure_asset_path).replace("\\", "/"))
+            if relative.is_absolute() or relative.parts != ("assets", relative.name):
+                continue
+            name = relative.name
+            if name in {"", ".", ".."} or "/" in name or "\\" in name:
+                continue
+            try:
+                if not (assets_root / name).resolve().is_relative_to(assets_root):
+                    continue
+                destination = (staging_root / name).resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if not destination.is_relative_to(staging_root):
+                continue
+            frame_id = block.figure_frame_id
+            if not frame_id and block.provenance and block.provenance.frame_ids:
+                frame_id = block.provenance.frame_ids[0]
+            record = by_id.get(frame_id) if frame_id else None
+            if record is None:
+                continue
+            image_path = record.image_path
+            if not image_path or "\x00" in image_path:
+                continue
+            try:
+                source = Path(image_path).resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if not source.is_file() or not source.is_relative_to(keyframes_dir):
+                continue
+            bbox = block.figure_bbox
+            try:
+                with Image.open(source) as opened:
+                    image = opened.convert("RGB")
+                    width, height = image.size
+                    left = max(0, min(width - 1, int(round(bbox.x1 * width))))
+                    top = max(0, min(height - 1, int(round(bbox.y1 * height))))
+                    right = max(left + 1, min(width, int(round(bbox.x2 * width))))
+                    bottom = max(top + 1, min(height, int(round(bbox.y2 * height))))
+                    cropped = image.crop((left, top, right, bottom))
+            except (OSError, ValueError):
+                continue
+            cropped, _ = enhance_pil_image(cropped, mode=mode)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            cropped.save(destination, format="PNG")
+            recropped += 1
+        return recropped
 
     def generate_report(
         self,
@@ -676,6 +820,7 @@ class VideoScribePipeline:
         generate_report: bool = True,
         report_locale: str = "zh",
         embed_keyframes: bool = False,
+        photo_enhance: str | None = None,
     ) -> RevisionApplyResult:
         """Apply an offline patch atomically, then cascade export + report."""
         patch = load_revision_patch(patch_source)
@@ -735,6 +880,7 @@ class VideoScribePipeline:
             generate_report=generate_report,
             report_locale=report_locale,
             embed_keyframes=embed_keyframes,
+            photo_enhance=photo_enhance,
         )
 
     def revise_with_vlm(
@@ -750,6 +896,7 @@ class VideoScribePipeline:
         generate_report: bool = True,
         report_locale: str = "zh",
         embed_keyframes: bool = False,
+        photo_enhance: str | None = None,
     ) -> RevisionApplyResult:
         """Revise actionable blocks through a VLM plug, caching every result."""
         review = load_review_document(review_path)
@@ -873,6 +1020,11 @@ class VideoScribePipeline:
                     work_dir=store.work_dir,
                     keyframes=keyframes,
                     dry_run=True,
+                    photo_enhance=(
+                        photo_enhance
+                        if photo_enhance is not None
+                        else self.config.ingest.photo_enhance
+                    ),
                 )
                 cache.put(key, produced)
                 edits.append(produced)
@@ -902,6 +1054,7 @@ class VideoScribePipeline:
             report_locale=report_locale,
             embed_keyframes=embed_keyframes,
             cached_block_ids=cached_ids,
+            photo_enhance=photo_enhance,
         )
         return result
 
@@ -1098,6 +1251,7 @@ class VideoScribePipeline:
         report_locale: str,
         embed_keyframes: bool,
         cached_block_ids: list[str] | None = None,
+        photo_enhance: str | None = None,
     ) -> RevisionApplyResult:
         history = load_revision_history(store.work_dir)
         if history is not None and history.job_id != document.job_id:
@@ -1110,6 +1264,11 @@ class VideoScribePipeline:
             patch,
             work_dir=store.work_dir,
             keyframes=keyframes,
+            photo_enhance=(
+                photo_enhance
+                if photo_enhance is not None
+                else self.config.ingest.photo_enhance
+            ),
         )
         store.save_merged_document(outcome.document)
         entries = [
@@ -1229,7 +1388,13 @@ class VideoScribePipeline:
         video_path: Path,
         *,
         output_dir: Path | None,
+        photo_enhance: str | None = None,
     ) -> PipelineResult:
+        enhance_mode = (
+            photo_enhance
+            if photo_enhance is not None
+            else self.config.ingest.photo_enhance
+        )
         try:
             keyframes, manifest = self._ensure_keyframes(store, manifest, video_path)
 
@@ -1275,15 +1440,19 @@ class VideoScribePipeline:
             if document is None:
                 try:
                     stitcher = self._build_stitcher()
-                    stitched = stitcher.stitch(
-                        batches,
-                        job_id=manifest.job_id,
-                        source_video=str(video_path),
-                        detected_mode=manifest.detected_mode,
-                        keyframes_by_id={record.frame_id: record for record in keyframes},
-                        assets_dir=store.assets_dir,
-                        diagram_mode=self.config.export.diagram_mode,
-                    )
+                    stitch_kwargs: dict[str, Any] = {
+                        "job_id": manifest.job_id,
+                        "source_video": str(video_path),
+                        "detected_mode": manifest.detected_mode,
+                        "keyframes_by_id": {
+                            record.frame_id: record for record in keyframes
+                        },
+                        "assets_dir": store.assets_dir,
+                        "diagram_mode": self.config.export.diagram_mode,
+                    }
+                    if _accepts_keyword(stitcher.stitch, "photo_enhance"):
+                        stitch_kwargs["photo_enhance"] = enhance_mode
+                    stitched = stitcher.stitch(batches, **stitch_kwargs)
                 finally:
                     if self._active_arbiter is not None:
                         self._active_arbiter.close()

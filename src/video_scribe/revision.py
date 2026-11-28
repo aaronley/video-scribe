@@ -37,6 +37,7 @@ from pydantic import (
 )
 
 from video_scribe.config import RecognitionConfig
+from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
 from video_scribe.schemas.document_ir import (
     BlockType,
     DocumentBlock,
@@ -618,7 +619,8 @@ def _allocate_asset_name(
     return f"fig_{index:03d}.png"
 
 
-def _crop_png(source: Path, bbox: NormBBox) -> bytes:
+def _crop_png(source: Path, bbox: NormBBox, *, photo_enhance: str = "auto") -> bytes:
+    enhance_mode = EnhanceMode(photo_enhance)
     try:
         with Image.open(source) as opened:
             image = opened.convert("RGB")
@@ -628,6 +630,7 @@ def _crop_png(source: Path, bbox: NormBBox) -> bytes:
             right = max(left + 1, min(width, int(round(bbox.x2 * width))))
             bottom = max(top + 1, min(height, int(round(bbox.y2 * height))))
             crop = image.crop((left, top, right, bottom))
+            crop, _ = enhance_pil_image(crop, mode=enhance_mode)
             try:
                 buffer = io.BytesIO()
                 crop.save(buffer, format="PNG")
@@ -645,6 +648,7 @@ def apply_patch_to_document(
     work_dir: Path,
     keyframes: Sequence[KeyframeRecord] | Mapping[str, KeyframeRecord] = (),
     dry_run: bool = False,
+    photo_enhance: str = "auto",
 ) -> PatchOutcome:
     """Validate every edit in memory, then atomically write recropped PNGs."""
     if patch.job_id is not None and patch.job_id != document.job_id:
@@ -785,7 +789,7 @@ def apply_patch_to_document(
                         f"Block {candidate.block_id}: keyframe escapes the "
                         f"keyframes directory: {source}"
                     )
-                png = _crop_png(source, bbox)
+                png = _crop_png(source, bbox, photo_enhance=photo_enhance)
                 name = _allocate_asset_name(
                     block=current,
                     blocks=document.blocks,

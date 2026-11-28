@@ -49,6 +49,7 @@ class DocumentStitcher:
         keyframes_by_id: Mapping[str, KeyframeRecord] | None = None,
         assets_dir: Path | None = None,
         diagram_mode: DiagramMode = DiagramMode.HYBRID,
+        photo_enhance: str = "auto",
     ) -> tuple[MergedDocument, list[StitchDecision]]:
         """Run Level 1 Healing -> Level 2 Deterministic Suffix-Prefix Dedup ->
         Level 3 Optional Sync Arbiter -> Global Heading Normalization & Always-Crop Figures."""
@@ -180,6 +181,7 @@ class DocumentStitcher:
             keyframes_by_id=keyframes_by_id,
             assets_dir=assets_dir,
             warnings=warnings,
+            photo_enhance=photo_enhance,
         )
 
         title = ""
