@@ -76,6 +76,16 @@ $env:VIDEO_SCRIBE_BROWSER = "C:\Program Files (x86)\Microsoft\Edge\Application\m
 
 渲染失败（无浏览器、超时、图表类型不支持）不会中断导出：`hybrid` 模式优先回退原图裁剪，无裁剪时保留源码块；`crop` 模式完全不启动浏览器。YAML 可用 `export.render_mermaid_for_docx` / `export.export_mermaid_svg` 设定默认值，CLI 的三态参数仅在显式传入时覆盖配置。
 
+#### 2.2 Word Markdown 风格代码块、行内代码与提示框（Phase 5.1）
+
+Word 导出现在把 Markdown 的视觉语言原样带进 `.docx`，Pandoc 与 `python-docx` 兜底两条路径完全一致：
+
+- **代码块卡片**：`F6F8FA` 浅灰底色 + `D0D7DE` 0.5pt 细边框 + `4F6BED` 2.25pt 靛蓝左侧强调条，内边距 6pt/8pt；字体 `Consolas` + `Microsoft YaHei`（`eastAsia`）9.5pt，段落前后留白并左右缩进。Pandoc 的 `SourceCode` 会移除 `w:wordWrap off`，长行与中文注释在卡片内自动换行而不是溢出页边距；且不会给代码设置 `w:color`，语法高亮 token 颜色（`KeywordTok` / `StringTok` / `CommentTok` 等）100% 保留。
+- **行内代码胶囊**：`VerbatimChar` 统一为 `Consolas` + `Microsoft YaHei` 10pt；仅正文（非 `SourceCode`）段落中的行内代码 run 追加 `EFF2F5` 底色，代码块内部的 token 不会被二次着色。
+- **提示框 / 引用块**：`F8FAFC` 底色 + `94A3B8` 2.25pt 左侧强调条，配合 `240/120` 缩进与 `100/120` 间距。
+
+Pandoc 生成后由 `_apply_markdown_docx_styles` 做原子 ZIP 后处理：仅改写 `word/styles.xml` 与 `word/document.xml`，其余部件（`word/footnotes.xml`、`word/media/*`、`_rels/*`、`[Content_Types].xml`、原生 `<m:oMath>` 公式）逐字节复制；使用 `lxml` 保留 `w:` / `mc:` / `m:` / `w14:` 等命名空间前缀与 `mc:Ignorable`，所有新增元素严格遵循 OOXML schema 顺序，避免 Word 弹出“内容有问题需要修复”。若传入存在的 `--reference-doc`（或 `export.docx_reference_path`），则完全尊重你的自定义 Word 模板，跳过样式覆盖；后处理意外失败时只追加警告，保留 Pandoc 产出的有效 `.docx`。
+
 ### 3. 离线两段式（零 VLM 扫描 + 外部批次导入）
 
 ```powershell

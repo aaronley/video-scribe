@@ -6,13 +6,17 @@ import os
 import re
 import shutil
 import subprocess
+import time
+import zipfile
 from collections.abc import Mapping
 from pathlib import Path
+from uuid import uuid4
 
 from docx import Document as DocxDocument
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
+from lxml import etree
 from PIL import Image
 
 from video_scribe.export.markdown import (
@@ -47,6 +51,125 @@ _SUPERSCRIPT_RUN_RE = re.compile(
     rf"(?<![{_SUPERSCRIPT_CHARS}])([{_SUPERSCRIPT_CHARS}]+)(?![{_SUPERSCRIPT_CHARS}])"
 )
 _MASK_CHAR = "\x00"
+
+# --- Word (OOXML) Markdown-style visual palette -------------------------------
+_CODE_FILL = "F6F8FA"
+_CODE_BORDER = "D0D7DE"
+_CODE_ACCENT = "4F6BED"
+_INLINE_CODE_FILL = "EFF2F5"
+_CALLOUT_FILL = "F8FAFC"
+_CALLOUT_ACCENT = "94A3B8"
+_CODE_FONT = "Consolas"
+_CJK_FONT = "Microsoft YaHei"
+
+# OOXML schema child orders (Microsoft Word rejects out-of-order children and
+# prompts a "corrupted content" repair, so every inserted element is placed by
+# these tables rather than blindly appended).
+_PPR_ORDER = (
+    "pStyle",
+    "keepNext",
+    "keepLines",
+    "pageBreakBefore",
+    "framePr",
+    "widowControl",
+    "numPr",
+    "suppressLineNumbers",
+    "pBdr",
+    "shd",
+    "tabs",
+    "suppressAutoHyphens",
+    "kinsoku",
+    "wordWrap",
+    "overflowPunct",
+    "topLinePunct",
+    "autoSpaceDE",
+    "autoSpaceDN",
+    "bidi",
+    "adjustRightInd",
+    "snapToGrid",
+    "spacing",
+    "ind",
+    "contextualSpacing",
+    "mirrorIndents",
+    "suppressOverlap",
+    "jc",
+    "textDirection",
+    "textAlignment",
+    "textboxTightWrap",
+    "outlineLvl",
+    "divId",
+    "cnfStyle",
+    "rPr",
+    "sectPr",
+    "pPrChange",
+)
+_RPR_ORDER = (
+    "rStyle",
+    "rFonts",
+    "b",
+    "bCs",
+    "i",
+    "iCs",
+    "caps",
+    "smallCaps",
+    "strike",
+    "dstrike",
+    "outline",
+    "shadow",
+    "emboss",
+    "imprint",
+    "noProof",
+    "snapToGrid",
+    "vanish",
+    "webHidden",
+    "color",
+    "spacing",
+    "w",
+    "kern",
+    "position",
+    "sz",
+    "szCs",
+    "highlight",
+    "u",
+    "effect",
+    "bdr",
+    "shd",
+    "fitText",
+    "vertAlign",
+    "rtl",
+    "cs",
+    "em",
+    "lang",
+    "eastAsianLayout",
+    "specVanish",
+    "oMath",
+    "rPrChange",
+)
+_PBDR_ORDER = ("top", "left", "bottom", "right", "between", "bar")
+_STYLE_ORDER = (
+    "name",
+    "aliases",
+    "basedOn",
+    "next",
+    "link",
+    "autoRedefine",
+    "hidden",
+    "uiPriority",
+    "semiHidden",
+    "unhideWhenUsed",
+    "qFormat",
+    "locked",
+    "personal",
+    "personalCompose",
+    "personalReply",
+    "rsid",
+    "pPr",
+    "rPr",
+    "tblPr",
+    "trPr",
+    "tcPr",
+    "tblStylePr",
+)
 
 
 def _fence_opening(line: str) -> tuple[str, int] | None:
@@ -516,6 +639,242 @@ def _configure_styles(document: DocxDocument) -> None:
         pass
 
 
+def _local_tag(element: etree._Element) -> str:
+    tag = element.tag
+    if isinstance(tag, str) and tag.startswith("{"):
+        return tag.rsplit("}", 1)[1]
+    return str(tag)
+
+
+def _insert_ordered(
+    parent: etree._Element, child: etree._Element, order: tuple[str, ...]
+) -> None:
+    """Insert ``child`` so siblings follow the OOXML schema sequence."""
+    name = _local_tag(child)
+    if name in order:
+        position = order.index(name)
+        for existing in parent:
+            sibling = _local_tag(existing)
+            if sibling in order and order.index(sibling) > position:
+                existing.addprevious(child)
+                return
+    parent.append(child)
+
+
+def _get_or_add_child(
+    parent: etree._Element, name: str, order: tuple[str, ...]
+) -> etree._Element:
+    existing = parent.find(qn(f"w:{name}"))
+    if existing is not None:
+        return existing
+    child = etree.Element(qn(f"w:{name}"))
+    _insert_ordered(parent, child, order)
+    return child
+
+
+def _set_w_attr(element: etree._Element, name: str, value: str) -> None:
+    element.set(qn(f"w:{name}"), value)
+
+
+def _apply_border(
+    borders: etree._Element,
+    side: str,
+    *,
+    size: int,
+    space: int,
+    color: str,
+) -> None:
+    border = _get_or_add_child(borders, side, _PBDR_ORDER)
+    _set_w_attr(border, "val", "single")
+    _set_w_attr(border, "sz", str(size))
+    _set_w_attr(border, "space", str(space))
+    _set_w_attr(border, "color", color)
+
+
+def _apply_code_block_properties(paragraph_properties: etree._Element) -> None:
+    """GitHub-style code card: hairline border, indigo left bar, soft fill."""
+    borders = _get_or_add_child(paragraph_properties, "pBdr", _PPR_ORDER)
+    _apply_border(borders, "top", size=4, space=6, color=_CODE_BORDER)
+    _apply_border(borders, "right", size=4, space=6, color=_CODE_BORDER)
+    _apply_border(borders, "bottom", size=4, space=6, color=_CODE_BORDER)
+    _apply_border(borders, "left", size=18, space=8, color=_CODE_ACCENT)
+
+    shading = _get_or_add_child(paragraph_properties, "shd", _PPR_ORDER)
+    _set_w_attr(shading, "val", "clear")
+    _set_w_attr(shading, "color", "auto")
+    _set_w_attr(shading, "fill", _CODE_FILL)
+
+    spacing = _get_or_add_child(paragraph_properties, "spacing", _PPR_ORDER)
+    _set_w_attr(spacing, "before", "120")
+    _set_w_attr(spacing, "after", "140")
+    _set_w_attr(spacing, "line", "264")
+    _set_w_attr(spacing, "lineRule", "auto")
+
+    indent = _get_or_add_child(paragraph_properties, "ind", _PPR_ORDER)
+    _set_w_attr(indent, "left", "120")
+    _set_w_attr(indent, "right", "120")
+
+
+def _apply_callout_properties(paragraph_properties: etree._Element) -> None:
+    """Blockquote/callout box: cool grey fill with a slate left accent bar."""
+    borders = _get_or_add_child(paragraph_properties, "pBdr", _PPR_ORDER)
+    _apply_border(borders, "left", size=18, space=8, color=_CALLOUT_ACCENT)
+
+    shading = _get_or_add_child(paragraph_properties, "shd", _PPR_ORDER)
+    _set_w_attr(shading, "val", "clear")
+    _set_w_attr(shading, "color", "auto")
+    _set_w_attr(shading, "fill", _CALLOUT_FILL)
+
+    spacing = _get_or_add_child(paragraph_properties, "spacing", _PPR_ORDER)
+    _set_w_attr(spacing, "before", "100")
+    _set_w_attr(spacing, "after", "120")
+
+    indent = _get_or_add_child(paragraph_properties, "ind", _PPR_ORDER)
+    _set_w_attr(indent, "left", "240")
+    _set_w_attr(indent, "right", "120")
+
+
+def _apply_verbatim_font(
+    run_properties: etree._Element, *, half_points: int
+) -> None:
+    """Consolas + Microsoft YaHei at a fixed size, never touching ``w:color``."""
+    fonts = _get_or_add_child(run_properties, "rFonts", _RPR_ORDER)
+    for attribute in ("ascii", "hAnsi", "cs"):
+        _set_w_attr(fonts, attribute, _CODE_FONT)
+    _set_w_attr(fonts, "eastAsia", _CJK_FONT)
+    _set_w_attr(_get_or_add_child(run_properties, "sz", _RPR_ORDER), "val", str(half_points))
+    _set_w_attr(
+        _get_or_add_child(run_properties, "szCs", _RPR_ORDER), "val", str(half_points)
+    )
+
+
+def _style_markdown_styles(styles_root: etree._Element) -> None:
+    for style in styles_root.iter(qn("w:style")):
+        style_id = style.get(qn("w:styleId"))
+        if style_id == "SourceCode":
+            paragraph_properties = _get_or_add_child(style, "pPr", _STYLE_ORDER)
+            for word_wrap in paragraph_properties.findall(qn("w:wordWrap")):
+                paragraph_properties.remove(word_wrap)
+            _apply_code_block_properties(paragraph_properties)
+            _apply_verbatim_font(
+                _get_or_add_child(style, "rPr", _STYLE_ORDER), half_points=19
+            )
+        elif style_id == "VerbatimChar":
+            # No ``w:shd`` here: token styles (KeywordTok/...) are based on this
+            # character style and would double-shade SourceCode runs.
+            _apply_verbatim_font(
+                _get_or_add_child(style, "rPr", _STYLE_ORDER), half_points=20
+            )
+        elif style_id == "BlockText":
+            _apply_callout_properties(_get_or_add_child(style, "pPr", _STYLE_ORDER))
+
+
+def _shade_inline_code_runs(document_root: etree._Element) -> None:
+    for paragraph in document_root.iter(qn("w:p")):
+        paragraph_properties = paragraph.find(qn("w:pPr"))
+        paragraph_style = None
+        if paragraph_properties is not None:
+            p_style = paragraph_properties.find(qn("w:pStyle"))
+            if p_style is not None:
+                paragraph_style = p_style.get(qn("w:val"))
+        if paragraph_style == "SourceCode":
+            continue
+        for run in paragraph.iter(qn("w:r")):
+            run_properties = run.find(qn("w:rPr"))
+            if run_properties is None:
+                continue
+            run_style = run_properties.find(qn("w:rStyle"))
+            if run_style is None or run_style.get(qn("w:val")) != "VerbatimChar":
+                continue
+            if run_properties.find(qn("w:shd")) is not None:
+                continue
+            shading = etree.Element(qn("w:shd"))
+            _set_w_attr(shading, "val", "clear")
+            _set_w_attr(shading, "color", "auto")
+            _set_w_attr(shading, "fill", _INLINE_CODE_FILL)
+            _insert_ordered(run_properties, shading, _RPR_ORDER)
+
+
+def _parse_ooxml_part(raw: bytes) -> etree._Element:
+    parser = etree.XMLParser(
+        resolve_entities=False, no_network=True, remove_blank_text=False
+    )
+    return etree.fromstring(raw, parser)
+
+
+def _serialize_ooxml_part(original: bytes, root: etree._Element) -> bytes:
+    declaration = b""
+    if original.lstrip().startswith(b"<?xml"):
+        end = original.find(b"?>")
+        if end != -1:
+            declaration = original[: end + 2] + b"\n"
+    return declaration + etree.tostring(root, encoding="UTF-8", xml_declaration=False)
+
+
+def _replace_file_with_retry(source: Path, target: Path, attempts: int = 3) -> None:
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.15)
+
+
+def _rewrite_docx_zip(docx_path: Path, replacements: Mapping[str, bytes]) -> None:
+    """Rewrite only the changed parts, copying every other entry byte-for-byte."""
+    temporary = docx_path.with_name(f".{docx_path.name}.{uuid4().hex}.tmp")
+    try:
+        with zipfile.ZipFile(docx_path) as source:
+            with zipfile.ZipFile(temporary, "w") as destination:
+                for info in source.infolist():
+                    data = replacements.get(info.filename)
+                    if data is None:
+                        data = source.read(info.filename)
+                    clone = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    clone.compress_type = info.compress_type
+                    clone.external_attr = info.external_attr
+                    clone.internal_attr = info.internal_attr
+                    clone.create_system = info.create_system
+                    clone.comment = info.comment
+                    destination.writestr(clone, data)
+        _replace_file_with_retry(temporary, docx_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _apply_markdown_docx_styles(docx_path: Path) -> None:
+    """Give a Pandoc-produced ``.docx`` GitHub-style code cards and callouts.
+
+    Only ``word/styles.xml`` and ``word/document.xml`` are rewritten; every
+    other ZIP part (footnotes, media, rels, ``[Content_Types].xml``) is copied
+    verbatim so native equations, images and footnotes survive untouched.
+    """
+    path = Path(docx_path)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with zipfile.ZipFile(path) as archive:
+        try:
+            styles_raw = archive.read("word/styles.xml")
+            document_raw = archive.read("word/document.xml")
+        except KeyError as exc:
+            raise ValueError(f"missing OOXML part: {exc}") from exc
+
+    styles_root = _parse_ooxml_part(styles_raw)
+    document_root = _parse_ooxml_part(document_raw)
+    _style_markdown_styles(styles_root)
+    _shade_inline_code_runs(document_root)
+
+    _rewrite_docx_zip(
+        path,
+        {
+            "word/styles.xml": _serialize_ooxml_part(styles_raw, styles_root),
+            "word/document.xml": _serialize_ooxml_part(document_raw, document_root),
+        },
+    )
+
+
 def _resolve_figure_path(
     block: DocumentBlock,
     output: Path,
@@ -537,10 +896,17 @@ def _resolve_figure_path(
 
 def _add_code(document: DocxDocument, block: DocumentBlock) -> None:
     paragraph = document.add_paragraph(style="No Spacing")
-    paragraph.paragraph_format.left_indent = Inches(0.2)
+    _apply_code_block_properties(paragraph._p.get_or_add_pPr())
     run = paragraph.add_run()
-    run.font.name = "Consolas"
-    run.font.size = Pt(9)
+    run.font.name = _CODE_FONT
+    run.font.size = Pt(9.5)
+    run_properties = run._element.get_or_add_rPr()
+    fonts = run_properties.find(qn("w:rFonts"))
+    if fonts is None:  # pragma: no cover - ``font.name`` always creates rFonts
+        fonts = _get_or_add_child(run_properties, "rFonts", _RPR_ORDER)
+    _set_w_attr(fonts, "cs", _CODE_FONT)
+    _set_w_attr(fonts, "eastAsia", _CJK_FONT)
+    _set_w_attr(_get_or_add_child(run_properties, "szCs", _RPR_ORDER), "val", "19")
     lines = block.text.rstrip("\n").split("\n")
     for index, line in enumerate(lines):
         if index:
@@ -759,7 +1125,7 @@ def _build_python_docx(
             )
         elif block.block_type == BlockType.CALLOUT:
             paragraph = document.add_paragraph()
-            paragraph.paragraph_format.left_indent = Inches(0.25)
+            _apply_callout_properties(paragraph._p.get_or_add_pPr())
             run = paragraph.add_run(f"Note: {block.text.strip()}")
             run.italic = True
         elif block.block_type == BlockType.FOOTNOTE:
@@ -858,6 +1224,17 @@ def export_docx(
                 )
                 temporary_input = pandoc_input
             if _run_pandoc(pandoc, pandoc_input, target, output, options, warnings):
+                custom_reference = bool(options.docx_reference_path) and Path(
+                    str(options.docx_reference_path)
+                ).is_file()
+                if not custom_reference:
+                    try:
+                        _apply_markdown_docx_styles(target)
+                    except Exception as exc:
+                        warnings.append(
+                            "Markdown docx styling skipped "
+                            f"({exc.__class__.__name__}): {exc}"
+                        )
                 return ExportArtifact(
                     format=ExportFormat.DOCX,
                     path=str(target),
