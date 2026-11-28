@@ -2703,7 +2703,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     fromFrameNodes.forEach((n) => n.classList.add("from-frame"));
   }
 
-  function activateBlock(id, { scroll = true, keepFrame = false, focus = true, resetHidden = true } = {}) {
+  function activateBlock(id, { scroll = true, keepFrame = false, focus = true, resetHidden = true, instant = false, scrollBlock = "center" } = {}) {
     const el = blockEls.get(id), b = blockById.get(id);
     if (!el || !b) return;
     if (resetHidden && el.hidden) { query = ""; $("#search").value = ""; setFilter("all"); }
@@ -2720,7 +2720,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     for (const s of anchorSeamEls.get(id) || []) s.classList.add("is-active");
 
     if (!keepFrame && b.frame_ids && b.frame_ids.length) setFrame(b.frame_ids[0]);
-    if (scroll) el.scrollIntoView({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
+    if (scroll) el.scrollIntoView({ block: scrollBlock, behavior: (instant || reduceMotion) ? "auto" : "smooth" });
     if (focus) el.focus({ preventScroll: true });
     try { history.replaceState(null, "", "#" + id); } catch { /* some browsers restrict on file:// */ }
     setActiveTocForBlock(id);
@@ -3024,7 +3024,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
         const btn = e.target.closest("[data-toc-id]");
         if (!btn) return;
         const id = btn.dataset.tocId;
-        if (blockById.has(id)) activateBlock(id);
+        if (blockById.has(id)) activateBlock(id, { instant: true, scrollBlock: "start" });
       });
     }
     const docScroll = $("#docScroll");
