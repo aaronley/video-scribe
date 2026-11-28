@@ -720,3 +720,43 @@ def test_template_supports_per_block_revision_notes(tmp_path: Path) -> None:
     assert "function flushPendingNotes()" in html
     assert "flushPendingNotes();" in html
 
+
+def test_build_report_payload_includes_heading_numbering_without_duplication() -> None:
+    doc = MergedDocument(
+        job_id="num_job",
+        title="Numbered Doc",
+        source_video="demo.mp4",
+        blocks=[
+            DocumentBlock(
+                block_id="h1",
+                block_type=BlockType.HEADING,
+                heading_level=2,
+                heading_numbering="8.1",
+                text="功能与边界",
+                order_index=0,
+            ),
+            DocumentBlock(
+                block_id="h2",
+                block_type=BlockType.HEADING,
+                heading_level=3,
+                heading_numbering="8.2.1",
+                text="8.2.1 轮速状态",
+                order_index=1,
+            ),
+            DocumentBlock(
+                block_id="h3",
+                block_type=BlockType.HEADING,
+                heading_level=1,
+                heading_numbering=None,
+                text="无编号标题",
+                order_index=2,
+            ),
+        ],
+    )
+    payload = build_report_payload(doc)
+    texts = {entry["block_id"]: entry["text"] for entry in payload["blocks"]}
+    assert texts["h1"] == "8.1 功能与边界"
+    assert texts["h2"] == "8.2.1 轮速状态"
+    assert texts["h3"] == "无编号标题"
+
+

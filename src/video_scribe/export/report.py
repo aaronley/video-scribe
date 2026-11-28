@@ -25,6 +25,7 @@ from urllib.parse import quote
 
 from PIL import Image
 
+from video_scribe.export.markdown import format_heading_text
 from video_scribe.schemas.document_ir import BlockType, DocumentBlock, MergedDocument
 from video_scribe.schemas.pipeline import JobManifest, StitchDecision, StitchDecisionKind
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
@@ -343,13 +344,18 @@ def _build_blocks(
             risk_tags.append("low_confidence")
         if not _block_frames(block):
             risk_tags.append("empty_provenance")
+        rendered_text = (
+            format_heading_text(block)
+            if block_type == BlockType.HEADING and block.heading_numbering
+            else block.text
+        )
         blocks.append(
             {
                 "block_id": block.block_id,
                 "order": order,
                 "block_type": block_type.value,
                 "heading_level": block.heading_level,
-                "text": block.text,
+                "text": rendered_text,
                 "code_language": block.code_language,
                 "table_headers": list(block.table_headers),
                 "table_rows": [list(row) for row in block.table_rows],
