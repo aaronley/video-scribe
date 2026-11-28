@@ -315,6 +315,41 @@ details.drawer[open] > summary .chev { transform: rotate(90deg); }
 details.mermaid { margin-top: 6px; }
 details.mermaid > summary { cursor: pointer; font: 600 11.5px var(--mono); color: var(--ink-3); padding: 4px 0; }
 details.mermaid > summary:hover { color: var(--ink); }
+
+/* ---------- Mermaid figure views (segmented) + side-by-side compare ---------- */
+.fig-tabs {
+  display: inline-flex; gap: 2px; padding: 2px; margin: 0 0 7px; max-width: 100%; overflow-x: auto; scrollbar-width: none;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--panel);
+}
+.fig-tabs::-webkit-scrollbar { display: none; }
+.fig-tab {
+  height: 24px; padding: 0 11px; border: 0; border-radius: 999px; background: transparent; cursor: pointer;
+  font: 600 11.5px/1 var(--sans); color: var(--ink-3); white-space: nowrap; transition: background .15s, color .15s;
+}
+.fig-tab:hover { color: var(--ink); background: var(--sunk); }
+.fig-tab[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.fig-pane[hidden] { display: none !important; }
+.fig-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: start; }
+.fig-col { min-width: 0; }
+.fig-col-h { font: 650 10.5px/1 var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); padding: 0 2px 6px; }
+.fig-compare .fig-media { min-height: 90px; }
+.fig-compare .fig-media img { max-height: 400px; }
+.mmd-mount {
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--paper);
+  padding: 12px; overflow: auto; max-height: 520px; cursor: zoom-in;
+}
+.mmd-mount svg { background: transparent; }
+.mmd-wait { padding: 24px 12px; text-align: center; color: var(--ink-3); font: 11.5px var(--mono); }
+.mmd-err {
+  padding: 12px 14px; border: 1px dashed var(--amber-line); border-radius: var(--r-sm);
+  background: var(--amber-soft); color: var(--amber); font: 600 12px/1.5 var(--sans);
+}
+.mmd-err-d { margin-top: 5px; font: 11px/1.45 var(--mono); color: var(--ink-3); word-break: break-word; }
+.fig-source .code { margin: 0; }
+.lb-body.lb-svg { padding: 22px; background: var(--paper); }
+.lb-body.lb-svg svg { width: 100%; height: auto; max-height: 82vh; }
+.lb-body.lb-svg .mmd-zoom { width: 100%; }
+@media (max-width: 920px) { .fig-compare { grid-template-columns: 1fr; } }
 .fn { font: 13px/1.6 var(--sans); color: var(--ink-2); border-top: 1px dashed var(--line-2); padding-top: 6px; margin-top: 4px; }
 .fn p { margin: 0; text-align: left; }
 .t-footnote + .t-footnote .fn { border-top: 0; padding-top: 0; margin-top: 0; }
@@ -544,6 +579,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
      ===================================================================== -->
 <script id="vs-report-data" type="application/json">/*__REPORT_DATA_JSON__*/</script>
 
+<!-- Offline Mermaid runtime hook: replaced with a sidecar <script src> when needed. -->
+<!--__MERMAID_SCRIPT_TAG__-->
+
 
 <script>
 /* =====================================================================
@@ -643,6 +681,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       figureFallbackNote: "Mermaid 校验未通过 — 已保留高清裁剪图作为可信来源。",
       mermaidSource: "查看 Mermaid 源码",
       mermaidLines: "Mermaid 源码 · {n} 行",
+      viewAria: "图表视图模式",
+      viewCompare: "并排对照",
+      viewCrop: "原图",
+      viewMermaid: "Mermaid",
+      viewSource: "源码",
+      paneCrop: "原图裁剪",
+      paneMermaid: "Mermaid 渲染图",
+      mermaidOffline: "Mermaid 离线渲染不可用，已保留原图与源码",
       keyframeUnavailable: "关键帧不可用",
       figureCropUnavailable: "图表裁剪图不可用",
       imageUnavailable: "图片不可用",
@@ -756,6 +802,14 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       figureFallbackNote: "Mermaid validation failed — high-res crop retained as the source of truth.",
       mermaidSource: "Mermaid source",
       mermaidLines: "Mermaid source · {n} lines",
+      viewAria: "Figure view mode",
+      viewCompare: "Compare",
+      viewCrop: "Crop",
+      viewMermaid: "Mermaid",
+      viewSource: "Source",
+      paneCrop: "Original crop",
+      paneMermaid: "Mermaid diagram",
+      mermaidOffline: "Mermaid offline render unavailable — crop & source retained",
       keyframeUnavailable: "Keyframe unavailable",
       figureCropUnavailable: "Figure crop unavailable",
       imageUnavailable: "Image unavailable",
@@ -890,6 +944,272 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const img = h("img", { src, alt: label, decoding: "async", loading: lazy ? "lazy" : null, draggable: "false" });
     img.addEventListener("error", () => img.replaceWith(placeholder(label, sub)), { once: true });
     return img;
+  }
+
+  /* ---------- Mermaid: offline, sanitized rendering + side-by-side compare ---------- */
+  const MM_FONT = '"Inter", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+  const FIG_TAB_LABEL = { compare: "viewCompare", crop: "viewCrop", mermaid: "viewMermaid", source: "viewSource" };
+  let mermaidEpoch = 0;
+  let mermaidRenderSeq = 0;
+  const mermaidCache = new Map();
+  const figureViews = new Map();
+  let mermaidRefreshers = [];
+
+  function hasMermaidRuntime() {
+    return !!(window.mermaid && typeof window.mermaid.render === "function");
+  }
+  function mermaidThemeName() {
+    return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "default";
+  }
+  function initMermaid() {
+    if (!hasMermaidRuntime()) return false;
+    try {
+      window.mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        htmlLabels: false,
+        theme: mermaidThemeName(),
+        themeVariables: { fontFamily: MM_FONT },
+        flowchart: { htmlLabels: false, useMaxWidth: true },
+        sequence: { useMaxWidth: true },
+      });
+    } catch (err) {
+      return false;
+    }
+    return true;
+  }
+  function mermaidNotice(reason) {
+    const box = h("div", { class: "mmd-err", role: "status" }, h("strong", { text: t("mermaidOffline") }));
+    if (reason) box.append(h("div", { class: "mmd-err-d", text: String(reason) }));
+    return box;
+  }
+  /* Marker block: this self-contained SVG sanitizer is exercised in a real
+     browser DOM by tests/adversarial/test_phase3_adversarial.py. */
+  /*__VS_SVG_SANITIZER_BEGIN__*/
+  /* Elements that can execute script / load remote content / animate attributes. */
+  const MM_DANGEROUS = ["script", "foreignobject", "iframe", "object", "embed", "link", "meta", "base", "animate", "set", "animatemotion", "animatetransform"];
+  /* Blocked URL schemes: javascript:, vbscript:, and any data: payload
+     (data:text/html, data:image/svg+xml, ... are all script carriers). */
+  const MM_BAD_URL = ["javascript:", "vbscript:", "data:"];
+  /* ASCII control chars + whitespace, used to defeat `java&#x09;script:` style tricks. */
+  const MM_CTRL = /[\u0000-\u0020\u007f]+/g;
+  /* url(...) target, tolerant of quotes and of surrounding whitespace. */
+  const MM_CSS_URL = /url\(\s*(['"]?)([^)]*?)\1\s*\)/gi;
+  /* Normalize a URL-ish value for scheme checks: strip ALL ASCII control chars
+     and whitespace, then lowercase, so `java&#x09;script:` / ` DATA:` cannot hide. */
+  function normalizeUrl(value) {
+    return String(value == null ? "" : value).replace(MM_CTRL, "").toLowerCase();
+  }
+  function urlSchemeUnsafe(value) {
+    const normalized = normalizeUrl(value);
+    return MM_BAD_URL.some((scheme) => normalized.startsWith(scheme));
+  }
+  /* Neutralize CSS that can fetch remote resources or run legacy script.
+     Mermaid's internal `url(#marker)` refs are preserved; everything else is not. */
+  function sanitizeCssText(css) {
+    let text = String(css == null ? "" : css);
+    if (!text) return text;
+    text = text.replace(/@\s*import[^;]*;?/gi, "");
+    text = text.replace(/expression\s*\([^)]*\)/gi, "");
+    text = text.replace(/-moz-binding\s*:[^;]*;?/gi, "");
+    text = text.replace(MM_CSS_URL, (match, _quote, target) => (normalizeUrl(target).charAt(0) === "#" ? match : "none"));
+    return text;
+  }
+  function removeSvgAttribute(node, attr) {
+    try {
+      if (attr.namespaceURI) node.removeAttributeNS(attr.namespaceURI, attr.localName);
+      else node.removeAttribute(attr.localName || attr.name);
+    } catch (err) { /* keep going: one stubborn attribute must not abort the scrub */ }
+    const name = String(attr.name || "");
+    if (name && node.hasAttribute && node.hasAttribute(name)) {
+      try { node.removeAttribute(name); } catch (err) { /* ignore */ }
+    }
+  }
+  function scrubSvgAttributes(node) {
+    if (!node || !node.attributes) return;
+    const tag = String(node.localName || "").toLowerCase();
+    for (const attr of Array.from(node.attributes)) {
+      const localName = String(attr.localName || attr.name || "").toLowerCase();
+      const attrName = String(attr.name || "").toLowerCase();
+      if (localName.startsWith("on") || attrName.startsWith("on")) { removeSvgAttribute(node, attr); continue; }
+      if (localName === "href" || localName === "src") {
+        /* localName also matches xlink:href / ns0:href, not just the plain attribute. */
+        const raw = String(attr.value == null ? "" : attr.value).trim();
+        if (tag === "use") {
+          if (raw.charAt(0) !== "#") removeSvgAttribute(node, attr);
+          continue;
+        }
+        if (urlSchemeUnsafe(raw)) removeSvgAttribute(node, attr);
+        continue;
+      }
+      if (localName === "style") {
+        const cleaned = sanitizeCssText(attr.value);
+        if (cleaned !== String(attr.value == null ? "" : attr.value)) attr.value = cleaned;
+      }
+    }
+  }
+  function sanitizeSvgStyleElements(root) {
+    if (!root) return;
+    const styles = [];
+    if (String(root.localName || "").toLowerCase() === "style") styles.push(root);
+    if (root.querySelectorAll) for (const el of root.querySelectorAll("style")) styles.push(el);
+    for (const el of styles) {
+      const text = String(el.textContent == null ? "" : el.textContent);
+      const cleaned = sanitizeCssText(text);
+      if (cleaned !== text) el.textContent = cleaned;
+    }
+  }
+  /* Parse arbitrary SVG markup, strip active content, then mount it safely. */
+  function mountSanitizedSvg(container, svgMarkup) {
+    if (!container || typeof svgMarkup !== "string" || !svgMarkup.trim()) return false;
+    let parsed = null;
+    try { parsed = new DOMParser().parseFromString(svgMarkup, "image/svg+xml"); } catch (err) { return false; }
+    if (!parsed || parsed.querySelector("parsererror")) return false;
+    const svgRoot = parsed.documentElement;
+    if (!svgRoot || String(svgRoot.localName || "").toLowerCase() !== "svg") return false;
+    for (const node of [svgRoot].concat(Array.from(svgRoot.querySelectorAll("*")))) {
+      const tag = String(node.localName || "").toLowerCase();
+      if (MM_DANGEROUS.indexOf(tag) >= 0) { if (node.parentNode) node.parentNode.removeChild(node); continue; }
+      scrubSvgAttributes(node);
+    }
+    sanitizeSvgStyleElements(svgRoot);
+    const imported = document.importNode(svgRoot, true);
+    imported.setAttribute("style", "max-width: 100%; height: auto; display: block; margin: 0 auto;");
+    imported.removeAttribute("width");
+    imported.removeAttribute("height");
+    container.replaceChildren(imported);
+    return true;
+  }
+  /*__VS_SVG_SANITIZER_END__*/
+  function purgeMermaidTemp(renderId) {
+    /* Mermaid v11 may leave an offscreen measuring element behind on syntax errors.
+       Only direct children of <body> are stray: the mounted SVG keeps the render id
+       because Mermaid scopes its own <style> rules by that id. */
+    for (const domId of ["d" + renderId, renderId]) {
+      const stray = document.getElementById(domId);
+      if (stray && stray.parentNode === document.body) stray.parentNode.removeChild(stray);
+    }
+  }
+  async function renderFigureMermaid(b, mount, force) {
+    const code = String(b.mermaid_code || "");
+    if (!mount || !code.trim()) return;
+    const cacheKey = mermaidEpoch + "|" + b.block_id;
+    const cached = mermaidCache.get(cacheKey);
+    if (!force && cached) {
+      if (!mountSanitizedSvg(mount, cached)) mount.replaceChildren(mermaidNotice("sanitized SVG rejected"));
+      return;
+    }
+    const token = String((Number(mount.dataset.token) || 0) + 1);
+    mount.dataset.token = token;
+    if (!force) mount.replaceChildren(h("div", { class: "mmd-wait", text: "…" }));
+    if (!hasMermaidRuntime()) {
+      mount.replaceChildren(mermaidNotice("window.mermaid unavailable"));
+      return;
+    }
+    const renderId = "vs-mmd-" + mermaidEpoch + "-" + (++mermaidRenderSeq);
+    try {
+      const result = await window.mermaid.render(renderId, code);
+      if (mount.dataset.token !== token) return;
+      const markup = typeof result === "string" ? result : String((result && result.svg) || "");
+      if (!markup.trim() || !mountSanitizedSvg(mount, markup)) {
+        mount.replaceChildren(mermaidNotice("sanitized SVG rejected"));
+        return;
+      }
+      mermaidCache.set(cacheKey, markup);
+    } catch (err) {
+      if (mount.dataset.token !== token) return;
+      mermaidCache.delete(cacheKey);
+      mount.replaceChildren(mermaidNotice(String((err && err.message) || err || "")));
+    } finally {
+      purgeMermaidTemp(renderId);
+    }
+  }
+  function refreshMermaid() {
+    mermaidEpoch += 1;
+    mermaidCache.clear();
+    initMermaid();
+    for (const paint of mermaidRefreshers.slice()) {
+      try { paint(); } catch (err) { /* one broken figure must never break the others */ }
+    }
+  }
+  function mermaidModes(b) {
+    const hasCrop = !!b.figure_asset_src;
+    const hasCode = String(b.mermaid_code || "").trim() !== "";
+    if (hasCrop && hasCode) return ["compare", "crop", "mermaid", "source"];
+    if (hasCode) return ["mermaid", "source"];
+    return [];
+  }
+  function figureCropButton(b, cap) {
+    return h("button", { type: "button", class: "fig-media", "data-act": "zoom-fig", title: t("enlargeFigure") },
+      media(b.figure_asset_src, t("figureCropUnavailable"), cap));
+  }
+  function buildFigure(b) {
+    const cap = b.figure_caption || t("figure");
+    const modes = mermaidModes(b);
+    const fig = h("figure", { class: "fig" });
+    if (!modes.length) {
+      fig.append(figureCropButton(b, cap));
+      if ((b.risk_tags || []).includes("figure_fallback"))
+        fig.append(h("div", { class: "fig-note", text: t("figureFallbackNote") }));
+      if (b.figure_caption) fig.append(h("figcaption", null, inline(b.figure_caption)));
+      return fig;
+    }
+    const previous = figureViews.get(b.block_id);
+    const state = { mode: previous && modes.indexOf(previous.mode) >= 0 ? previous.mode : modes[0] };
+    figureViews.set(b.block_id, state);
+
+    const mount = h("div", { class: "mmd-mount" });
+    const panes = {};
+    const hosts = {};
+    if (modes.indexOf("compare") >= 0) {
+      const rightCol = h("div", { class: "fig-col" }, h("div", { class: "fig-col-h", text: t("paneMermaid") }));
+      panes.compare = h("div", { class: "fig-pane fig-compare" },
+        h("div", { class: "fig-col" }, h("div", { class: "fig-col-h", text: t("paneCrop") }), figureCropButton(b, cap)),
+        rightCol);
+      hosts.compare = rightCol;
+    }
+    if (modes.indexOf("crop") >= 0) panes.crop = h("div", { class: "fig-pane fig-crop" }, figureCropButton(b, cap));
+    if (modes.indexOf("mermaid") >= 0) { panes.mermaid = h("div", { class: "fig-pane fig-mermaid" }); hosts.mermaid = panes.mermaid; }
+    if (modes.indexOf("source") >= 0) panes.source = h("div", { class: "fig-pane fig-source" }, codeBlock(b.mermaid_code, "mermaid"));
+
+    const tabs = h("div", { class: "fig-tabs", role: "tablist", "aria-label": t("viewAria") });
+    const tabEls = new Map();
+    for (const mode of modes) {
+      const btn = h("button", { type: "button", class: "fig-tab", role: "tab", "data-fig-mode": mode,
+        "aria-pressed": String(mode === state.mode), text: t(FIG_TAB_LABEL[mode]) });
+      tabEls.set(mode, btn);
+      tabs.append(btn);
+    }
+    function place(mode) {
+      const host = hosts[mode];
+      if (host) { if (mount.parentNode !== host) host.append(mount); renderFigureMermaid(b, mount, false); return; }
+      if (mount.parentNode) mount.parentNode.removeChild(mount);
+    }
+    function selectMode(mode) {
+      if (modes.indexOf(mode) < 0) return;
+      state.mode = mode;
+      tabEls.forEach((el, key) => el.setAttribute("aria-pressed", String(key === mode)));
+      for (const key of Object.keys(panes)) panes[key].hidden = key !== mode;
+      place(mode);
+    }
+    tabs.addEventListener("click", (e) => {
+      const btn = e.target.closest ? e.target.closest("[data-fig-mode]") : null;
+      if (btn) selectMode(btn.dataset.figMode);
+    });
+    mount.addEventListener("click", (e) => {
+      const svg = e.target && e.target.closest ? e.target.closest("svg") : null;
+      if (svg) openLightbox(svg, `${b.block_id} · ${t("paneMermaid")}`);
+    });
+
+    fig.append(tabs);
+    for (const mode of modes) fig.append(panes[mode]);
+    if (b.figure_caption) fig.append(h("figcaption", null, inline(b.figure_caption)));
+    mermaidRefreshers.push(() => {
+      for (const key of Object.keys(panes)) panes[key].hidden = key !== state.mode;
+      place(state.mode);
+    });
+    selectMode(state.mode);
+    return fig;
   }
 
   /* ---------- Formatting ---------- */
@@ -1201,20 +1521,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
         if (b.text) body.append(rich(b.text));
         break;
       }
-      case "figure": case "image": case "diagram": {
-        const cap = b.figure_caption || t("figure");
-        const fig = h("figure", { class: "fig" },
-          h("button", { type: "button", class: "fig-media", "data-act": "zoom-fig", title: t("enlargeFigure") }, media(b.figure_asset_src, t("figureCropUnavailable"), cap)),
-          b.figure_caption ? h("figcaption", null, inline(b.figure_caption)) : null);
-        if ((b.risk_tags || []).includes("figure_fallback"))
-          fig.append(h("div", { class: "fig-note", text: t("figureFallbackNote") }));
-        if (b.mermaid_code) {
-          const n = String(b.mermaid_code).split("\n").length;
-          fig.append(h("details", { class: "mermaid" }, h("summary", { text: t("mermaidLines", { n }) }), codeBlock(b.mermaid_code, "mermaid")));
-        }
-        body.append(fig);
-        break;
-      }
+      case "figure": case "image": case "diagram": body.append(buildFigure(b)); break;
       case "callout": case "quote": case "blockquote": case "note": {
         const txt = String(b.text || "").replace(/^\s*>\s?/gm, "");
         const warn = /注意|警告|warning|caution|danger/i.test(txt.slice(0, 24));
@@ -1234,6 +1541,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   }
   function renderBlocks() {
     const frag = document.createDocumentFragment();
+    mermaidRefreshers = [];
     for (const b of BL) {
       const el = buildBlock(b);
       blockEls.set(b.block_id, el);
@@ -1458,13 +1766,84 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   }
 
   /* =================== LIGHTBOX =================== */
+  /*__VS_LIGHTBOX_CLONE_BEGIN__*/
+  let lbSvgSeq = 0;
+  function escapeRegExp(text) {
+    return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  /* Build a text rewriter that remaps `#oldId` and `url(#oldId)` to the
+     freshly-prefixed ids of a lightbox clone (Mermaid scopes <style> and
+     <defs>/<marker> refs by id, so zoomed SVGs need their whole id graph). */
+  function buildIdRemapper(idMap) {
+    if (!idMap.size) return (text) => String(text);
+    const oldIds = Array.from(idMap.keys()).sort((a, b) => b.length - a.length);
+    const pattern = oldIds.map(escapeRegExp).join("|");
+    const urlRe = new RegExp("url\\(\\s*(['\"]?)#(" + pattern + ")\\1\\s*\\)", "g");
+    const refRe = new RegExp("#(" + pattern + ")(?![A-Za-z0-9_-])", "g");
+    return (text) => String(text)
+      .replace(urlRe, (_m, _q, oldId) => "url(#" + idMap.get(oldId) + ")")
+      .replace(refRe, (_m, oldId) => "#" + idMap.get(oldId));
+  }
+  /* Clone an SVG for the lightbox and remap every id it owns, so the zoomed
+     copy neither collides with the live document nor loses its own styles. */
+  function cloneSvgForLightbox(svgEl) {
+    const clone = svgEl.cloneNode(true);
+    const prefix = "lb-" + (++lbSvgSeq) + "-";
+    const idMap = new Map();
+    const withIds = [];
+    const consider = (el) => {
+      const oldId = el.getAttribute ? el.getAttribute("id") : null;
+      if (!oldId) return;
+      withIds.push([el, oldId]);
+      idMap.set(oldId, prefix + oldId);
+    };
+    consider(clone);
+    if (clone.querySelectorAll) for (const el of clone.querySelectorAll("[id]")) consider(el);
+    for (const [el, oldId] of withIds) el.setAttribute("id", idMap.get(oldId));
+    if (!idMap.size) return clone;
+
+    const remap = buildIdRemapper(idMap);
+    const rewriteAttrs = (el) => {
+      if (!el.attributes) return;
+      for (const attr of Array.from(el.attributes)) {
+        const localName = String(attr.localName || attr.name || "").toLowerCase();
+        if (localName === "id") continue;
+        const value = String(attr.value == null ? "" : attr.value);
+        if (localName === "href") {
+          /* Internal refs only; anything already absolute is left untouched. */
+          if (value.charAt(0) === "#" && idMap.has(value.slice(1))) attr.value = "#" + idMap.get(value.slice(1));
+          continue;
+        }
+        const next = remap(value);
+        if (next !== value) attr.value = next;
+      }
+    };
+    rewriteAttrs(clone);
+    if (clone.querySelectorAll) for (const el of clone.querySelectorAll("*")) rewriteAttrs(el);
+
+    const styles = [];
+    if (String(clone.localName || "").toLowerCase() === "style") styles.push(clone);
+    if (clone.querySelectorAll) for (const el of clone.querySelectorAll("style")) styles.push(el);
+    for (const el of styles) {
+      const text = String(el.textContent == null ? "" : el.textContent);
+      const next = remap(text);
+      if (next !== text) el.textContent = next;
+    }
+    return clone;
+  }
+  /*__VS_LIGHTBOX_CLONE_END__*/
   function openLightbox(node, title) {
     const lb = $("#lightbox");
-    const clone = node.cloneNode(true);
-    clone.removeAttribute("id"); clone.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+    const isSvg = String(node.localName || "").toLowerCase() === "svg";
+    const clone = isSvg ? cloneSvgForLightbox(node) : node.cloneNode(true);
+    if (!isSvg) {
+      clone.removeAttribute("id"); clone.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+    }
     clone.removeAttribute("tabindex"); clone.removeAttribute("role"); clone.removeAttribute("data-act");
     clone.querySelectorAll("img").forEach((img) => img.addEventListener("error", () => img.replaceWith(placeholder(img.alt || t("imageUnavailable"))), { once: true }));
-    $("#lbBody").replaceChildren(clone);
+    const body = $("#lbBody");
+    body.classList.toggle("lb-svg", isSvg);
+    body.replaceChildren(clone);
     $("#lbTitle").textContent = title;
     if (typeof lb.showModal === "function") lb.showModal(); else lb.setAttribute("open", "");
   }
@@ -1525,6 +1904,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
     root.setAttribute("data-theme", next);
     try { localStorage.setItem("vs_theme", next); } catch {}
+    refreshMermaid();
   }
   function bind() {
     $("#filters").addEventListener("click", (e) => { const b = e.target.closest("[data-filter]"); if (b) setFilter(b.dataset.filter); });
@@ -1587,6 +1967,12 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     stage.addEventListener("click", zoomStage);
     stage.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); zoomStage(); } });
     $("#lbClose").addEventListener("click", closeLightbox);
+    $("#lightbox").addEventListener("close", () => {
+      /* Clear the mounted clone so the next open switches cleanly between media kinds. */
+      const body = $("#lbBody");
+      body.replaceChildren();
+      body.classList.remove("lb-svg");
+    });
     $("#lightbox").addEventListener("click", (e) => { if (e.target === e.currentTarget) closeLightbox(); });
 
     /* Resizable split (persisted) */
@@ -1631,6 +2017,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   }
 
   /* =================== BOOT =================== */
+  initMermaid();
   renderChrome();
   renderTop();
   renderFilters();

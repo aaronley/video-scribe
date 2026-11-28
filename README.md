@@ -50,6 +50,8 @@ uv run video-scribe report --work-dir work/<job_id> --embed-keyframes --json
 
 `video-scribe report` 直接读取工作目录中的 `merged_document.json`、关键帧与 `stitch_decisions.json`，输出 `inspection_report.html`（默认附带 `report_thumbs/` JPEG 缩略图与 `assets/` 图片副本）。报告支持左右联动抽检、跨批次接缝定位、风险标签过滤、键盘快捷键（`J`/`K` 跳转、`V` 校验、`F` 标记、`R` ROI 叠加）以及基于 `localStorage` 的验收进度导出；`--lang zh|en`（默认 `zh`）指定报告界面初始语言，页面右上角的 `中 / EN` 按钮可即时切换（选择会记忆在浏览器本地）；`--embed-keyframes` 会把关键帧与图表内联为 base64，生成单个完全自包含的 HTML 文件，`--json` 仅向 stdout 输出纯 JSON 摘要。
 
+图表块支持 **100% 离线 Mermaid 渲染 + 原图裁剪旁路对照**：内置 MIT `mermaid@11.17.2` 运行时随报告复制到 `report_vendor/mermaid.min.js`（不内联进 HTML，`--embed-keyframes` 下同样保持外置），图表卡片提供 `并排对照 / 原图 / Mermaid / 源码` 四档视图（缺裁剪图时自动降级为 `Mermaid / 源码` 两档），渲染出的 SVG 经 `DOMParser` 白名单净化后挂载（严格禁用 `innerHTML`，剔除脚本类节点与 `on*`/`javascript:` 属性），点击可放大；切换明暗主题会自动重绘全部图表，运行库缺失时页面优雅降级为琥珀色提示并保留原图与源码。
+
 ### 3. 离线两段式（零 VLM 扫描 + 外部批次导入）
 
 ```powershell

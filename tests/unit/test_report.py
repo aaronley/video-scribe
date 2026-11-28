@@ -79,6 +79,7 @@ def _block(
     frames: tuple[str, ...] = (),
     confidence: float = 1.0,
     figure_asset_path: str | None = None,
+    mermaid_code: str | None = None,
 ) -> DocumentBlock:
     return DocumentBlock(
         block_id=block_id,
@@ -86,6 +87,7 @@ def _block(
         text=text,
         confidence=confidence,
         figure_asset_path=figure_asset_path,
+        mermaid_code=mermaid_code,
         provenance=ProvenanceRef(
             frame_ids=list(frames),
             timestamp_start=0.0,
@@ -418,6 +420,102 @@ def test_export_inspection_report_tolerates_missing_keyframes(tmp_path: Path) ->
     assert srcs[0] is not None
     assert srcs[1] is None
     assert srcs[2] is None
+
+
+# --------------------------------------------------------------- mermaid
+
+MERMAID_SNIPPET = "graph TD;\n  A[Start] --> B[Done];"
+
+
+def test_export_inspection_report_bundles_mermaid_sidecar(tmp_path: Path) -> None:
+    assets = tmp_path / "assets"
+    _write_image(assets / "fig.png", (40, 20))
+    doc = _document()
+    doc.blocks[3].figure_asset_path = str(assets / "fig.png")
+    doc.blocks[3].mermaid_code = MERMAID_SNIPPET
+
+    artifact = export_inspection_report(
+        doc, tmp_path / "output", source_assets_dir=assets
+    )
+
+    vendor = tmp_path / "output" / "report_vendor" / "mermaid.min.js"
+    assert vendor.is_file()
+    assert vendor.stat().st_size > 1024
+    assert artifact.mermaid_script_path == vendor
+    assert artifact.warnings == []
+
+    html = artifact.path.read_text(encoding="utf-8")
+    assert '<script src="report_vendor/mermaid.min.js"></script>' in html
+    assert "<!--__MERMAID_SCRIPT_TAG__-->" not in html
+    assert "innerHTML" not in html
+
+
+def test_mermaid_runtime_containment_is_verified_before_any_copy() -> None:
+    """P2-1: the destination must be verified before bytes are written."""
+    import inspect
+
+    import video_scribe.export.report as report_module
+
+    source = inspect.getsource(report_module._prepare_mermaid_runtime)
+    checked = source.index("is_relative_to")
+    copied = source.index("shutil.copyfile")
+    assert checked < copied
+    # The rejection path bails out instead of falling through to the copy.
+    assert "Rejected Mermaid runtime destination" in source
+
+
+def test_export_inspection_report_skips_mermaid_without_diagram_codes(
+    tmp_path: Path,
+) -> None:
+    artifact = export_inspection_report(_document(), tmp_path / "output")
+    assert artifact.mermaid_script_path is None
+    assert not (tmp_path / "output" / "report_vendor").exists()
+    html = artifact.path.read_text(encoding="utf-8")
+    assert "report_vendor/mermaid.min.js" not in html
+    assert "<!--__MERMAID_SCRIPT_TAG__-->" not in html
+
+
+def test_export_inspection_report_treats_blank_mermaid_as_absent(
+    tmp_path: Path,
+) -> None:
+    doc = _document()
+    doc.blocks[3].mermaid_code = "   \n "
+    artifact = export_inspection_report(doc, tmp_path / "output")
+    assert artifact.mermaid_script_path is None
+    assert not (tmp_path / "output" / "report_vendor").exists()
+    assert "report_vendor/mermaid.min.js" not in artifact.path.read_text("utf-8")
+
+
+def test_export_inspection_report_can_disable_mermaid(tmp_path: Path) -> None:
+    doc = _document()
+    doc.blocks[3].mermaid_code = MERMAID_SNIPPET
+    artifact = export_inspection_report(
+        doc, tmp_path / "output", render_mermaid=False
+    )
+    assert artifact.mermaid_script_path is None
+    assert not (tmp_path / "output" / "report_vendor").exists()
+    html = artifact.path.read_text(encoding="utf-8")
+    assert "report_vendor/mermaid.min.js" not in html
+    assert "<!--__MERMAID_SCRIPT_TAG__-->" not in html
+
+
+def test_export_inspection_report_keeps_mermaid_as_sidecar_when_embedded(
+    tmp_path: Path,
+) -> None:
+    doc = _document()
+    doc.blocks[3].mermaid_code = MERMAID_SNIPPET
+
+    artifact = export_inspection_report(
+        doc, tmp_path / "output", embed_keyframes=True
+    )
+
+    vendor = tmp_path / "output" / "report_vendor" / "mermaid.min.js"
+    assert vendor.is_file()
+    assert artifact.mermaid_script_path == vendor
+    html = artifact.path.read_text(encoding="utf-8")
+    assert '<script src="report_vendor/mermaid.min.js"></script>' in html
+    # The 3.5 MB runtime is never inlined into the HTML payload.
+    assert len(html) < 1_000_000
 
 
 # --------------------------------------------------------------- locale

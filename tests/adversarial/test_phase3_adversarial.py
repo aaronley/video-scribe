@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import time
+from html import unescape
 from pathlib import Path
 
 import pytest
@@ -281,11 +283,97 @@ def test_scale_500_blocks_60_keyframes_under_three_seconds(tmp_path: Path) -> No
 
 def test_report_has_no_external_script_or_link_urls(tmp_path: Path) -> None:
     doc = _hostile_document()
-    _, html = _export(tmp_path, doc, [_keyframe(0, tmp_path / "kf_00000.png", 0.0)])
-    assert not re.search(r"<script\b[^>]*\bsrc\s*=", html, re.IGNORECASE)
+    artifact, html = _export(tmp_path, doc, [_keyframe(0, tmp_path / "kf_00000.png", 0.0)])
+
+    # Only the bundled offline Mermaid sidecar may carry a src attribute.
+    sources = re.findall(
+        r"<script\b[^>]*\bsrc\s*=\s*['\"]([^'\"]+)['\"]", html, re.IGNORECASE
+    )
+    assert sources == ["report_vendor/mermaid.min.js"]
+    assert (tmp_path / "output" / "report_vendor" / "mermaid.min.js").is_file()
+    assert not re.search(
+        r"<script\b[^>]*\bsrc\s*=\s*['\"]https?://", html, re.IGNORECASE
+    )
     assert not re.search(r"<link\b[^>]*\bhref\s*=", html, re.IGNORECASE)
     assert not re.search(r"(?:src|href)\s*=\s*['\"]https?://", html, re.IGNORECASE)
     assert "@import" not in html
+    assert artifact.mermaid_script_path is not None
+
+
+def test_mermaid_enabled_report_stays_offline_and_string_free(tmp_path: Path) -> None:
+    doc = _hostile_document()
+    _, html = _export(tmp_path, doc, [_keyframe(0, tmp_path / "kf_00000.png", 0.0)])
+
+    # The diagram figure forces the Mermaid runtime to be bundled...
+    assert "report_vendor/mermaid.min.js" in html
+    # ...yet the runtime itself never uses raw HTML-string APIs or dynamic code.
+    assert "innerHTML" not in html
+    assert "insertAdjacentHTML" not in html
+    assert "outerHTML" not in html
+    assert "eval" not in html
+    assert not re.search(
+        r"<script\b[^>]*\bsrc\s*=\s*['\"]https?://", html, re.IGNORECASE
+    )
+
+
+def test_mermaid_renderer_is_sanitized_and_strict(tmp_path: Path) -> None:
+    doc = _hostile_document()
+    _, html = _export(tmp_path, doc, [_keyframe(0, tmp_path / "kf_00000.png", 0.0)])
+
+    # Sanitizer contract: DOMParser validation, dangerous-tag removal, attribute scrub.
+    assert "function mountSanitizedSvg(container, svgMarkup)" in html
+    assert 'new DOMParser().parseFromString(svgMarkup, "image/svg+xml")' in html
+    assert 'parsed.querySelector("parsererror")' in html
+    assert 'container.replaceChildren(imported)' in html
+    for tag in ("script", "foreignobject", "iframe", "object", "embed", "link", "meta", "base"):
+        assert f'"{tag}"' in html, tag
+    assert 'attrName.startsWith("on")' in html
+    for scheme in ("javascript:", "vbscript:", "data:text/html"):
+        assert scheme in html
+    assert 'xlink:href' in html
+
+    # Mermaid configuration: strict security, no raw HTML labels, theme-aware.
+    assert 'securityLevel: "strict"' in html
+    assert "htmlLabels: false" in html
+    assert "flowchart: { htmlLabels: false, useMaxWidth: true }" in html
+    assert "sequence: { useMaxWidth: true }" in html
+    assert 'mermaidThemeName()' in html
+    assert 'mermaidEpoch += 1' in html
+
+    # Figure views are fully bilingual and default to side-by-side compare.
+    assert 'viewCompare: "并排对照"' in html
+    assert 'viewCompare: "Compare"' in html
+    assert 'paneCrop: "原图裁剪"' in html
+    assert 'paneMermaid: "Mermaid 渲染图"' in html
+    assert 'mermaidOffline: "Mermaid 离线渲染不可用，已保留原图与源码"' in html
+    assert (
+        'mermaidOffline: "Mermaid offline render unavailable — crop & source retained"'
+        in html
+    )
+
+
+def test_missing_mermaid_vendor_degrades_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import video_scribe.export.report as report_module
+
+    missing = tmp_path / "vendor_absent" / "mermaid.min.js"
+    monkeypatch.setattr(report_module, "_MERMAID_VENDOR_PATH", missing)
+
+    artifact, html = _export(
+        tmp_path, _hostile_document(), [_keyframe(0, tmp_path / "kf_00000.png", 0.0)]
+    )
+
+    assert artifact.mermaid_script_path is None
+    assert not (tmp_path / "output" / "report_vendor").exists()
+    assert "report_vendor/mermaid.min.js" not in html
+    assert "<!--__MERMAID_SCRIPT_TAG__-->" not in html
+    assert any("Mermaid runtime not bundled" in warning for warning in artifact.warnings)
+    # The report still renders and keeps the crop/source fallback.
+    assert artifact.path.is_file()
+    _, payload = _payload_from(html)
+    figure = next(block for block in payload["blocks"] if block["block_id"] == "b_figure")
+    assert figure["mermaid_code"] == XSS_PAYLOADS[3]
 
 
 # --------------------------------------------------------- P0-1 path traversal
@@ -570,3 +658,317 @@ def test_question_mark_filenames_are_percent_encoded_in_payload(
     _, payload = _payload_from(artifact.path.read_text(encoding="utf-8"))
     assert payload["keyframes"][0]["thumb_src"] == "report_thumbs/kf%3F000.jpg"
     assert payload["blocks"][0]["figure_asset_src"] == "assets/fig%3F1.png"
+
+
+# -------------------------------- P1-1/P1-2 marker-delimited runtime blocks
+
+_SVG_SANITIZER_BEGIN = "/*__VS_SVG_SANITIZER_BEGIN__*/"
+_SVG_SANITIZER_END = "/*__VS_SVG_SANITIZER_END__*/"
+_LIGHTBOX_CLONE_BEGIN = "/*__VS_LIGHTBOX_CLONE_BEGIN__*/"
+_LIGHTBOX_CLONE_END = "/*__VS_LIGHTBOX_CLONE_END__*/"
+
+
+def _marker_slice(text: str, begin: str, end: str) -> str:
+    start = text.index(begin) + len(begin)
+    stop = text.index(end, start)
+    return text[start:stop]
+
+
+def _mermaid_report_html(tmp_path: Path) -> str:
+    _, html = _export(tmp_path, _hostile_document(), [_keyframe(0, tmp_path / "kf_00000.png", 0.0)])
+    return html
+
+
+def test_svg_sanitizer_hardening_contract(tmp_path: Path) -> None:
+    html = _mermaid_report_html(tmp_path)
+    sanitizer = _marker_slice(html, _SVG_SANITIZER_BEGIN, _SVG_SANITIZER_END)
+
+    # SMIL animation elements can rewrite attributes after the scrub, so they
+    # are removed together with the classic script/remote-content carriers.
+    assert (
+        'const MM_DANGEROUS = ["script", "foreignobject", "iframe", "object", "embed", '
+        '"link", "meta", "base", "animate", "set", "animatemotion", "animatetransform"];'
+        in sanitizer
+    )
+    # data: is blocked wholesale, not just data:text/html.
+    assert 'const MM_BAD_URL = ["javascript:", "vbscript:", "data:"];' in sanitizer
+    assert "const MM_CTRL = /[\\u0000-\\u0020\\u007f]+/g;" in sanitizer
+
+    # Scheme checks normalize away ASCII control chars/whitespace first, so
+    # `java&#x09;script:` and ` DATA:` cannot smuggle a scheme past the scrub.
+    assert (
+        'return String(value == null ? "" : value).replace(MM_CTRL, "").toLowerCase();'
+        in sanitizer
+    )
+
+    # Attributes are matched by localName, which also catches xlink:href/ns0:href.
+    assert 'if (localName.startsWith("on") || attrName.startsWith("on"))' in sanitizer
+    assert 'if (localName === "href" || localName === "src") {' in sanitizer
+    assert 'if (tag === "use") {' in sanitizer
+    assert 'if (raw.charAt(0) !== "#") removeSvgAttribute(node, attr);' in sanitizer
+    assert 'if (urlSchemeUnsafe(raw)) removeSvgAttribute(node, attr);' in sanitizer
+
+    # CSS that can fetch remote resources or run legacy script is neutralized,
+    # while Mermaid's own url(#marker) fragments survive.
+    assert 'text = text.replace(/@\\s*import[^;]*;?/gi, "");' in sanitizer
+    assert 'text = text.replace(/expression\\s*\\([^)]*\\)/gi, "");' in sanitizer
+    assert "-moz-binding\\s*:[^;]*;?" in sanitizer
+    assert 'normalizeUrl(target).charAt(0) === "#" ? match : "none"' in sanitizer
+    assert '"@import"' not in sanitizer
+
+    # <style> bodies and inline style attributes both go through the CSS scrub.
+    assert "function sanitizeSvgStyleElements(root)" in sanitizer
+    assert "sanitizeSvgStyleElements(svgRoot);" in sanitizer
+    assert "const cleaned = sanitizeCssText(attr.value);" in sanitizer
+
+    # Still a DOM-only mount: no HTML-string sinks, no dynamic code.
+    for banned in ("innerHTML", "insertAdjacentHTML", "outerHTML", "eval", "document.write"):
+        assert banned not in sanitizer, banned
+
+
+def test_lightbox_clone_remaps_own_id_graph(tmp_path: Path) -> None:
+    html = _mermaid_report_html(tmp_path)
+    clone_src = _marker_slice(html, _LIGHTBOX_CLONE_BEGIN, _LIGHTBOX_CLONE_END)
+
+    assert "function cloneSvgForLightbox(svgEl)" in clone_src
+    assert "let lbSvgSeq = 0;" in clone_src
+    assert 'const prefix = "lb-" + (++lbSvgSeq) + "-";' in clone_src
+    assert "function buildIdRemapper(idMap)" in clone_src
+    assert "idMap.set(oldId, prefix + oldId);" in clone_src
+    assert 'el.setAttribute("id", idMap.get(oldId));' in clone_src
+    # Two passes: url(#id) first, then bare #id selectors/fragments.
+    assert r'const urlRe = new RegExp("url\\(' in clone_src
+    assert 'const refRe = new RegExp("#' in clone_src
+    assert clone_src.index("const urlRe") < clone_src.index("const refRe")
+    assert 'value.charAt(0) === "#" && idMap.has(value.slice(1))' in clone_src
+    assert "const next = remap(text);" in clone_src
+
+    # The lightbox decides by the node itself; a container that merely holds an
+    # <svg> (e.g. #stageFrame ROI markup) must not inherit the zoom styles.
+    assert 'const isSvg = String(node.localName || "").toLowerCase() === "svg";' in html
+    assert 'body.classList.toggle("lb-svg", isSvg);' in html
+    assert 'querySelector("svg")' not in html
+
+    # Render ids are monotonic, not derived from block order.
+    assert "let mermaidRenderSeq = 0;" in html
+    assert 'const renderId = "vs-mmd-" + mermaidEpoch + "-" + (++mermaidRenderSeq);' in html
+    assert "String(b.order" not in html
+
+
+# ------------------------- P1-1/P1-2 real DOM verification (headless Chromium)
+
+_HEADLESS_BROWSERS = (
+    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+    Path("/usr/bin/chromium"),
+    Path("/usr/bin/chromium-browser"),
+    Path("/usr/bin/google-chrome"),
+    Path("/usr/bin/microsoft-edge"),
+)
+
+
+def _headless_browser() -> Path | None:
+    for candidate in _HEADLESS_BROWSERS:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+_SVG_HOSTILE_MARKUP = """<svg xmlns="http://www.w3.org/2000/svg"
+  xmlns:ns0="http://www.w3.org/1999/xlink" id="vs-mmd-1-1" width="120" height="80">
+<style>
+#vs-mmd-1-1 .node > rect { fill: #eeeeee; }
+@import url("https://evil.example/x.css");
+.x { background: url(https://evil.example/y.png); }
+.edge { marker-end: url(#arrow); }
+.quoted { stroke: url("#arrow"); }
+</style>
+<defs>
+  <marker id="arrow" markerWidth="10" markerHeight="10"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <clipPath id="cp"><rect width="6" height="6"/></clipPath>
+</defs>
+<script>window.__pwned = 1;</script>
+<foreignObject><div xmlns="http://www.w3.org/1999/xhtml">boom</div></foreignObject>
+<animate attributeName="x" to="10" dur="1s"/>
+<set attributeName="fill" to="red"/>
+<rect id="r1" class="node edge" onclick="window.__pwned = 2"
+  style="marker-end: url(#arrow)" clip-path="url(#cp)" marker-end="url(#arrow)"
+  width="10" height="10"/>
+<a href="java&#x09;script:alert(1)"><text x="1" y="9">bad</text></a>
+<image ns0:href="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" x="0" y="0" width="4" height="4"/>
+<use href="https://evil.example/x.svg#q"/>
+<use href="#r1" x="30" y="0"/>
+</svg>"""
+
+_DOM_CHECKS_JS = r"""
+(() => {
+  "use strict";
+  const results = [];
+  function check(name, cond, detail) {
+    results.push({ name: name, ok: !!cond, detail: detail == null ? "" : String(detail) });
+  }
+  const HOSTILE = __HOSTILE__;
+
+  /* ---- mountSanitizedSvg ---- */
+  const host = document.createElement("div");
+  const mounted = mountSanitizedSvg(host, HOSTILE);
+  const svg = host.querySelector("svg");
+  check("mounts a valid svg", mounted && !!svg);
+  check("strips <script>", !host.querySelector("script"));
+  check("strips <foreignObject>", !host.querySelector("foreignObject"));
+  check("strips <animate>", !host.querySelector("animate"));
+  check("strips <set>", !host.querySelector("set"));
+  check("strips on* handlers", !host.querySelector("[onclick]"));
+
+  const anchor = host.querySelector("a");
+  check("strips control-char javascript: href", anchor != null && !anchor.hasAttribute("href"));
+
+  const image = host.querySelector("image");
+  check("strips namespaced data: href", image != null && !image.hasAttribute("href")
+    && !image.hasAttributeNS("http://www.w3.org/1999/xlink", "href"));
+
+  const uses = Array.from(host.querySelectorAll("use"));
+  check("strips external <use href>", uses.length === 2 && uses[0].getAttribute("href") === null);
+  check("keeps same-document <use href='#r1'>",
+    uses.length === 2 && uses[1].getAttribute("href") === "#r1");
+
+  const styleText = String((host.querySelector("style") || {}).textContent || "");
+  check("keeps mermaid style rules", styleText.indexOf("#vs-mmd-1-1 .node > rect") >= 0);
+  check("strips @import", styleText.toLowerCase().indexOf("@import") < 0);
+  check("strips external css url()", styleText.indexOf("evil.example") < 0);
+  check("keeps url(#arrow) in css", styleText.indexOf("url(#arrow)") >= 0);
+
+  const rect = host.querySelector("#r1");
+  check("keeps marker-end url(#arrow)",
+    rect != null && rect.getAttribute("marker-end") === "url(#arrow)");
+  check("keeps clip-path url(#cp)",
+    rect != null && rect.getAttribute("clip-path") === "url(#cp)");
+  check("keeps inline style url(#arrow)",
+    rect != null && String(rect.getAttribute("style") || "").indexOf("url(#arrow)") >= 0);
+  check("keeps defs/marker", host.querySelector("marker#arrow") != null
+    && host.querySelector("clipPath#cp") != null);
+
+  /* ---- cloneSvgForLightbox ---- */
+  const cloneA = cloneSvgForLightbox(svg);
+  const idA = String(cloneA.getAttribute("id") || "");
+  check("clone id prefixed", /^lb-\d+-vs-mmd-1-1$/.test(idA), idA);
+  check("original ids untouched",
+    svg.getAttribute("id") === "vs-mmd-1-1" && svg.querySelector("#arrow") != null);
+
+  const cloneStyle = String((cloneA.querySelector("style") || {}).textContent || "");
+  check("clone style remapped to new id", cloneStyle.indexOf("#" + idA + " ") >= 0);
+  check("clone style has no stale #vs-mmd-1-1", cloneStyle.indexOf("#vs-mmd-1-1") < 0);
+  check("clone style remaps css url(#arrow)", cloneStyle.indexOf("url(#lb-") >= 0);
+
+  const cloneMarkerId = String(cloneA.querySelector("marker").getAttribute("id") || "");
+  const cloneRect = cloneA.querySelector("[id$='-r1']");
+  check("clone marker id prefixed", /^lb-\d+-arrow$/.test(cloneMarkerId), cloneMarkerId);
+  check("clone marker-end remapped", cloneRect != null
+    && cloneRect.getAttribute("marker-end") === "url(#" + cloneMarkerId + ")");
+  check("clone clip-path remapped", cloneRect != null
+    && cloneRect.getAttribute("clip-path")
+      === "url(#" + String(cloneA.querySelector("clipPath").getAttribute("id")) + ")");
+  const cloneUse = Array.from(cloneA.querySelectorAll("use"))
+    .filter((u) => u.getAttribute("href"))[0];
+  check("clone href fragment remapped", cloneUse != null
+    && /^#lb-\d+-r1$/.test(String(cloneUse.getAttribute("href"))));
+
+  const cloneB = cloneSvgForLightbox(svg);
+  check("clone ids stay unique", cloneB.getAttribute("id") !== idA);
+
+  /* ---- mount guards ---- */
+  const guard = document.createElement("div");
+  check("rejects non-svg markup", mountSanitizedSvg(guard, "<div>hi</div>") === false);
+  check("rejects broken markup", mountSanitizedSvg(guard, "<svg><g></svg>") === false);
+  check("rejects empty markup", mountSanitizedSvg(guard, "   ") === false);
+  check("no script executed", window.__pwned === undefined);
+
+  const out = document.createElement("pre");
+  out.id = "vs-results";
+  out.textContent = JSON.stringify(results);
+  document.body.appendChild(out);
+  document.title = results.every((r) => r.ok) ? "PASS" : "FAIL";
+})();
+"""
+
+_REQUIRED_DOM_CHECKS = (
+    "strips <script>",
+    "strips <foreignObject>",
+    "strips <animate>",
+    "strips <set>",
+    "strips control-char javascript: href",
+    "strips namespaced data: href",
+    "strips external <use href>",
+    "keeps same-document <use href='#r1'>",
+    "strips @import",
+    "strips external css url()",
+    "keeps url(#arrow) in css",
+    "keeps marker-end url(#arrow)",
+    "clone id prefixed",
+    "clone style remapped to new id",
+    "clone style remaps css url(#arrow)",
+    "clone marker-end remapped",
+    "clone href fragment remapped",
+)
+
+
+def _dom_harness(sanitizer_script: str) -> str:
+    hostile = json.dumps(_SVG_HOSTILE_MARKUP).replace("<", "\\u003c")
+    checks = _DOM_CHECKS_JS.replace("__HOSTILE__", hostile)
+    return (
+        '<!DOCTYPE html><html><head><meta charset="utf-8">'
+        "<title>booting</title></head><body>"
+        f"<script>{sanitizer_script}</script>"
+        f"<script>{checks}</script>"
+        "</body></html>"
+    )
+
+
+@pytest.mark.skipif(
+    _headless_browser() is None, reason="no headless Chromium/Edge available"
+)
+def test_svg_sanitizer_and_lightbox_clone_in_real_dom(tmp_path: Path) -> None:
+    browser = _headless_browser()
+    assert browser is not None
+
+    html = _mermaid_report_html(tmp_path)
+    runtime = "\n".join(
+        (
+            _marker_slice(html, _SVG_SANITIZER_BEGIN, _SVG_SANITIZER_END),
+            _marker_slice(html, _LIGHTBOX_CLONE_BEGIN, _LIGHTBOX_CLONE_END),
+        )
+    )
+    harness = tmp_path / "dom_harness.html"
+    harness.write_text(_dom_harness(runtime), encoding="utf-8")
+
+    completed = subprocess.run(
+        [
+            str(browser),
+            "--headless",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--no-first-run",
+            "--no-default-browser-check",
+            f"--user-data-dir={tmp_path / 'browser_profile'}",
+            "--virtual-time-budget=5000",
+            "--dump-dom",
+            harness.resolve().as_uri(),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+
+    dump = completed.stdout or ""
+    match = re.search(r'<pre id="vs-results">(.*?)</pre>', dump, re.DOTALL)
+    assert match is not None, (completed.stderr or "")[-2000:] or dump[-2000:]
+
+    results = json.loads(unescape(match.group(1)))
+    failures = [entry for entry in results if not entry["ok"]]
+    assert not failures, failures
+    check_names = {entry["name"] for entry in results}
+    missing = [name for name in _REQUIRED_DOM_CHECKS if name not in check_names]
+    assert not missing, missing

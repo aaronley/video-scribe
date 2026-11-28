@@ -12,6 +12,7 @@ import base64
 import io
 import json
 import os
+import shutil
 import statistics
 import time
 from collections import Counter
@@ -29,8 +30,13 @@ from video_scribe.schemas.pipeline import JobManifest, StitchDecision, StitchDec
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
 
 _TEMPLATE_PATH = Path(__file__).with_name("templates") / "inspection_report.html"
+_MERMAID_VENDOR_PATH = Path(__file__).with_name("templates") / "vendor" / "mermaid.min.js"
 _DATA_TAG = '<script id="vs-report-data" type="application/json">/*__REPORT_DATA_JSON__*/</script>'
 _DATA_TAG_PREFIX = '<script id="vs-report-data" type="application/json">'
+_MERMAID_TAG = "<!--__MERMAID_SCRIPT_TAG__-->"
+_MERMAID_SCRIPT_HTML = '<script src="report_vendor/mermaid.min.js"></script>'
+_MERMAID_VENDOR_DIRNAME = "report_vendor"
+_MERMAID_VENDOR_FILENAME = "mermaid.min.js"
 
 #: UI locales supported by the offline inspection report.
 SUPPORTED_REPORT_LOCALES: tuple[str, ...] = ("zh", "en")
@@ -139,6 +145,7 @@ class ReportArtifact:
     thumbs_dir: Path | None = None
     embedded_keyframes: bool = False
     warnings: list[str] = field(default_factory=list)
+    mermaid_script_path: Path | None = None
 
 
 def format_timestamp_label(seconds: float) -> str:
@@ -602,14 +609,64 @@ def _atomic_write_text(path: Path, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _render_html(payload: Mapping[str, Any]) -> str:
+def _prepare_mermaid_runtime(
+    doc: MergedDocument,
+    output_dir: Path,
+    *,
+    render_mermaid: bool,
+    warnings: list[str],
+) -> tuple[Path | None, str]:
+    """Copy the bundled Mermaid runtime beside the report when it is needed.
+
+    Returns ``(sidecar_path, script_html)``; both degrade to ``(None, "")`` so
+    the report still renders (with an amber in-page notice) when Mermaid is
+    disabled, unused, or missing from the installation.
+    """
+    needs_mermaid = render_mermaid and any(
+        (block.mermaid_code or "").strip() for block in doc.blocks
+    )
+    if not needs_mermaid:
+        return None, ""
+    if not _MERMAID_VENDOR_PATH.is_file():
+        warnings.append(
+            "Mermaid runtime not bundled at "
+            f"{_MERMAID_VENDOR_PATH}; offline Mermaid rendering disabled "
+            "(crop and source are still shown)"
+        )
+        return None, ""
+    vendor_dir = Path(output_dir) / _MERMAID_VENDOR_DIRNAME
+    vendor_dest = vendor_dir / _MERMAID_VENDOR_FILENAME
+    try:
+        vendor_dir.mkdir(parents=True, exist_ok=True)
+        # Containment is verified *before* any bytes are written: a destination
+        # that resolves outside ``vendor_dir`` must never be created.
+        if not vendor_dest.resolve().is_relative_to(vendor_dir.resolve()):
+            warnings.append(
+                f"Rejected Mermaid runtime destination: {vendor_dest}"
+            )
+            return None, ""
+        same_file = vendor_dest.resolve() == _MERMAID_VENDOR_PATH.resolve()
+        if not same_file:
+            shutil.copyfile(_MERMAID_VENDOR_PATH, vendor_dest)
+    except OSError as exc:
+        warnings.append(f"Could not copy the Mermaid runtime: {exc}")
+        return None, ""
+    return vendor_dest, _MERMAID_SCRIPT_HTML
+
+
+def _render_html(payload: Mapping[str, Any], *, mermaid_tag: str = "") -> str:
     template = _TEMPLATE_PATH.read_text(encoding="utf-8")
     if template.count(_DATA_TAG) != 1:
         raise RuntimeError(
             "inspection report template is missing its unique data injection hook"
         )
+    if template.count(_MERMAID_TAG) != 1:
+        raise RuntimeError(
+            "inspection report template is missing its unique Mermaid script hook"
+        )
     lang = "zh-CN" if payload.get("locale") == "zh" else "en"
     template = template.replace('<html lang="en">', f'<html lang="{lang}">', 1)
+    template = template.replace(_MERMAID_TAG, mermaid_tag, 1)
     json_text = _safe_json_for_script(payload)
     return template.replace(
         _DATA_TAG,
@@ -631,6 +688,7 @@ def export_inspection_report(
     thumb_quality: int = 78,
     report_filename: str = "inspection_report.html",
     locale: str = "zh",
+    render_mermaid: bool = True,
 ) -> ReportArtifact:
     """Render ``inspection_report.html`` plus lightweight JPEG thumbnails (or data URIs)."""
     output = Path(output_dir)
@@ -665,6 +723,12 @@ def export_inspection_report(
         source_assets_dir=source_assets_dir,
         warnings=warnings,
     )
+    mermaid_script_path, mermaid_html = _prepare_mermaid_runtime(
+        doc,
+        output,
+        render_mermaid=render_mermaid,
+        warnings=warnings,
+    )
 
     payload = build_report_payload(
         doc,
@@ -679,7 +743,7 @@ def export_inspection_report(
         payload["warnings"] = list(payload["warnings"]) + warnings
         payload["stats"]["warning_count"] = len(payload["warnings"])
 
-    html = _render_html(payload)
+    html = _render_html(payload, mermaid_tag=mermaid_html)
     _atomic_write_text(report_path, html)
 
     return ReportArtifact(
@@ -692,6 +756,7 @@ def export_inspection_report(
         thumbs_dir=thumbs_dir,
         embedded_keyframes=embed_keyframes,
         warnings=warnings,
+        mermaid_script_path=mermaid_script_path,
     )
 
 
