@@ -14,6 +14,7 @@ from rich.console import Console
 from rich.table import Table
 
 from video_scribe import __version__
+from video_scribe.batch import BatchCollectionResult
 from video_scribe.config import PROVIDER_NAMES, AppConfig, load_config
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.export.review_server import ReviewSyncServer
@@ -1386,6 +1387,252 @@ def benchmark(
         _print_benchmarks(metrics)
     if any(not metric.passed for metric in metrics):
         raise typer.Exit(code=1)
+
+
+def _print_batch_result(result: BatchCollectionResult) -> None:
+    done = sum(1 for item in result.items if item.status == "done")
+    failed = sum(1 for item in result.items if item.status == "failed")
+    console.print(
+        f"[bold green]Batch complete[/bold green] {result.collection_id} "
+        f"({done}/{len(result.items)} succeeded"
+        + (f", [red]{failed} failed[/red]" if failed else "")
+        + ")"
+    )
+    table = Table(title=f"Collection: {result.title}", show_lines=False)
+    table.add_column("#", justify="right")
+    table.add_column("Kind")
+    table.add_column("Chapter")
+    table.add_column("Status")
+    table.add_column("Keyframes", justify="right")
+    table.add_column("Blocks", justify="right")
+    table.add_column("Footnotes", justify="right")
+    for item in result.items:
+        status_markup = (
+            "[green]done[/green]" if item.status == "done" else f"[red]{item.status}[/red]"
+        )
+        table.add_row(
+            str(item.index + 1),
+            item.kind,
+            item.chapter_title,
+            status_markup,
+            str(item.keyframe_count),
+            str(item.block_count),
+            str(item.subtitle_footnotes_added),
+        )
+    console.print(table)
+    console.print(f"Work directory: {result.work_dir}")
+    if result.export_result.artifacts:
+        console.print(_artifact_table(result.export_result))
+    console.print(f"Collection provenance: {result.provenance_path}")
+    if result.report_artifact is not None:
+        console.print(f"Inspection report: {result.report_artifact.path}")
+    for warning in result.warnings:
+        stderr_console.print(f"[yellow]Warning:[/yellow] {warning}")
+
+
+@app.command("batch-extract")
+def batch_extract_command(
+    input_dir: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=False,
+            help="Directory containing videos and/or photo subdirectories",
+        ),
+    ],
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+    ] = None,
+    base_url: Annotated[
+        str | None, typer.Option("--base-url", help="Override the VLM base URL")
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override the VLM model name")
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="Motion mode: auto, page, or scroll"),
+    ] = "auto",
+    sort: Annotated[
+        str,
+        typer.Option("--sort", help="Photo ordering: " + ", ".join(IMAGE_SORT_MODES)),
+    ] = "auto",
+    recursive: Annotated[
+        bool,
+        typer.Option("--recursive", "-r", help="Recursively discover videos and photo folders"),
+    ] = False,
+    job_id: Annotated[
+        str | None,
+        typer.Option("--job-id", help="Collection id (re-using the same id resumes cleanly)"),
+    ] = None,
+    title: Annotated[
+        str | None, typer.Option("--title", help="Unified document title override")
+    ] = None,
+    work_dir: Annotated[
+        Path | None, typer.Option("--work-dir", help="Collection state directory override")
+    ] = None,
+    output_dir: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Unified export output directory")
+    ] = None,
+    formats: Annotated[
+        list[str] | None,
+        typer.Option("--format", "-f", help="Output format: md, docx, json (repeatable)"),
+    ] = None,
+    enhance: Annotated[
+        str | None,
+        typer.Option(
+            "--enhance",
+            help="Photo/figure enhancement: auto, on, or off (default: config value)",
+        ),
+    ] = None,
+    dedup_burst: Annotated[
+        bool | None,
+        typer.Option(
+            "--dedup-burst/--no-dedup-burst",
+            help="Prune consecutive duplicate/blurry burst retakes in photo folders",
+        ),
+    ] = None,
+    dewarp: Annotated[
+        str | None,
+        typer.Option(
+            "--dewarp",
+            help="4-point document perspective rectification: auto, on, or off",
+        ),
+    ] = None,
+    subtitles: Annotated[
+        str,
+        typer.Option(
+            "--subtitles",
+            help="Align video subtitles to lecturer footnotes: off or auto",
+        ),
+    ] = "off",
+    asr_model: Annotated[
+        str | None,
+        typer.Option(
+            "--asr-model",
+            help="Optional OpenAI-compatible audio ASR model (e.g. whisper-1)",
+        ),
+    ] = None,
+    asr_base_url: Annotated[
+        str | None,
+        typer.Option("--asr-base-url", help="Override base URL for audio ASR endpoint"),
+    ] = None,
+    asr_language: Annotated[
+        str | None,
+        typer.Option("--asr-language", help="Optional ISO language hint for ASR (e.g. zh, en)"),
+    ] = None,
+    asr_force: Annotated[
+        bool,
+        typer.Option("--asr-force", help="Force ASR even when sidecar subtitles exist"),
+    ] = False,
+    toc: Annotated[
+        bool,
+        typer.Option("--toc/--no-toc", help="Include unified Table of Contents (default: on)"),
+    ] = True,
+    report: Annotated[
+        bool,
+        typer.Option(
+            "--report/--no-report",
+            help="Generate unified offline inspection_report.html (default: on)",
+        ),
+    ] = True,
+    locale: Annotated[
+        str,
+        typer.Option(
+            "--locale",
+            help="Inspection report locale: " + ", ".join(SUPPORTED_REPORT_LOCALES),
+        ),
+    ] = "zh",
+    continue_on_error: Annotated[
+        bool,
+        typer.Option(
+            "--continue-on-error",
+            help="Continue remaining sources if one item fails",
+        ),
+    ] = False,
+) -> None:
+    """Batch-extract a mixed directory of videos and photo folders into one unified document."""
+    enhance_value = _parse_enhance(enhance)
+    dewarp_value = _parse_dewarp(dewarp)
+    provider_value = _parse_provider(provider)
+    sort_value = _parse_sort_mode(sort)
+    sub_value = subtitles.strip().lower()
+    if sub_value not in {"off", "auto"}:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid subtitles mode {subtitles!r}; use off/auto"
+        )
+        raise typer.Exit(code=2)
+    locale_norm = locale.strip().lower().replace("_", "-").split("-", 1)[0]
+    if locale_norm not in SUPPORTED_REPORT_LOCALES:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid locale {locale!r}; "
+            f"use {', '.join(SUPPORTED_REPORT_LOCALES)}"
+        )
+        raise typer.Exit(code=2)
+    try:
+        requested_mode = MotionMode(mode)
+    except ValueError:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid mode {mode!r}; use auto/page/scroll"
+        )
+        raise typer.Exit(code=2) from None
+
+    parsed_formats: list[ExportFormat] | None = None
+    if formats:
+        parsed_formats = []
+        for raw_fmt in formats:
+            try:
+                parsed_formats.append(ExportFormat(raw_fmt.strip().lower()))
+            except ValueError:
+                stderr_console.print(
+                    f"[bold red]Error:[/bold red] invalid format {raw_fmt!r}; use md/docx/json"
+                )
+                raise typer.Exit(code=2) from None
+
+    recognition_overrides = _recognition_overrides(
+        provider=provider_value,
+        base_url=base_url,
+        model=model,
+        photo_enhance=enhance_value,
+    )
+    pipeline = _pipeline(config, recognition_overrides=recognition_overrides)
+    export_opts = (
+        pipeline.config.export.model_copy(update={"formats": parsed_formats})
+        if parsed_formats is not None
+        else None
+    )
+    try:
+        result = pipeline.batch_extract(
+            input_dir,
+            collection_id=job_id,
+            title=title,
+            recursive=recursive,
+            mode=requested_mode,
+            sort_mode=sort_value,
+            work_dir=work_dir,
+            output_dir=output_dir,
+            export_options=export_opts,
+            photo_enhance=enhance_value,
+            dedup_burst=dedup_burst,
+            dewarp=dewarp_value,
+            subtitles=sub_value,
+            asr_model=asr_model,
+            asr_base_url=asr_base_url,
+            asr_language=asr_language,
+            asr_force=asr_force,
+            include_toc=toc,
+            generate_report=report,
+            report_locale=locale_norm,
+            continue_on_error=continue_on_error,
+        )
+    except Exception as exc:
+        _fail(exc)
+        return
+    _print_batch_result(result)
 
 
 @app.command()

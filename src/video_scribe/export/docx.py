@@ -528,6 +528,7 @@ def _write_pandoc_input(
         replace_crop_with_mermaid_image=True,
         omit_mermaid_source_when_crop_present=render_mermaid,
         mermaid_crop_fallback=True,
+        include_toc=False,
     )
     warnings.extend(markdown_warnings)
     prepared = _prepare_pandoc_markdown(text)
@@ -543,14 +544,17 @@ def _needs_dedicated_pandoc_input(
     effective_export_svg: bool,
     effective_render_mermaid: bool,
     mermaid_png_map: Mapping[int, str] | None,
+    include_toc: bool = False,
 ) -> bool:
     """True when a ``.docx``-specific Pandoc input must be generated.
 
-    Reusing a Markdown export that may contain ``.svg`` links or raw Mermaid
-    source would leak non-embeddable content into Word, so any Mermaid-bearing
-    document outside ``crop`` mode is always rebuilt from the IR, regardless of
-    whether interactive Mermaid rendering is currently enabled.
+    Reusing a Markdown export that may contain a static Markdown TOC, ``.svg``
+    links, or raw Mermaid source would leak duplicate or non-embeddable content
+    into Word, so rebuild cleanly from IR whenever ``include_toc`` or Mermaid
+    handling requires it.
     """
+    if include_toc:
+        return True
     if mermaid_png_map:
         return True
     if options.diagram_mode == DiagramMode.CROP:
@@ -593,6 +597,8 @@ def _run_pandoc(
     output: Path,
     options: ExportOptions,
     warnings: list[str],
+    *,
+    include_toc: bool = False,
 ) -> bool:
     resource_paths = [str(output), str(output / "assets"), str(markdown_path.parent)]
     command = [
@@ -606,6 +612,8 @@ def _run_pandoc(
         str(target),
         f"--resource-path={os.pathsep.join(resource_paths)}",
     ]
+    if include_toc:
+        command += ["--toc", "--toc-depth=3"]
     if options.docx_reference_path:
         reference = Path(options.docx_reference_path)
         if reference.is_file():
@@ -1056,6 +1064,38 @@ def _add_small_note(document: DocxDocument, text: str) -> None:
     run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
 
 
+def _add_python_docx_toc(
+    document: DocxDocument,
+    document_ir: MergedDocument,
+    *,
+    skip_opening_h1_index: int | None,
+) -> None:
+    entries: list[tuple[int, str]] = []
+    for idx, block in enumerate(document_ir.blocks):
+        if block.block_type != BlockType.HEADING:
+            continue
+        if skip_opening_h1_index is not None and idx == skip_opening_h1_index:
+            continue
+        level = max(1, min(6, block.heading_level or 2))
+        if level > 4:
+            continue
+        label = format_heading_text(block).strip()
+        if label:
+            entries.append((level, label))
+    if not entries:
+        return
+    use_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in document_ir.title) or any(
+        "\u4e00" <= ch <= "\u9fff" for _, lbl in entries for ch in lbl
+    )
+    document.add_heading("目录" if use_cjk else "Table of Contents", level=2)
+    min_level = min(lvl for lvl, _ in entries)
+    for level, label in entries:
+        p = document.add_paragraph()
+        p.paragraph_format.left_indent = Inches(0.22 * max(0, level - min_level))
+        run = p.add_run(f"• {label}")
+        run.font.size = Pt(10)
+
+
 def _build_python_docx(
     document_ir: MergedDocument,
     target: Path,
@@ -1066,13 +1106,29 @@ def _build_python_docx(
     *,
     mermaid_png_map: Mapping[int, str] | None = None,
     render_mermaid: bool = False,
+    include_toc: bool = False,
 ) -> None:
     document = DocxDocument()
     _configure_styles(document)
 
     title = " ".join(document_ir.title.split())
-    if should_prepend_title(document_ir):
+    prepended_title = should_prepend_title(document_ir)
+    if prepended_title:
         document.add_heading(title, level=1)
+
+    opening_h1_index: int | None = None
+    if (
+        not prepended_title
+        and document_ir.blocks
+        and document_ir.blocks[0].block_type == BlockType.HEADING
+        and (document_ir.blocks[0].heading_level or 2) == 1
+    ):
+        opening_h1_index = 0
+
+    toc_inserted = False
+    if include_toc and (prepended_title or opening_h1_index is None):
+        _add_python_docx_toc(document, document_ir, skip_opening_h1_index=opening_h1_index)
+        toc_inserted = True
 
     png_map = mermaid_png_map or {}
     footnote_index = 0
@@ -1082,6 +1138,11 @@ def _build_python_docx(
             heading_line = format_heading_text(block)
             if heading_line:
                 document.add_heading(heading_line, level=level)
+            if include_toc and not toc_inserted and block_index == opening_h1_index:
+                _add_python_docx_toc(
+                    document, document_ir, skip_opening_h1_index=opening_h1_index
+                )
+                toc_inserted = True
         elif block.block_type == BlockType.PARAGRAPH:
             document.add_paragraph(block.text.strip())
         elif block.block_type == BlockType.LIST:
@@ -1157,6 +1218,7 @@ def export_docx(
     mermaid_png_map: Mapping[int, str] | None = None,
     mermaid_renderer: MermaidRendererFn | None = None,
     sync_source_assets: bool = True,
+    include_toc: bool = False,
 ) -> ExportArtifact:
     """Export Word, preferring Pandoc when available and falling back to python-docx."""
     output = Path(output_dir)
@@ -1197,6 +1259,7 @@ def export_docx(
         effective_export_svg=effective_export_svg,
         effective_render_mermaid=effective_render_mermaid,
         mermaid_png_map=png_map,
+        include_toc=include_toc,
     )
 
     if options.prefer_pandoc and pandoc is not None:
@@ -1225,7 +1288,20 @@ def export_docx(
                     render_mermaid=effective_render_mermaid,
                 )
                 temporary_input = pandoc_input
-            if _run_pandoc(pandoc, pandoc_input, target, output, options, warnings):
+            pandoc_ok = (
+                _run_pandoc(
+                    pandoc,
+                    pandoc_input,
+                    target,
+                    output,
+                    options,
+                    warnings,
+                    include_toc=True,
+                )
+                if include_toc
+                else _run_pandoc(pandoc, pandoc_input, target, output, options, warnings)
+            )
+            if pandoc_ok:
                 custom_reference = bool(options.docx_reference_path) and Path(
                     str(options.docx_reference_path)
                 ).is_file()
@@ -1265,6 +1341,7 @@ def export_docx(
         warnings,
         mermaid_png_map=png_map,
         render_mermaid=effective_render_mermaid,
+        include_toc=include_toc,
     )
     return ExportArtifact(
         format=ExportFormat.DOCX,

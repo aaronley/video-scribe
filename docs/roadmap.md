@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：Phase 9（复杂文档跨页长表合并、静态 LaTeX 语法校验、阅读序异常检测与扩展基准场景）已推进落地。
+> 最近更新：Phase 10（多视频 / 多照片集合集批量处理 `batch-extract`、统一目录导出与视频字幕/ASR 讲师脚注对齐）已全部推进落地。
 
 ---
 
@@ -26,15 +26,13 @@
 - **Phase 8.2（已完成）**：交互式质检报告实时同步与零导出修订闭环（[08-live-review-sync-contract.md](architecture/08-live-review-sync-contract.md)）— `video-scribe report <job_id> --serve [--port 0] [--no-open]` 零新增依赖 `127.0.0.1` 回环服务（内存注入 Token、100% 保留离线 `file://` 兼容、`Host` 防 DNS Rebinding 与严格静态目录白名单）、审阅标记/批注自动防抖原子落盘 `<work_dir>/review.json` 与跨轮自动水合、`video-scribe revise <job_id> --plan-only` / `--vlm` 省略 `--review` 自动读取 `<work_dir>/review.json`、修订重建报告后浏览器顶部弹出非侵入式更新横幅一键刷新、右侧可折叠瞬时大纲目录（含完整小节编号）、以及浏览器一键「结束审阅」优雅停服。
 - **Phase 8.3（已完成）**：照片专项画质增强与连拍择优去重（[09-photo-quality-contract.md](architecture/09-photo-quality-contract.md)）— `src/video_scribe/ingest/dewarp.py` 安全 6 门禁四角透视拉直（`--dewarp auto|on|off`，防误裁正文表格/灰底卡片/深色代码块、质心顺时针无碰撞角点排序、入库前统一矫正坐标系）、O(1) 内存连拍择优去重（`--dedup-burst`，零均值 Hann 相位相关对齐 SSIM + 糊片均衡回退 + 完整 `dropped_duplicates` 溯源）、以及功能文档照片专用 VLM Prompt 精修（状态机优先 `stateDiagram-v2`、续表防重表头、表题独立段落）。
 - **Phase 9（已完成）**：复杂文档跨页算法、静态校验与扩展基准（[10-complex-document-contract.md](architecture/10-complex-document-contract.md)）— 跨页长表列规范化与重复表头保守模糊去重（支持批内与跨批无缝合并且保留同表 `EXACT_DEDUP`、`输入/输出` 与 `Step 1/Step 2` 语义防误并）、确定性单遍静态 LaTeX 语法校验器（`stitching/validators.py`，精确控制符号分词与非消费参数前瞻，异常自动写告警并在抽检报告高亮 `latex_syntax` + `.math-err`）、双栏/章节编号倒序与断句插队阅读序检测（支持 H1 附录重置与 `reading_order` 风险标签）、以及新增 `photo_sequence_moire` 与 `complex_doc_multipage` 合成对抗基准场景。
+- **Phase 10（已完成）**：多视频 / 多照片集合集批量处理与字幕/ASR 脚注对齐（[11-batch-collection-contract.md](architecture/11-batch-collection-contract.md)）— 新增 `video-scribe batch-extract <dir>` 混合目录自然排序发现（防递归自摄入、位置无关 `child_job_id` 抗插章重排）、`batch_manifest.json` 队列原子断点续传（零重复 VLM/FFmpeg/ASR 调用、`--continue-on-error` 单项容错）、无冲突跨来源合并（`s001_` 命名空间、图资产防覆写重映射、跨章脚注偏移、Markdown/Word 统一无重复目录、`collection_provenance.json` 全局溯源与统一离线抽检报告）、以及 `.srt`/`.vtt`/Whisper JSON 字幕解析与可选 OpenAI-Compatible 音轨 ASR 缓存对齐为讲师补充脚注。
 
 ---
 
 ## 下一阶段排期（Planned Roadmap）
 
-### Phase 10（原待办 E）：多视频 / 多照片集合集批量处理
-- 新增 `video-scribe batch-extract <dir>`，支持混合批量目录（多段录屏 + 多个照片子目录）队列断点提取；
-- 按章/节顺序合并输出统一带目录的 Markdown / `.docx` 与跨来源全局溯源报告；
-- 可选支持视频音轨 ASR 字幕按时间戳对齐为讲师补充脚注。
+> 原定 Phase 1–10 核心里程碑已全部完成，后续演进按实际场景需求从下方备选 Backlog 按需排期。
 
 ---
 

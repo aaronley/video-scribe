@@ -17,6 +17,7 @@ from typing import Any, Literal
 from PIL import Image
 from pydantic import ValidationError
 
+from video_scribe.batch import BatchCollectionResult, run_batch_collection
 from video_scribe.config import AppConfig, RecognitionConfig
 from video_scribe.export import (
     ReportArtifact,
@@ -42,6 +43,7 @@ from video_scribe.ingest.images import (
     resolve_source_display_path,
 )
 from video_scribe.ingest.probe import probe_video
+from video_scribe.ingest.subtitles import AudioTranscriberFn
 from video_scribe.recognition.base import RecognizerBackend
 from video_scribe.recognition.batcher import BatchRecognizer, plan_batches
 from video_scribe.recognition.openai_vlm import (
@@ -1730,6 +1732,62 @@ class VideoScribePipeline:
             history_path=history_path,
             export_result=export_result,
             report_artifact=report_artifact,
+        )
+
+    def batch_extract(
+        self,
+        input_dir: Path,
+        *,
+        collection_id: str | None = None,
+        title: str | None = None,
+        recursive: bool = False,
+        mode: MotionMode = MotionMode.AUTO,
+        sort_mode: ImageSortMode = "auto",
+        work_dir: Path | None = None,
+        output_dir: Path | None = None,
+        export_options: ExportOptions | None = None,
+        photo_enhance: str | None = None,
+        dedup_burst: bool | None = None,
+        dewarp: str | None = None,
+        subtitles: str = "off",
+        asr_model: str | None = None,
+        asr_base_url: str | None = None,
+        asr_api_key: str | None = None,
+        asr_language: str | None = None,
+        asr_force: bool = False,
+        include_toc: bool = True,
+        generate_report: bool = True,
+        report_locale: str = "zh",
+        continue_on_error: bool = False,
+        transcriber_fn: AudioTranscriberFn | None = None,
+    ) -> BatchCollectionResult:
+        """Extract a mixed directory of videos and photo folders into one unified document."""
+        return run_batch_collection(
+            self,
+            input_dir,
+            collection_id=collection_id,
+            title=title,
+            recursive=recursive,
+            mode=mode,
+            sort_mode=sort_mode,
+            work_dir=work_dir,
+            output_dir=output_dir,
+            export_options=export_options,
+            photo_enhance=photo_enhance,
+            dedup_burst=dedup_burst,
+            dewarp=dewarp,
+            subtitles=subtitles,
+            asr_model=asr_model,
+            asr_base_url=asr_base_url,
+            asr_api_key=asr_api_key,
+            asr_language=asr_language,
+            asr_force=asr_force,
+            include_toc=include_toc,
+            generate_report=generate_report,
+            report_locale=report_locale,
+            continue_on_error=continue_on_error,
+            transcriber_fn=transcriber_fn,
+            progress=self._progress,
         )
 
     def _effective_recognition_config(self) -> RecognitionConfig:

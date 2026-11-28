@@ -48,6 +48,7 @@ def export_document(
     render_mermaid: bool | None = None,
     render_mermaid_svg: bool | None = None,
     mermaid_renderer: MermaidRendererFn | None = None,
+    include_toc: bool = False,
 ) -> ExportResult:
     """Export every requested format into ``output_dir`` and write provenance."""
     output = Path(output_dir)
@@ -95,6 +96,7 @@ def export_document(
                 render_mermaid_svg=render_mermaid_svg,
                 mermaid_svg_map=svg_map,
                 mermaid_renderer=mermaid_renderer,
+                include_toc=include_toc,
             )
             markdown_artifact.warnings = shared_warnings + markdown_artifact.warnings
             artifacts.append(markdown_artifact)
@@ -111,6 +113,7 @@ def export_document(
                 render_mermaid=render_mermaid,
                 mermaid_png_map=png_map,
                 mermaid_renderer=mermaid_renderer,
+                include_toc=include_toc,
             )
             docx_artifact.warnings = shared_warnings + docx_artifact.warnings
             artifacts.append(docx_artifact)

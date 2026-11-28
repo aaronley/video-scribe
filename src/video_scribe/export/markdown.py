@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import unicodedata
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -288,6 +289,59 @@ def _timestamp_note(block: DocumentBlock) -> str:
     return f"<!-- t={provenance.timestamp_start:.2f}s frames={frames} -->"
 
 
+def _has_cjk_text(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _github_heading_slug(text: str) -> str:
+    """Compute a GitHub-Flavored Markdown heading anchor slug preserving Unicode/CJK."""
+    folded = unicodedata.normalize("NFKC", text).strip().casefold()
+    cleaned = re.sub(r"[^\w\s-]", "", folded, flags=re.UNICODE)
+    slug = re.sub(r"\s+", "-", cleaned.strip())
+    return slug or "section"
+
+
+def _build_markdown_toc(
+    document: MergedDocument,
+    *,
+    skip_opening_h1_index: int | None,
+) -> str:
+    """Build a GFM bullet-list Table of Contents for headings up to level 4."""
+    entries: list[tuple[int, str]] = []
+    for idx, block in enumerate(document.blocks):
+        if block.block_type != BlockType.HEADING:
+            continue
+        if skip_opening_h1_index is not None and idx == skip_opening_h1_index:
+            continue
+        level = max(1, min(6, block.heading_level or 2))
+        if level > 4:
+            continue
+        label = format_heading_text(block).strip()
+        if label:
+            entries.append((level, label))
+    if not entries:
+        return ""
+
+    min_level = min(lvl for lvl, _ in entries)
+    use_cjk = _has_cjk_text(document.title) or any(_has_cjk_text(lbl) for _, lbl in entries)
+    toc_heading = "## 目录" if use_cjk else "## Table of Contents"
+
+    seen: set[str] = set()
+    lines = [toc_heading, ""]
+    for level, label in entries:
+        base_slug = _github_heading_slug(label)
+        candidate = base_slug
+        suffix = 1
+        while candidate in seen:
+            candidate = f"{base_slug}-{suffix}"
+            suffix += 1
+        seen.add(candidate)
+        escaped_label = label.replace("[", "\\[").replace("]", "\\]")
+        indent = "  " * max(0, level - min_level)
+        lines.append(f"{indent}- [{escaped_label}](#{candidate})")
+    return "\n".join(lines)
+
+
 def render_markdown(
     document: MergedDocument,
     options: ExportOptions,
@@ -297,6 +351,7 @@ def render_markdown(
     replace_crop_with_mermaid_image: bool = False,
     omit_mermaid_source_when_crop_present: bool = False,
     mermaid_crop_fallback: bool = False,
+    include_toc: bool = False,
 ) -> tuple[str, list[str]]:
     """Render the merged IR to clean GFM, returning ``(text, warnings)``."""
     names = asset_names if asset_names is not None else {}
@@ -305,8 +360,31 @@ def render_markdown(
     sections: list[str] = []
 
     title = " ".join(document.title.split())
-    if should_prepend_title(document):
+    prepended_title = should_prepend_title(document)
+    if prepended_title:
         sections.append(f"# {title}")
+
+    opening_h1_index: int | None = None
+    if (
+        not prepended_title
+        and document.blocks
+        and document.blocks[0].block_type == BlockType.HEADING
+        and (document.blocks[0].heading_level or 2) == 1
+    ):
+        opening_h1_index = 0
+
+    toc_section = (
+        _build_markdown_toc(document, skip_opening_h1_index=opening_h1_index)
+        if include_toc
+        else ""
+    )
+    toc_inserted = False
+    if toc_section and prepended_title:
+        sections.append(toc_section)
+        toc_inserted = True
+    elif toc_section and opening_h1_index is None:
+        sections.append(toc_section)
+        toc_inserted = True
 
     footnote_index = 0
     for block_index, block in enumerate(document.blocks):
@@ -366,6 +444,9 @@ def render_markdown(
             if note:
                 rendered = f"{rendered}\n\n{note}"
         sections.append(rendered)
+        if toc_section and not toc_inserted and block_index == opening_h1_index:
+            sections.append(toc_section)
+            toc_inserted = True
 
     text = "\n\n".join(section for section in sections if section.strip()).strip()
     return (text + "\n" if text else ""), warnings
@@ -381,6 +462,7 @@ def export_markdown(
     mermaid_svg_map: Mapping[int, str] | None = None,
     mermaid_renderer: MermaidRendererFn | None = None,
     sync_source_assets: bool = True,
+    include_toc: bool = False,
 ) -> ExportArtifact:
     """Write ``<title>.md`` plus copied ``assets/`` and return the artifact record."""
     output = Path(output_dir)
@@ -418,6 +500,7 @@ def export_markdown(
         options,
         asset_names=asset_names,
         mermaid_image_map=svg_map,
+        include_toc=include_toc,
     )
     path = output / f"{output_stem(doc)}.md"
     path.write_text(text, encoding="utf-8")
