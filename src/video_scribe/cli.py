@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import inspect as inspectlib
 import json
+import webbrowser
 from pathlib import Path
 from typing import Annotated
 
@@ -15,6 +16,7 @@ from rich.table import Table
 from video_scribe import __version__
 from video_scribe.config import PROVIDER_NAMES, AppConfig, load_config
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
+from video_scribe.export.review_server import ReviewSyncServer
 from video_scribe.ingest.images import IMAGE_SORT_MODES, ImageSortMode
 from video_scribe.pipeline import (
     PipelineError,
@@ -784,24 +786,70 @@ def report_command(
             help="Report UI initial language: zh or en (page also has live toggle)",
         ),
     ] = "zh",
+    serve: Annotated[
+        bool,
+        typer.Option(
+            "--serve",
+            help="Serve the report over 127.0.0.1 with automatic <work-dir>/review.json sync",
+        ),
+    ] = False,
+    port: Annotated[
+        int,
+        typer.Option(
+            "--port",
+            help="Loopback port for --serve (0 = auto-pick free port)",
+        ),
+    ] = 0,
+    no_open: Annotated[
+        bool,
+        typer.Option(
+            "--no-open",
+            help="With --serve, do not automatically open the browser",
+        ),
+    ] = False,
 ) -> None:
     """Render the offline interactive HTML inspection report (no video or VLM calls)."""
+
+    def usage_error(message: str) -> None:
+        stderr_console.print(f"[bold red]Error:[/bold red] {message}")
+        raise typer.Exit(code=2)
+
     normalized_lang = lang.strip().lower().replace("_", "-").split("-", 1)[0]
     if normalized_lang not in SUPPORTED_REPORT_LOCALES:
-        stderr_console.print(
-            f"[bold red]Error:[/bold red] Unsupported report language {lang!r}; "
+        usage_error(
+            f"Unsupported report language {lang!r}; "
             f"supported: {', '.join(SUPPORTED_REPORT_LOCALES)}"
         )
-        raise typer.Exit(code=2)
+    if serve and as_json:
+        usage_error("--serve cannot be combined with --json")
+    if not serve and (port != 0 or no_open):
+        usage_error("--port and --no-open are only valid with --serve")
+    if port < 0 or port > 65535:
+        usage_error(f"Invalid --port {port}; expected an integer between 0 and 65535")
+
     pipeline = _pipeline(config, progress_to_stderr=as_json)
+    resolved_work_dir: Path | None = None
+    served_job_id: str | None = None
     try:
-        artifact = pipeline.generate_report(
-            job_id,
-            work_dir=work_dir,
-            output_dir=output_dir,
-            embed_keyframes=embed_keyframes,
-            locale=normalized_lang,
-        )
+        if serve:
+            resolved_work_dir, served_job_id = pipeline.resolve_report_serve_target(
+                job_id, work_dir=work_dir
+            )
+            artifact = pipeline.generate_report(
+                None,
+                work_dir=resolved_work_dir,
+                output_dir=output_dir,
+                embed_keyframes=embed_keyframes,
+                locale=normalized_lang,
+            )
+        else:
+            artifact = pipeline.generate_report(
+                job_id,
+                work_dir=work_dir,
+                output_dir=output_dir,
+                embed_keyframes=embed_keyframes,
+                locale=normalized_lang,
+            )
     except Exception as exc:
         _fail(exc)
         return
@@ -837,6 +885,35 @@ def report_command(
     console.print(table)
     for warning in artifact.warnings:
         stderr_console.print(f"[yellow]Warning:[/yellow] {warning}")
+
+    if serve:
+        assert resolved_work_dir is not None and served_job_id is not None
+        try:
+            server = ReviewSyncServer(
+                job_id=served_job_id,
+                work_dir=resolved_work_dir,
+                report_path=artifact.path,
+                port=port,
+            )
+        except Exception as exc:
+            _fail(exc)
+            return
+        console.print(f"[bold green]Live review sync ready:[/bold green] {server.url}")
+        console.print(f"Auto-sync file: {server.review_path}")
+        console.print("Press Ctrl+C to stop.")
+        if not no_open:
+            try:
+                webbrowser.open(server.url)
+            except Exception as exc:
+                stderr_console.print(
+                    f"[yellow]Warning:[/yellow] Could not open browser automatically: {exc}"
+                )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            console.print("\n[dim]Live review sync server stopped.[/dim]")
+        finally:
+            server.stop()
 
 
 @app.command("revise")
@@ -947,8 +1024,10 @@ def revise_command(
     modes = int(plan_only) + int(apply_patch is not None) + int(vlm)
     if modes != 1:
         usage_error("Specify exactly one of --plan-only, --apply-patch, or --vlm")
-    if (plan_only or vlm) and review is None:
-        usage_error("--plan-only and --vlm require --review")
+    if (plan_only or vlm) and review is None and job_id is None and work_dir is None:
+        usage_error(
+            "--plan-only and --vlm require --review, or a job_id/--work-dir containing review.json"
+        )
     if plan_out is not None and not plan_only:
         usage_error("--plan-out is only valid with --plan-only")
     if plan_only and (

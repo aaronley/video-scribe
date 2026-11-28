@@ -54,6 +54,7 @@ from video_scribe.schemas.video import KeyframeRecord
 from video_scribe.stitching import validate_mermaid_syntax
 
 REVIEW_SCHEMAS = ("video-scribe-review/1.0", "video-scribe-review/1.1")
+DEFAULT_REVIEW_FILENAME = "review.json"
 REVISION_PLAN_SCHEMA = "video-scribe-revision-plan/1.0"
 REVISION_PATCH_SCHEMA = "video-scribe-revision-patch/1.0"
 REVISION_HISTORY_SCHEMA = "video-scribe-revision-history/1.0"
@@ -1142,11 +1143,17 @@ class OpenAIBlockReviser:
             raise RevisionError(f"Reviser returned an invalid patch: {exc}") from exc
 
 
+def default_review_path(work_dir: str | Path) -> Path:
+    """Return the canonical auto-synced review JSON path ``<work_dir>/review.json``."""
+    return Path(work_dir) / DEFAULT_REVIEW_FILENAME
+
+
 __all__ = [
     "ACTIONABLE_STATUSES",
     "BlockPatch",
     "BlockPatchFields",
     "BlockReviserFn",
+    "DEFAULT_REVIEW_FILENAME",
     "OpenAIBlockReviser",
     "PatchOutcome",
     "REVIEW_SCHEMAS",
@@ -1170,6 +1177,7 @@ __all__ = [
     "apply_patch_to_document",
     "build_revision_plan",
     "cache_key",
+    "default_review_path",
     "extract_actionable_items",
     "load_review_document",
     "load_revision_history",

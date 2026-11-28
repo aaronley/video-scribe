@@ -23,6 +23,7 @@ from video_scribe.export.report import (
     export_inspection_report,
     format_timestamp_label,
 )
+from video_scribe.export.review_server import ReviewSyncServer
 from video_scribe.schemas.document_ir import DiagramMode, MergedDocument
 from video_scribe.schemas.export import (
     ExportArtifact,
@@ -131,6 +132,7 @@ def export_document(
 
 __all__ = [
     "ReportArtifact",
+    "ReviewSyncServer",
     "build_report_payload",
     "export_document",
     "export_docx",

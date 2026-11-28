@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：Phase 7.1 & 7.1.1 实测完成；确立「云端顶级模型优先保证成稿质量、本地 8B 作为零费用/离线备选」定位，并将 **Phase 8（原生照片集文档复刻）** 插队为下一阶段首要里程碑。
+> 最近更新：Phase 8.1（原生照片集文档复刻）与 Phase 8.2（交互式质检报告实时自动同步与零导出修订闭环）已纳入主线推进。
 
 ---
 
@@ -22,19 +22,16 @@
 - **Phase 6（待办 C）**：屏摄/翻拍画质增强管线（[enhance.py](../src/video_scribe/ingest/enhance.py)）— 纯本地 OpenCV/NumPy/Pillow（O(1) 内存，`--enhance auto|on|off` 默认 `auto`），自动区分干净数字录屏与手机屏摄（CIE Lab 色度摩尔纹抑制 + 2D FFT 偏轴周期峰衰减 + 白底去阴影 + ±4° 轻度纠偏 + 温和微锐化），支持 `export --enhance` 基于原始关键帧无损即时重裁。
 - **Phase 7.1 & 7.1.1**：本地 OpenAI-Compatible 视觉后端备选与实战精修（[06-local-vlm-contract.md](architecture/06-local-vlm-contract.md)）— `ollama`/`lmstudio`/`vllm`/`llama_cpp` 预设与 `config/local_ollama.yaml`、严格回环免 Key 与云端 Key 隔离、上游错误密钥脱敏、`<think>` 剥离与 JSON 修复、Phase 6 内存增强直喂 VLM、`video-scribe check-vlm`（含 Ollama 思考版标签预警）、导出层标题编号去重、以及拼接前确定性运行页眉过滤。
 
+- **Phase 8.1（已完成）**：原生照片集 / 文档图片序列复刻管线（[07-image-sequence-contract.md](architecture/07-image-sequence-contract.md)）— `video-scribe extract-images` / `scan-images`、O(1) 内存加载、EXIF 自动旋转矫正、RGBA 白底合成、零二次压缩落盘、`image_sources.json` 溯源与全套下游管线复用。
+- **Phase 8.2（已完成）**：交互式质检报告实时同步与零导出修订闭环（[08-live-review-sync-contract.md](architecture/08-live-review-sync-contract.md)）— `video-scribe report <job_id> --serve [--port 0] [--no-open]` 零新增依赖 `127.0.0.1` 回环服务（内存注入 Token、100% 保留离线 `file://` 兼容、`Host` 防 DNS Rebinding 与严格静态目录白名单）、审阅标记/批注自动防抖原子落盘 `<work_dir>/review.json` 与跨轮自动水合、`video-scribe revise <job_id> --plan-only` / `--vlm` 省略 `--review` 自动读取 `<work_dir>/review.json`、修订重建报告后浏览器顶部弹出非侵入式更新横幅一键刷新。
+
 ---
 
 ## 下一阶段排期（Planned Roadmap）
 
-### Phase 8（下一阶段 · 优先插队）：原生照片集 / 文档图片序列复刻管线
-> 面向高频真实场景：**将多张功能文档照片（手机拍屏幕 / 手机拍纸质页 / 多张长截图）直接高保真复刻还原为 Markdown 与 Word `.docx`**，默认直连云端顶级模型以保证最佳排版质量。
+### Phase 8（后续增强）：照片专项画质与识别增强
 
-- **Phase 8.1（核心 MVP · 立即开工）** — 契约见 [07-image-sequence-contract.md](architecture/07-image-sequence-contract.md)：
-  - 新增 `video-scribe extract-images <目录或图片...>` 与 `video-scribe scan-images <目录或图片...>` 原生 CLI 及 `VideoScribePipeline.extract_images` / `scan_images`；
-  - 支持 `.jpg/.jpeg/.png/.webp/.bmp/.tif/.tiff`（及安装 `pillow-heif` 时的 `.heic/.heif`），逐张 O(1) 内存加载、**EXIF 自动旋转矫正**、RGBA 透明通道白底合成、**零二次视频压缩**落盘至 `work/<job_id>/keyframes/`，并写出原始照片映射溯源 `image_sources.json`；
-  - 支持 `--sort auto|natural|input|mtime|exif`（目录默认自然页序、显式文件列表默认保持输入顺序）、`--recursive`、`--mode page|scroll`（默认 `page`，重叠长截屏可选 `scroll`）、`--enhance auto|on|off`；
-  - **零冻结 Schema 改动**，完整无缝复用 SQLite 断点续传（含 `video-scribe resume`）、三级跨页缝合、Markdown/Pandoc `.docx`/离线 Mermaid/代码卡片导出、中文质检报告（`report`）与 `revise` 回修闭环。
-- **Phase 8.2（照片专项增强 · 视 8.1 真实照片集实测反馈推进）**：
+- **Phase 8.3（照片专项增强 · 视真实照片集实测反馈推进）**：
   - 纸质/屏摄四角自动透视拉直（4-point Document Dewarp / Perspective Rectification）；
   - 连拍重复照 / 严重模糊照自动择优剔除（dHash 聚类 + Laplacian 清晰度优选）；
   - 功能文档照片专用 Prompt 增强（更精准还原 UI 标注、需求编号表格、架构流程图与批注框）。

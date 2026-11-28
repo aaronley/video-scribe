@@ -106,6 +106,23 @@ kbd { font: 600 10.5px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--
 .btn-mini { height: 22px; padding: 0 8px; font: 600 11px/1 var(--sans); border-radius: var(--r-sm); border: 1px solid var(--line-2); background: var(--paper); cursor: pointer; color: var(--ink-2); }
 .btn-mini:hover { color: var(--ink); border-color: var(--ink-4); }
 .btn-mini[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+#syncPill[hidden], #updateBanner[hidden] { display: none; }
+.sync-pill { gap: 6px; padding: 0 10px; font-size: 12px; }
+.sync-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-4); flex: none; }
+.sync-pill.is-synced { border-color: color-mix(in srgb, var(--emerald) 40%, transparent); color: var(--emerald); background: var(--emerald-soft); }
+.sync-pill.is-synced .sync-dot { background: var(--emerald); }
+.sync-pill.is-saving { border-color: color-mix(in srgb, var(--amber) 40%, transparent); color: var(--amber); background: var(--amber-soft); }
+.sync-pill.is-saving .sync-dot { background: var(--amber); }
+.sync-pill.is-error { border-color: color-mix(in srgb, var(--rose) 40%, transparent); color: var(--rose); background: var(--rose-soft); }
+.sync-pill.is-error .sync-dot { background: var(--rose); }
+.update-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin: 0 0 16px; padding: 10px 14px; border-radius: var(--r);
+  border: 1px solid color-mix(in srgb, var(--teal) 42%, transparent);
+  background: color-mix(in srgb, var(--teal) 11%, var(--paper)); color: var(--ink);
+  font-size: 13px; font-weight: 550; box-shadow: var(--shadow);
+}
+.update-banner-txt { flex: 1 1 220px; color: var(--ink); }
 
 /* ---------- Filter / triage strip ---------- */
 .strip {
@@ -552,6 +569,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     <button class="btn icon" id="themeBtn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
     </button>
+    <button class="btn sync-pill" id="syncPill" type="button" title="Auto-sync review to review.json" hidden>
+      <span class="sync-dot" aria-hidden="true"></span>
+      <span id="syncPillLabel">Auto-synced</span>
+    </button>
     <button class="btn" id="importBtn" type="button" title="Import offline review JSON">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V9M7 14l5-5 5 5M5 4h14"/></svg>
       <span id="importLabel">Import</span>
@@ -657,6 +678,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   <!-- RIGHT: Document -->
   <section class="doc" id="doc" aria-label="Extracted document">
     <div class="doc-inner">
+      <div class="update-banner" id="updateBanner" role="status" aria-live="polite" hidden>
+        <span class="update-banner-txt" id="updateBannerTxt"></span>
+        <button class="btn primary" id="updateReloadBtn" type="button"><span id="updateReloadLabel">Reload now</span></button>
+      </div>
       <div class="doc-head">
         <span class="eyebrow" id="docEyebrow">Extracted document</span>
         <span class="count" id="docCount"></span>
@@ -853,6 +878,16 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       srcVlm: "VLM",
       beforeLabel: "修订前",
       afterLabel: "修订后",
+      syncSynced: "已自动同步",
+      syncSaving: "同步中…",
+      syncError: "同步断开",
+      syncTitle: "自动实时同步到本地 review.json（点击立即同步）",
+      syncSavedToast: "已同步至 review.json，可直接通知 Agent 执行修订",
+      syncErrorToast: "同步失败，请确认 video-scribe report --serve 仍在运行",
+      syncHydrateWarn: "磁盘 review.json 无法读取或与当前任务不匹配，未覆盖本地状态",
+      updateReadyRev: "检测到新修订（{rev}），点击刷新查看改动 Diff",
+      updateReadyGeneric: "检测到报告已更新，点击刷新查看最新内容",
+      updateReload: "立即刷新",
       field: { text: "正文", mermaid_code: "Mermaid 源码", figure_bbox: "图表坐标", figure_frame_id: "图表帧",
         figure_asset_path: "图表文件", heading_level: "标题级别", table_headers: "表头", table_rows: "表格行",
         code_language: "代码语言", block_type: "块类型", figure_type: "图表类型", figure_caption: "图表说明",
@@ -1007,6 +1042,16 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       srcVlm: "VLM",
       beforeLabel: "Before",
       afterLabel: "After",
+      syncSynced: "Auto-synced",
+      syncSaving: "Syncing…",
+      syncError: "Sync offline",
+      syncTitle: "Auto-syncing to local review.json (click to sync now)",
+      syncSavedToast: "Synced to review.json — you can now tell your Agent to revise",
+      syncErrorToast: "Sync failed; check that video-scribe report --serve is running",
+      syncHydrateWarn: "Disk review.json is unreadable or belongs to another job; local state kept",
+      updateReadyRev: "New revision ({rev}) ready — click to reload and view Diff",
+      updateReadyGeneric: "Report updated on disk — click to reload",
+      updateReload: "Reload now",
       field: { text: "text", mermaid_code: "mermaid code", figure_bbox: "figure bbox", figure_frame_id: "figure frame",
         figure_asset_path: "figure asset", heading_level: "heading level", table_headers: "table headers", table_rows: "table rows",
         code_language: "code language", block_type: "block type", figure_type: "figure type", figure_caption: "figure caption",
@@ -1474,9 +1519,242 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     return clean;
   };
   let review = loadReview();
-  function saveReview() {
+  let liveConfig = null;
+  let liveActive = false;
+  let hydrated = false;
+  let localEditedBeforeHydration = false;
+  let syncState = "synced";
+  let syncVersion = 0;
+  let syncedVersion = 0;
+  let syncTimer = 0;
+  let syncInFlight = false;
+  let syncPromise = null;
+  let baselineReportMtimeNs = null;
+  const baselineRevId = REVS.length ? String((REVS[REVS.length - 1] && REVS[REVS.length - 1].revision_id) || "") || null : null;
+  let updateVisible = false;
+  let pendingUpdateRev = null;
+  const KEEPALIVE_LIMIT_BYTES = 60 * 1024;
+
+  function parseLiveConfig() {
+    const el = document.getElementById("vs-live-config");
+    if (!el) return null;
+    if (location.protocol !== "http:") return null;
+    if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return null;
+    let parsed = null;
+    try { parsed = JSON.parse(el.textContent || ""); } catch { return null; }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const token = String(parsed.token || "").trim();
+    if (!token || String(parsed.job_id || "") !== String(jobId)) return null;
+    return {
+      token,
+      job_id: String(parsed.job_id),
+      review_path: String(parsed.review_path || ""),
+      poll_ms: Math.max(500, Number(parsed.poll_ms) || 2500),
+      report_mtime_ns: typeof parsed.report_mtime_ns === "number" && Number.isFinite(parsed.report_mtime_ns) ? parsed.report_mtime_ns : null,
+    };
+  }
+
+  function renderLiveChrome() {
+    const pill = $("#syncPill"), pillLabel = $("#syncPillLabel");
+    if (pill && pillLabel) {
+      pill.hidden = !liveActive;
+      pill.classList.toggle("is-synced", syncState === "synced");
+      pill.classList.toggle("is-saving", syncState === "saving");
+      pill.classList.toggle("is-error", syncState === "error");
+      pill.setAttribute("title", t("syncTitle"));
+      const key = syncState === "saving" ? "syncSaving" : syncState === "error" ? "syncError" : "syncSynced";
+      pillLabel.textContent = t(key);
+    }
+    const banner = $("#updateBanner"), txt = $("#updateBannerTxt"), reloadLbl = $("#updateReloadLabel");
+    if (banner && txt && reloadLbl) {
+      banner.hidden = !(liveActive && updateVisible);
+      reloadLbl.textContent = t("updateReload");
+      txt.textContent = pendingUpdateRev ? t("updateReadyRev", { rev: pendingUpdateRev }) : t("updateReadyGeneric");
+    }
+  }
+  function setSyncState(next) {
+    syncState = next;
+    renderLiveChrome();
+  }
+  function scheduleLiveSync(delayMs = 300) {
+    if (!liveActive) return;
+    clearTimeout(syncTimer);
+    if (syncVersion > syncedVersion) setSyncState("saving");
+    syncTimer = setTimeout(() => {
+      syncTimer = 0;
+      postLiveReview({ unload: false, showToast: false });
+    }, delayMs);
+  }
+  function postLiveReview({ unload = false, showToast = false } = {}) {
+    if (!liveActive || !liveConfig) return Promise.resolve(false);
+    if (!unload && syncInFlight && syncPromise) return syncPromise;
+    const postedVersion = syncVersion;
+    const body = JSON.stringify(buildReviewPayload());
+    const byteLength = new Blob([body]).size;
+    const opts = {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-VS-Token": liveConfig.token,
+      },
+      body,
+    };
+    if (unload && byteLength <= KEEPALIVE_LIMIT_BYTES) opts.keepalive = true;
+    setSyncState("saving");
+    syncInFlight = true;
+    const req = fetch("/api/review", opts)
+      .then((res) => (res.ok ? res.json().catch(() => null) : null))
+      .then((data) => {
+        if (data && data.ok === true) {
+          syncedVersion = Math.max(syncedVersion, postedVersion);
+          if (syncVersion === syncedVersion) {
+            setSyncState("synced");
+          } else {
+            setSyncState("saving");
+            scheduleLiveSync(120);
+          }
+          if (showToast) toast(t("syncSavedToast"));
+          return true;
+        }
+        setSyncState("error");
+        if (showToast) toast(t("syncErrorToast"));
+        return false;
+      })
+      .catch(() => {
+        setSyncState("error");
+        if (showToast) toast(t("syncErrorToast"));
+        return false;
+      })
+      .finally(() => {
+        if (syncPromise === req) {
+          syncInFlight = false;
+          syncPromise = null;
+        }
+      });
+    syncPromise = req;
+    return req;
+  }
+  async function flushLiveSync({ unload = false, showToast = false } = {}) {
+    if (!liveActive) return true;
+    flushPendingNotes();
+    const hadTimer = !!syncTimer;
+    if (syncTimer) { clearTimeout(syncTimer); syncTimer = 0; }
+    if (unload) {
+      if (hadTimer || syncVersion > syncedVersion) {
+        postLiveReview({ unload: true, showToast: false });
+      }
+      return true;
+    }
+    if (syncInFlight && syncPromise) {
+      try { await syncPromise; } catch { /* handled inside postLiveReview */ }
+    }
+    if (hadTimer || syncVersion > syncedVersion || showToast) {
+      return postLiveReview({ unload: false, showToast });
+    }
+    return true;
+  }
+  async function hydrateLiveReview() {
+    if (!liveActive || !liveConfig) return;
+    try {
+      const res = await fetch("/api/review", {
+        method: "GET",
+        headers: { "X-VS-Token": liveConfig.token },
+      });
+      if (!res.ok) {
+        hydrated = true;
+        setSyncState("error");
+        return;
+      }
+      const data = await res.json();
+      hydrated = true;
+      if (localEditedBeforeHydration) {
+        scheduleLiveSync(0);
+        return;
+      }
+      if (data && data.exists === true && data.review) {
+        ingestReview(data.review, { suppressSync: true });
+        syncedVersion = syncVersion;
+        setSyncState("synced");
+        return;
+      }
+      if (data && data.error) {
+        toast(t("syncHydrateWarn"));
+        setSyncState("synced");
+        return;
+      }
+      if (Object.keys(review).length > 0) {
+        syncVersion += 1;
+        scheduleLiveSync(0);
+        return;
+      }
+      syncedVersion = syncVersion;
+      setSyncState("synced");
+    } catch {
+      hydrated = true;
+      setSyncState("error");
+    }
+  }
+  async function pollLiveStatus() {
+    if (!liveActive || !liveConfig || document.hidden) return;
+    try {
+      const res = await fetch("/api/status", {
+        method: "GET",
+        headers: { "X-VS-Token": liveConfig.token },
+      });
+      if (!res.ok) {
+        setSyncState("error");
+        return;
+      }
+      const data = await res.json();
+      if (data && typeof data.report_mtime_ns === "number" && Number.isFinite(data.report_mtime_ns)) {
+        if (baselineReportMtimeNs === null) {
+          baselineReportMtimeNs = data.report_mtime_ns;
+        } else if (data.report_mtime_ns !== baselineReportMtimeNs) {
+          const rev = data.latest_revision_id ? String(data.latest_revision_id) : null;
+          pendingUpdateRev = rev && rev !== baselineRevId ? rev : null;
+          updateVisible = true;
+          renderLiveChrome();
+        }
+      }
+      if (syncVersion > syncedVersion) {
+        if (!syncInFlight && !syncTimer) scheduleLiveSync(0);
+      } else if (syncState === "error") {
+        setSyncState("synced");
+      }
+    } catch {
+      setSyncState("error");
+    }
+  }
+  function initLiveSync() {
+    liveConfig = parseLiveConfig();
+    liveActive = liveConfig !== null;
+    if (liveActive) baselineReportMtimeNs = liveConfig.report_mtime_ns;
+    renderLiveChrome();
+    if (!liveActive || !liveConfig) return;
+    const pill = $("#syncPill");
+    if (pill) pill.addEventListener("click", () => { flushLiveSync({ unload: false, showToast: true }); });
+    const reloadBtn = $("#updateReloadBtn");
+    if (reloadBtn) {
+      reloadBtn.addEventListener("click", async () => {
+        await flushLiveSync({ unload: false, showToast: false });
+        location.reload();
+      });
+    }
+    window.addEventListener("pagehide", () => { flushLiveSync({ unload: true }); });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushLiveSync({ unload: true });
+    });
+    hydrateLiveReview();
+    setInterval(pollLiveStatus, liveConfig.poll_ms);
+  }
+  function saveReview(opts) {
     try { localStorage.setItem(RKEY, JSON.stringify(review)); }
     catch { toast(t("importStorageFailed")); }
+    if (liveActive && !(opts && opts.suppressSync)) {
+      syncVersion += 1;
+      if (!hydrated) localEditedBeforeHydration = true;
+      scheduleLiveSync(300);
+    }
   }
   const statusOf = (id) => (review[id] && review[id].s) || null;
   const noteOf = (id) => String((review[id] && review[id].n) || "");
@@ -1572,6 +1850,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     set("#clearFilters", t("clearFilters"));
     attr("#lightbox", "aria-label", t("lightboxAria"));
     set("#lbCloseLabel", t("close"));
+    renderLiveChrome();
   }
 
   function toggleLang() {
@@ -2446,7 +2725,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     for (const timer of noteTimers.values()) clearTimeout(timer);
     noteTimers.clear();
   }
-  function ingestReview(payloadOrJson) {
+  function ingestReview(payloadOrJson, opts) {
     const empty = { ok: false, error: "bad-json", verified: 0, flagged: 0, noted: 0, ignored: 0 };
     let payload = payloadOrJson;
     if (typeof payload === "string") {
@@ -2486,7 +2765,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     review = imported;
     clearNoteTimers();
     noteOpen.clear();
-    saveReview();
+    saveReview({ suppressSync: !!(opts && opts.suppressSync) });
     BL.forEach((b) => applyReviewUI(b.block_id));
     KF.forEach((k) => updateFrameMarks(k.frame_id));
     updateProgress(); updateFilterCounts(); applyFilters();
@@ -2689,6 +2968,11 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   if (blockById.has(hashId)) activateBlock(hashId, { focus: false });
   else if (BL.length) activateBlock(BL[0].block_id, { scroll: false, focus: false });
   else if (KF.length) setFrame(KF[0].frame_id);
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initLiveSync, { once: true });
+  } else {
+    initLiveSync();
+  }
 })();
 </script>
 </body>

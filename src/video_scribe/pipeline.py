@@ -63,6 +63,7 @@ from video_scribe.revision import (
     apply_patch_to_document,
     build_revision_plan,
     cache_key,
+    default_review_path,
     extract_actionable_items,
     load_review_document,
     load_revision_history,
@@ -1030,22 +1031,63 @@ class VideoScribePipeline:
             artifact.warnings.append(history_warning)
         return artifact
 
+    def resolve_report_serve_target(
+        self,
+        job_id: str | None = None,
+        *,
+        work_dir: Path | None = None,
+    ) -> tuple[Path, str]:
+        """Resolve an existing job dir and authoritative ``job_id`` for ``report --serve``."""
+        resolved_work_dir = self._resolve_existing_job_dir(job_id, work_dir)
+        store = JobStore(resolved_work_dir)
+        document = self._require_merged_document(store)
+        return resolved_work_dir, document.job_id
+
+    def _resolve_review_input(
+        self,
+        review_path: str | Path | None,
+        job_id: str | None,
+        work_dir: Path | None,
+    ) -> tuple[Path, Path | None]:
+        """Resolve explicit ``review_path`` or auto-discover ``<work_dir>/review.json``."""
+        if review_path is not None:
+            return Path(review_path), None
+        if job_id is None and work_dir is None:
+            raise PipelineError(
+                "Provide --review, or a job id / --work-dir containing review.json"
+            )
+        target = self._resolve_existing_job_dir(job_id, work_dir)
+        candidate = default_review_path(target)
+        if not candidate.is_file():
+            raise PipelineError(
+                f"No review file found at {candidate}; pass --review or annotate "
+                "via 'video-scribe report --serve'"
+            )
+        return candidate, target
+
     def plan_revision(
         self,
-        review_path: str | Path,
+        review_path: str | Path | None = None,
         job_id: str | None = None,
         *,
         work_dir: Path | None = None,
         plan_output_path: Path | None = None,
     ) -> RevisionPlan:
         """Build (and persist) the zero-VLM revision plan for a review file."""
-        review = load_review_document(review_path)
-        target = self._resolve_existing_job_dir(
-            job_id,
-            work_dir,
-            inferred_job_id=(
-                review.job_id if job_id is None and work_dir is None else None
-            ),
+        resolved_review, pre_resolved_target = self._resolve_review_input(
+            review_path, job_id, work_dir
+        )
+        review = load_review_document(resolved_review)
+        target = (
+            pre_resolved_target
+            if pre_resolved_target is not None
+            else self._resolve_existing_job_dir(
+                job_id,
+                work_dir,
+                inferred_job_id=(
+                    review.job_id if job_id is None and work_dir is None else None
+                ),
+            )
         )
         store = JobStore(target)
         manifest = self._require_revisable_stage(store.load_manifest(), target)
@@ -1053,7 +1095,7 @@ class VideoScribePipeline:
         plan = build_revision_plan(
             job_id=manifest.job_id,
             work_dir=store.work_dir,
-            review_path=str(Path(review_path)),
+            review_path=str(resolved_review),
             document=document,
             review=review,
             keyframes=store.load_keyframes(),
@@ -1144,7 +1186,7 @@ class VideoScribePipeline:
 
     def revise_with_vlm(
         self,
-        review_path: str | Path,
+        review_path: str | Path | None = None,
         job_id: str | None = None,
         *,
         work_dir: Path | None = None,
@@ -1158,13 +1200,20 @@ class VideoScribePipeline:
         photo_enhance: str | None = None,
     ) -> RevisionApplyResult:
         """Revise actionable blocks through a VLM plug, caching every result."""
-        review = load_review_document(review_path)
-        target = self._resolve_existing_job_dir(
-            job_id,
-            work_dir,
-            inferred_job_id=(
-                review.job_id if job_id is None and work_dir is None else None
-            ),
+        resolved_review, pre_resolved_target = self._resolve_review_input(
+            review_path, job_id, work_dir
+        )
+        review = load_review_document(resolved_review)
+        target = (
+            pre_resolved_target
+            if pre_resolved_target is not None
+            else self._resolve_existing_job_dir(
+                job_id,
+                work_dir,
+                inferred_job_id=(
+                    review.job_id if job_id is None and work_dir is None else None
+                ),
+            )
         )
         store = JobStore(target)
         manifest = self._require_revisable_stage(store.load_manifest(), target)
@@ -1201,7 +1250,7 @@ class VideoScribePipeline:
         plan = build_revision_plan(
             job_id=manifest.job_id,
             work_dir=store.work_dir,
-            review_path=str(Path(review_path)),
+            review_path=str(resolved_review),
             document=document,
             review=review,
             keyframes=keyframes,
@@ -1295,7 +1344,7 @@ class VideoScribePipeline:
         patch = RevisionPatch(
             schema=REVISION_PATCH_SCHEMA,
             job_id=manifest.job_id,
-            review_path=str(Path(review_path)),
+            review_path=str(resolved_review),
             edits=edits,
         )
         result = self._apply_patch_and_cascade(
@@ -1305,7 +1354,7 @@ class VideoScribePipeline:
             document=document,
             keyframes=keyframes,
             source="vlm",
-            review_path=str(Path(review_path)),
+            review_path=str(resolved_review),
             output_dir=output_dir,
             export_options=export_options,
             run_export=run_export,
