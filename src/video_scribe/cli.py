@@ -407,6 +407,20 @@ def export_command(
             help="Figure rendering: hybrid, crop, or mermaid (default: config value)",
         ),
     ] = None,
+    render_mermaid: Annotated[
+        bool | None,
+        typer.Option(
+            "--render-mermaid/--no-render-mermaid",
+            help="Render Mermaid diagrams to high-DPI PNG for Word (default: config value)",
+        ),
+    ] = None,
+    mermaid_svg: Annotated[
+        bool | None,
+        typer.Option(
+            "--mermaid-svg/--no-mermaid-svg",
+            help="Also export sanitized Mermaid SVGs for Markdown (default: config value)",
+        ),
+    ] = None,
 ) -> None:
     """Re-export a stored merged document offline (no video or VLM calls)."""
     app_config = _load_config(config)
@@ -419,6 +433,12 @@ def export_command(
             summary = summary.model_copy(
                 update={"diagram_mode": DiagramMode(diagram_mode.lower())}
             )
+        if render_mermaid is not None:
+            summary = summary.model_copy(
+                update={"render_mermaid_for_docx": render_mermaid}
+            )
+        if mermaid_svg is not None:
+            summary = summary.model_copy(update={"export_mermaid_svg": mermaid_svg})
     except ValueError as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=2) from None
@@ -575,6 +595,20 @@ def revise_command(
             help="Figure rendering: hybrid, crop, or mermaid (default: config value)",
         ),
     ] = None,
+    render_mermaid: Annotated[
+        bool | None,
+        typer.Option(
+            "--render-mermaid/--no-render-mermaid",
+            help="Render Mermaid diagrams to high-DPI PNG for Word (default: config value)",
+        ),
+    ] = None,
+    mermaid_svg: Annotated[
+        bool | None,
+        typer.Option(
+            "--mermaid-svg/--no-mermaid-svg",
+            help="Also export sanitized Mermaid SVGs for Markdown (default: config value)",
+        ),
+    ] = None,
     no_export: Annotated[
         bool, typer.Option("--no-export", help="Skip the cascade document re-export")
     ] = False,
@@ -609,10 +643,18 @@ def revise_command(
         usage_error("--plan-only and --vlm require --review")
     if plan_out is not None and not plan_only:
         usage_error("--plan-out is only valid with --plan-only")
-    if plan_only and (no_export or no_report or formats or diagram_mode or embed_keyframes):
+    if plan_only and (
+        no_export
+        or no_report
+        or formats
+        or diagram_mode
+        or embed_keyframes
+        or render_mermaid is not None
+        or mermaid_svg is not None
+    ):
         usage_error(
             "--plan-only only writes the plan; drop --no-export, --no-report, "
-            "--format, --diagram-mode, and --embed-keyframes"
+            "--format, --diagram-mode, --embed-keyframes, --render-mermaid, and --mermaid-svg"
         )
     normalized_lang = lang.strip().lower().replace("_", "-").split("-", 1)[0]
     if normalized_lang not in SUPPORTED_REPORT_LOCALES:
@@ -633,6 +675,14 @@ def revise_command(
         if diagram_mode is not None:
             export_options = export_options.model_copy(
                 update={"diagram_mode": DiagramMode(diagram_mode.lower())}
+            )
+        if render_mermaid is not None:
+            export_options = export_options.model_copy(
+                update={"render_mermaid_for_docx": render_mermaid}
+            )
+        if mermaid_svg is not None:
+            export_options = export_options.model_copy(
+                update={"export_mermaid_svg": mermaid_svg}
             )
     except ValueError as exc:
         usage_error(str(exc))

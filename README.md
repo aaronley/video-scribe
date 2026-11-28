@@ -59,6 +59,23 @@ uv run video-scribe report --work-dir work/<job_id> --embed-keyframes --json
 
 图表块支持 **100% 离线 Mermaid 渲染 + 原图裁剪旁路对照**：内置 MIT `mermaid@11.17.2` 运行时随报告复制到 `report_vendor/mermaid.min.js`（不内联进 HTML，`--embed-keyframes` 下同样保持外置），图表卡片提供 `并排对照 / 原图 / Mermaid / 源码` 四档视图（缺裁剪图时自动降级为 `Mermaid / 源码` 两档），渲染出的 SVG 经 `DOMParser` 白名单净化后挂载（严格禁用 `innerHTML`，剔除脚本类节点与 `on*`/`javascript:` 属性），点击可放大；切换明暗主题会自动重绘全部图表，运行库缺失时页面优雅降级为琥珀色提示并保留原图与源码。
 
+#### 2.1 Word 原生嵌入 Mermaid 图表（Phase 5）
+
+Word 无法渲染 Mermaid 源码围栏块，因此导出 `.docx` 时默认复用内置 `mermaid.min.js` + 本机 headless Edge/Chrome，将每个有效图表在单次浏览器会话中批量栅格化为 240 DPI PNG，写入 `assets/<stem>_mermaid.png` 并原生嵌入（Pandoc 与 `python-docx` 兜底两条路径行为一致）。全流程零 Node.js、零 Playwright、零 CDN/外网依赖。
+
+```powershell
+# 关闭 Word Mermaid 渲染，保留旧行为（源码 + 原图裁剪）
+uv run video-scribe export --work-dir work/<job_id> -f docx --no-render-mermaid
+
+# Markdown 额外导出净化后的独立 SVG（assets/<stem>_mermaid.svg）
+uv run video-scribe export --work-dir work/<job_id> -f md --mermaid-svg
+
+# 指定浏览器：严格只使用该路径，缺失时报明确诊断并降级，绝不猜测其他浏览器
+$env:VIDEO_SCRIBE_BROWSER = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+```
+
+渲染失败（无浏览器、超时、图表类型不支持）不会中断导出：`hybrid` 模式优先回退原图裁剪，无裁剪时保留源码块；`crop` 模式完全不启动浏览器。YAML 可用 `export.render_mermaid_for_docx` / `export.export_mermaid_svg` 设定默认值，CLI 的三态参数仅在显式传入时覆盖配置。
+
 ### 3. 离线两段式（零 VLM 扫描 + 外部批次导入）
 
 ```powershell

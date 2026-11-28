@@ -5,9 +5,15 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
+from video_scribe.export.mermaid_render import (
+    MermaidRendererFn,
+    _is_valid_mermaid,
+    materialize_mermaid_assets,
+)
 from video_scribe.schemas.document_ir import (
     BlockType,
     DiagramMode,
@@ -16,33 +22,6 @@ from video_scribe.schemas.document_ir import (
 )
 from video_scribe.schemas.export import ExportArtifact, ExportFormat, ExportOptions
 
-_MERMAID_KEYWORDS = {
-    "graph",
-    "flowchart",
-    "sequencediagram",
-    "classdiagram",
-    "statediagram",
-    "statediagram-v2",
-    "erdiagram",
-    "journey",
-    "gantt",
-    "pie",
-    "quadrantchart",
-    "requirementdiagram",
-    "gitgraph",
-    "c4context",
-    "mindmap",
-    "timeline",
-    "zenuml",
-    "sankey-beta",
-    "xychart-beta",
-    "block-beta",
-    "packet-beta",
-    "architecture-beta",
-    "kanban",
-    "radar-beta",
-    "treemap-beta",
-}
 _LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _INVALID_STEM_RE = re.compile(r"[^\w.-]+")
 _WINDOWS_RESERVED_STEMS = frozenset(
@@ -140,15 +119,12 @@ def _asset_link(block: DocumentBlock, asset_names: dict[str, str]) -> str | None
     return f"assets/{name}"
 
 
-def _is_valid_mermaid(code: str | None) -> bool:
-    if not code:
-        return False
-    stripped = code.strip()
-    if len(stripped) < 8 or len(stripped) > 50_000:
-        return False
-    first_line = stripped.splitlines()[0].strip()
-    token = first_line.split()[0].rstrip(";:").lower()
-    return token in _MERMAID_KEYWORDS
+def count_assets(output_dir: Path) -> int:
+    """Count real files currently present under ``output_dir/assets``."""
+    assets = Path(output_dir) / "assets"
+    if not assets.is_dir():
+        return 0
+    return sum(1 for path in assets.rglob("*") if path.is_file())
 
 
 def _escape_cell(cell: str) -> str:
@@ -200,22 +176,46 @@ def _render_figure(
     mode: DiagramMode,
     asset_names: dict[str, str],
     warnings: list[str],
+    *,
+    mermaid_image: str | None = None,
+    replace_crop_with_mermaid_image: bool = False,
+    omit_mermaid_source_when_crop_present: bool = False,
+    mermaid_crop_fallback: bool = False,
+    image_alt: str | None = None,
 ) -> str:
     link = _asset_link(block, asset_names)
     caption = " ".join(block.text.split())
     valid_mermaid = _is_valid_mermaid(block.mermaid_code)
     alt = caption.replace("]", ")").replace("[", "(") or block.figure_type or "Figure"
+    rendered_alt = image_alt or alt
+    label = block.block_id or "(unnamed)"
 
     mermaid_part = f"```mermaid\n{(block.mermaid_code or '').strip()}\n```" if valid_mermaid else ""
     image_part = f"![{alt}]({link})" if link else ""
+    mermaid_image_part = f"![{rendered_alt}]({mermaid_image})" if mermaid_image else ""
     parts: list[str] = []
 
     if mode == DiagramMode.MERMAID:
-        if valid_mermaid:
+        if mermaid_image_part:
+            parts.append(mermaid_image_part)
+        elif valid_mermaid and image_part and (
+            omit_mermaid_source_when_crop_present or mermaid_crop_fallback
+        ):
+            parts.append(image_part)
+            warnings.append(
+                f"Figure {label}: Mermaid rendering unavailable or disabled, "
+                "embedded crop instead"
+            )
+        elif valid_mermaid:
             parts.append(mermaid_part)
+            if mermaid_crop_fallback:
+                warnings.append(
+                    f"Figure {label}: Mermaid rendering unavailable or disabled, "
+                    "kept Mermaid source"
+                )
         elif image_part:
             parts.append(image_part)
-            warnings.append(f"Figure {block.block_id or '(unnamed)'}: invalid Mermaid, used crop")
+            warnings.append(f"Figure {label}: invalid Mermaid, used crop")
         else:
             parts.append(f"*[Figure unavailable: {alt}]*")
     elif mode == DiagramMode.CROP:
@@ -223,16 +223,26 @@ def _render_figure(
             parts.append(image_part)
         elif valid_mermaid:
             parts.append(mermaid_part)
-            warnings.append(f"Figure {block.block_id or '(unnamed)'}: crop missing, used Mermaid")
+            warnings.append(f"Figure {label}: crop missing, used Mermaid")
         else:
             parts.append(f"*[Figure unavailable: {alt}]*")
     else:  # HYBRID
-        if mermaid_part:
-            parts.append(mermaid_part)
-        if image_part:
+        if mermaid_image_part:
+            parts.append(mermaid_image_part)
+            if image_part and not replace_crop_with_mermaid_image:
+                parts.append(image_part)
+        elif omit_mermaid_source_when_crop_present and valid_mermaid and image_part:
             parts.append(image_part)
-        if not parts:
-            parts.append(f"*[Figure unavailable: {alt}]*")
+            warnings.append(
+                f"Figure {label}: Mermaid render unavailable, embedded crop instead"
+            )
+        else:
+            if mermaid_part:
+                parts.append(mermaid_part)
+            if image_part:
+                parts.append(image_part)
+            if not parts:
+                parts.append(f"*[Figure unavailable: {alt}]*")
 
     if caption and not caption.startswith("*["):
         parts.append(f"*{caption}*")
@@ -252,9 +262,14 @@ def render_markdown(
     options: ExportOptions,
     *,
     asset_names: dict[str, str] | None = None,
+    mermaid_image_map: Mapping[int, str] | None = None,
+    replace_crop_with_mermaid_image: bool = False,
+    omit_mermaid_source_when_crop_present: bool = False,
+    mermaid_crop_fallback: bool = False,
 ) -> tuple[str, list[str]]:
     """Render the merged IR to clean GFM, returning ``(text, warnings)``."""
     names = asset_names if asset_names is not None else {}
+    image_map = mermaid_image_map or {}
     warnings: list[str] = []
     sections: list[str] = []
 
@@ -263,7 +278,7 @@ def render_markdown(
         sections.append(f"# {title}")
 
     footnote_index = 0
-    for block in document.blocks:
+    for block_index, block in enumerate(document.blocks):
         rendered = ""
         if block.block_type == BlockType.HEADING:
             level = max(1, min(6, block.heading_level or 2))
@@ -280,7 +295,21 @@ def render_markdown(
         elif block.block_type == BlockType.EQUATION:
             rendered = _render_equation(block)
         elif block.block_type == BlockType.FIGURE:
-            rendered = _render_figure(block, options.diagram_mode, names, warnings)
+            mapped = image_map.get(block_index)
+            rendered = _render_figure(
+                block,
+                options.diagram_mode,
+                names,
+                warnings,
+                mermaid_image=mapped,
+                replace_crop_with_mermaid_image=replace_crop_with_mermaid_image,
+                omit_mermaid_source_when_crop_present=omit_mermaid_source_when_crop_present,
+                mermaid_crop_fallback=mermaid_crop_fallback,
+                image_alt=(
+                    " ".join(block.text.split())
+                    or (block.figure_type or "diagram")
+                ),
+            )
         elif block.block_type == BlockType.CALLOUT:
             rendered = "\n".join(
                 f"> {line}" if line.strip() else ">"
@@ -317,13 +346,48 @@ def export_markdown(
     options: ExportOptions,
     *,
     source_assets_dir: Path | None = None,
+    render_mermaid_svg: bool | None = None,
+    mermaid_svg_map: Mapping[int, str] | None = None,
+    mermaid_renderer: MermaidRendererFn | None = None,
+    sync_source_assets: bool = True,
 ) -> ExportArtifact:
     """Write ``<title>.md`` plus copied ``assets/`` and return the artifact record."""
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    assets_count, asset_warnings = sync_assets(source_assets_dir, output)
+    warnings: list[str] = []
+    if sync_source_assets:
+        _synced, asset_warnings = sync_assets(source_assets_dir, output)
+        warnings.extend(asset_warnings)
+
+    effective_export_svg = (
+        render_mermaid_svg
+        if render_mermaid_svg is not None
+        else bool(getattr(options, "export_mermaid_svg", False))
+    )
+    svg_map: Mapping[int, str] | None = (
+        dict(mermaid_svg_map) if mermaid_svg_map is not None else None
+    )
+    if (
+        svg_map is None
+        and effective_export_svg
+        and options.diagram_mode != DiagramMode.CROP
+    ):
+        _png_unused, svg_map = materialize_mermaid_assets(
+            doc,
+            output,
+            write_png=False,
+            write_svg=True,
+            renderer=mermaid_renderer,
+            warnings=warnings,
+        )
+
     asset_names = _assets_exist(output)
-    text, render_warnings = render_markdown(doc, options, asset_names=asset_names)
+    text, render_warnings = render_markdown(
+        doc,
+        options,
+        asset_names=asset_names,
+        mermaid_image_map=svg_map,
+    )
     path = output / f"{output_stem(doc)}.md"
     path.write_text(text, encoding="utf-8")
     return ExportArtifact(
@@ -331,8 +395,8 @@ def export_markdown(
         path=str(path),
         size_bytes=path.stat().st_size,
         engine="native-markdown",
-        assets_count=assets_count,
-        warnings=asset_warnings + render_warnings,
+        assets_count=count_assets(output),
+        warnings=warnings + render_warnings,
     )
 
 

@@ -6,21 +6,28 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 from docx import Document as DocxDocument
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
+from PIL import Image
 
 from video_scribe.export.markdown import (
     _assets_exist,
     _is_valid_mermaid,
     _render_list,
+    count_assets,
     output_stem,
     render_markdown,
     should_prepend_title,
     sync_assets,
+)
+from video_scribe.export.mermaid_render import (
+    MermaidRendererFn,
+    materialize_mermaid_assets,
 )
 from video_scribe.schemas.document_ir import (
     BlockType,
@@ -384,14 +391,75 @@ def _write_pandoc_input(
     options: ExportOptions,
     output: Path,
     warnings: list[str],
+    *,
+    mermaid_png_map: Mapping[int, str] | None = None,
+    render_mermaid: bool = False,
 ) -> Path:
     asset_names = _assets_exist(output)
-    text, markdown_warnings = render_markdown(document, options, asset_names=asset_names)
+    text, markdown_warnings = render_markdown(
+        document,
+        options,
+        asset_names=asset_names,
+        mermaid_image_map=mermaid_png_map,
+        replace_crop_with_mermaid_image=True,
+        omit_mermaid_source_when_crop_present=render_mermaid,
+        mermaid_crop_fallback=True,
+    )
     warnings.extend(markdown_warnings)
     prepared = _prepare_pandoc_markdown(text)
     path = output / f".{output_stem(document)}.pandoc-input.md"
     path.write_text(prepared, encoding="utf-8")
     return path
+
+
+def _needs_dedicated_pandoc_input(
+    document: MergedDocument,
+    options: ExportOptions,
+    *,
+    effective_export_svg: bool,
+    effective_render_mermaid: bool,
+    mermaid_png_map: Mapping[int, str] | None,
+) -> bool:
+    """True when a ``.docx``-specific Pandoc input must be generated.
+
+    Reusing a Markdown export that may contain ``.svg`` links or raw Mermaid
+    source would leak non-embeddable content into Word, so any Mermaid-bearing
+    document outside ``crop`` mode is always rebuilt from the IR, regardless of
+    whether interactive Mermaid rendering is currently enabled.
+    """
+    if mermaid_png_map:
+        return True
+    if options.diagram_mode == DiagramMode.CROP:
+        return False
+    if effective_export_svg:
+        return True
+    return any(
+        block.block_type == BlockType.FIGURE and _is_valid_mermaid(block.mermaid_code)
+        for block in document.blocks
+    )
+
+
+def _fit_image_inches(
+    image_path: Path,
+    *,
+    max_width_in: float = 6.0,
+    max_height_in: float = 7.5,
+) -> tuple[float, float] | None:
+    """Fit an image into Word's printable box while preserving aspect ratio."""
+    try:
+        with Image.open(image_path) as image:
+            width_px, height_px = image.size
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    if width_px <= 0 or height_px <= 0:
+        return None
+    aspect = width_px / height_px
+    width_in = max_width_in
+    height_in = width_in / aspect
+    if height_in > max_height_in:
+        height_in = max_height_in
+        width_in = height_in * aspect
+    return width_in, height_in
 
 
 def _run_pandoc(
@@ -511,34 +579,72 @@ def _add_figure(
     output: Path,
     source_assets_dir: Path | None,
     warnings: list[str],
+    *,
+    mermaid_png: str | None = None,
+    render_mermaid: bool = False,
 ) -> None:
     image_path = _resolve_figure_path(block, output, source_assets_dir)
     valid_mermaid = _is_valid_mermaid(block.mermaid_code)
     caption = " ".join(block.text.split())
+    label = block.block_id or "(unnamed)"
+    mode = options.diagram_mode
+    rendered_path = (
+        Path(mermaid_png)
+        if mermaid_png and Path(mermaid_png).is_absolute()
+        else (output / mermaid_png if mermaid_png else None)
+    )
+    if rendered_path is not None and not rendered_path.is_file():
+        rendered_path = None
 
-    show_mermaid = valid_mermaid and options.diagram_mode in {
-        DiagramMode.HYBRID,
-        DiagramMode.MERMAID,
-    }
-    show_image = image_path is not None and options.diagram_mode in {
-        DiagramMode.HYBRID,
-        DiagramMode.CROP,
-    }
-    if options.diagram_mode == DiagramMode.MERMAID and not valid_mermaid:
-        show_image = image_path is not None
-        if show_image:
+    embed_path: Path | None = None
+    show_mermaid = False
+
+    if mode == DiagramMode.CROP:
+        if image_path is not None:
+            embed_path = image_path
+        elif valid_mermaid:
+            show_mermaid = True
+            warnings.append(f"Figure {label}: crop missing, rendered Mermaid source")
+    elif rendered_path is not None and valid_mermaid:
+        embed_path = rendered_path
+    elif valid_mermaid and mode == DiagramMode.MERMAID:
+        if image_path is not None:
+            embed_path = image_path
             warnings.append(
-                f"Figure {block.block_id or '(unnamed)'}: invalid Mermaid, embedded crop instead"
+                f"Figure {label}: Mermaid rendering unavailable or disabled, "
+                "embedded crop instead"
             )
-    if options.diagram_mode == DiagramMode.CROP and not show_image and valid_mermaid:
-        show_mermaid = True
-        warnings.append(
-            f"Figure {block.block_id or '(unnamed)'}: crop missing, rendered Mermaid source"
-        )
+        else:
+            show_mermaid = True
+            warnings.append(
+                f"Figure {label}: Mermaid rendering unavailable or disabled, "
+                "kept Mermaid source"
+            )
+    elif valid_mermaid:  # HYBRID
+        if render_mermaid:
+            if image_path is not None:
+                embed_path = image_path
+                warnings.append(
+                    f"Figure {label}: Mermaid render unavailable, embedded crop instead"
+                )
+            else:
+                show_mermaid = True
+                warnings.append(
+                    f"Figure {label}: Mermaid render unavailable, kept Mermaid source"
+                )
+        else:
+            show_mermaid = True
+            embed_path = image_path
+    else:
+        embed_path = image_path
+        if mode == DiagramMode.MERMAID and image_path is not None:
+            warnings.append(
+                f"Figure {label}: invalid Mermaid, embedded crop instead"
+            )
 
     if show_mermaid:
-        label = document.add_paragraph()
-        label_run = label.add_run(f"Mermaid source ({block.figure_type or 'diagram'})")
+        label_paragraph = document.add_paragraph()
+        label_run = label_paragraph.add_run(f"Mermaid source ({block.figure_type or 'diagram'})")
         label_run.bold = True
         mermaid_block = DocumentBlock(
             block_type=BlockType.CODE,
@@ -546,15 +652,24 @@ def _add_figure(
             code_language="mermaid",
         )
         _add_code(document, mermaid_block)
-    if show_image and image_path is not None:
+    if embed_path is not None:
         try:
-            document.add_picture(str(image_path), width=Inches(6.0))
+            fitted = _fit_image_inches(embed_path)
+            if fitted is not None:
+                width_in, height_in = fitted
+                document.add_picture(
+                    str(embed_path),
+                    width=Inches(width_in),
+                    height=Inches(height_in),
+                )
+            else:
+                document.add_picture(str(embed_path), width=Inches(6.0))
         except Exception as exc:
             warnings.append(
-                f"Figure {block.block_id or '(unnamed)'}: could not embed image "
+                f"Figure {label}: could not embed image "
                 f"({exc.__class__.__name__})"
             )
-            document.add_paragraph(f"[Figure unavailable: {image_path.name}]")
+            document.add_paragraph(f"[Figure unavailable: {embed_path.name}]")
     elif not show_mermaid:
         document.add_paragraph(f"[Figure unavailable: {caption or block.figure_type or 'figure'}]")
 
@@ -581,6 +696,9 @@ def _build_python_docx(
     output: Path,
     source_assets_dir: Path | None,
     warnings: list[str],
+    *,
+    mermaid_png_map: Mapping[int, str] | None = None,
+    render_mermaid: bool = False,
 ) -> None:
     document = DocxDocument()
     _configure_styles(document)
@@ -589,8 +707,9 @@ def _build_python_docx(
     if should_prepend_title(document_ir):
         document.add_heading(title, level=1)
 
+    png_map = mermaid_png_map or {}
     footnote_index = 0
-    for block in document_ir.blocks:
+    for block_index, block in enumerate(document_ir.blocks):
         if block.block_type == BlockType.HEADING:
             level = max(1, min(6, block.heading_level or 2))
             prefix = f"{block.heading_numbering} " if block.heading_numbering else ""
@@ -628,7 +747,16 @@ def _build_python_docx(
             run.font.name = "Cambria Math"
             run.italic = True
         elif block.block_type == BlockType.FIGURE:
-            _add_figure(document, block, options, output, source_assets_dir, warnings)
+            _add_figure(
+                document,
+                block,
+                options,
+                output,
+                source_assets_dir,
+                warnings,
+                mermaid_png=png_map.get(block_index),
+                render_mermaid=render_mermaid,
+            )
         elif block.block_type == BlockType.CALLOUT:
             paragraph = document.add_paragraph()
             paragraph.paragraph_format.left_indent = Inches(0.25)
@@ -657,18 +785,60 @@ def export_docx(
     *,
     markdown_path: Path | None = None,
     source_assets_dir: Path | None = None,
+    render_mermaid: bool | None = None,
+    mermaid_png_map: Mapping[int, str] | None = None,
+    mermaid_renderer: MermaidRendererFn | None = None,
+    sync_source_assets: bool = True,
 ) -> ExportArtifact:
     """Export Word, preferring Pandoc when available and falling back to python-docx."""
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    assets_count, warnings = sync_assets(source_assets_dir, output)
+    warnings: list[str] = []
+    if sync_source_assets:
+        _synced, asset_warnings = sync_assets(source_assets_dir, output)
+        warnings.extend(asset_warnings)
+
+    effective_render_mermaid = (
+        render_mermaid
+        if render_mermaid is not None
+        else bool(getattr(options, "render_mermaid_for_docx", True))
+    )
+    effective_export_svg = bool(getattr(options, "export_mermaid_svg", False))
+    png_map: Mapping[int, str] | None = (
+        dict(mermaid_png_map) if mermaid_png_map is not None else None
+    )
+    if (
+        png_map is None
+        and effective_render_mermaid
+        and options.diagram_mode != DiagramMode.CROP
+    ):
+        png_map, _materialize_warnings = materialize_mermaid_assets(
+            doc,
+            output,
+            write_png=True,
+            write_svg=False,
+            renderer=mermaid_renderer,
+            warnings=warnings,
+        )
+
     target = output / f"{output_stem(doc)}.docx"
     pandoc = _pandoc_executable()
+    dedicated_input = _needs_dedicated_pandoc_input(
+        doc,
+        options,
+        effective_export_svg=effective_export_svg,
+        effective_render_mermaid=effective_render_mermaid,
+        mermaid_png_map=png_map,
+    )
 
     if options.prefer_pandoc and pandoc is not None:
         temporary_input: Path | None = None
         try:
-            if markdown_path is not None and Path(markdown_path).is_file():
+            if (
+                not dedicated_input
+                and markdown_path is not None
+                and Path(markdown_path).is_file()
+            ):
                 raw_markdown = Path(markdown_path).read_text(encoding="utf-8")
                 prepared_markdown = _prepare_pandoc_markdown(raw_markdown)
                 if prepared_markdown != raw_markdown:
@@ -678,7 +848,14 @@ def export_docx(
                 else:
                     pandoc_input = Path(markdown_path)
             else:
-                pandoc_input = _write_pandoc_input(doc, options, output, warnings)
+                pandoc_input = _write_pandoc_input(
+                    doc,
+                    options,
+                    output,
+                    warnings,
+                    mermaid_png_map=png_map,
+                    render_mermaid=effective_render_mermaid,
+                )
                 temporary_input = pandoc_input
             if _run_pandoc(pandoc, pandoc_input, target, output, options, warnings):
                 return ExportArtifact(
@@ -686,7 +863,7 @@ def export_docx(
                     path=str(target),
                     size_bytes=target.stat().st_size,
                     engine="pandoc",
-                    assets_count=assets_count,
+                    assets_count=count_assets(output),
                     warnings=warnings,
                 )
         except Exception as exc:
@@ -700,12 +877,21 @@ def export_docx(
     target.unlink(missing_ok=True)
     if pandoc is None and options.prefer_pandoc:
         warnings.append("Pandoc not found on PATH; using python-docx fallback")
-    _build_python_docx(doc, target, options, output, source_assets_dir, warnings)
+    _build_python_docx(
+        doc,
+        target,
+        options,
+        output,
+        source_assets_dir,
+        warnings,
+        mermaid_png_map=png_map,
+        render_mermaid=effective_render_mermaid,
+    )
     return ExportArtifact(
         format=ExportFormat.DOCX,
         path=str(target),
         size_bytes=target.stat().st_size,
         engine="python-docx",
-        assets_count=assets_count,
+        assets_count=count_assets(output),
         warnings=warnings,
     )

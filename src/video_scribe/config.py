@@ -75,6 +75,9 @@ class StitchingConfig(BaseModel):
 class ExportConfig(ExportOptions):
     """Export configuration inheriting the ExportOptions contract directly."""
 
+    render_mermaid_for_docx: bool = True
+    export_mermaid_svg: bool = False
+
 
 class EnvOverrides(BaseSettings):
     model_config = SettingsConfigDict(

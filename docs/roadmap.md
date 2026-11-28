@@ -11,22 +11,19 @@
 - **Phase 2**：离线两段式工作流（`scan` / `import-batches`）、合成录屏基准测试（`benchmark`）、防抖/去重/路径安全加固。
 - **Phase 3 – 3.3**：100% 离线可交互 HTML 抽检报告（`report`）— 左右联动与接缝定位、原生中文 UI 与即时 `中/EN` 切换、离线 Mermaid 11 渲染与原图/Mermaid 四档并排对照、块级修订批注与 `video-scribe-review/1.1` 导出。
 - **Phase 4 – 4.1（提案 A）**：审阅回修闭环 — `video-scribe revise`（`--plan-only` / `--apply-patch` / `--vlm` 断点缓存 + 一键级联重导出）、离线报告审阅 JSON 导入、“刚修订”高亮筛选、**块内修订前后 Diff 对比视图**与**左侧修订历史时间轴面板**。
+- **Phase 5（待办 B）**：Word (`.docx`) 与 Markdown 原生嵌入离线 Mermaid 高清重绘图 — 复用内置 `mermaid@11.17.2` + 本机 headless Edge/Chrome 单次批量离线产出净化 `.svg` 与 240 DPI 白底 `.png`，覆盖 Pandoc 与 `python-docx` 双路径原生嵌图、反 `.svg` 泄漏保护、三态 CLI 开关与优雅降级。
 
 ---
 
 ## 进行中（Active）
 
-> 当前无进行中的新阶段；Phase 4.1 收尾后按需从下方待办提案立项。
+> 当前无进行中的新阶段；可从下方待办提案按需立项。
 
 ---
 
 ## 后续待办提案（Backlog — 待决策是否启动）
 
 以下提案已记录归档，后续按实际使用优先级由人工拍板决定是否立项推进：
-
-### 待办 B：Word (`.docx`) 原生嵌入离线 Mermaid 高清重绘图
-- **痛点**：HTML 报告已实现 100% 离线 Mermaid 矢量渲染，但 Word (`.docx`) 中仍仅嵌入原图裁剪 PNG 与 Mermaid 源码块（Word 本身不渲染 Mermaid 语法）。
-- **规划方向**：复用仓库内置 MIT `mermaid.min.js` + 本地系统 headless Edge/Chrome（零外网、零 Node.js 依赖），在 `export` 阶段将图表 Mermaid 渲染为高 DPI PNG/SVG 嵌入 `.docx`（并支持 Markdown 导出纯净 SVG 配图），配合 `diagram_mode: hybrid | mermaid | crop` 输出出版级配图。
 
 ### 待办 C：屏摄/翻拍视频画质增强管线（去摩尔纹 / 白底去阴影）
 - **痛点**：手机翻拍屏幕录屏常带有像素网格摩尔纹、反光灰雾与轻微斜视角，裁剪出的插图观感偏暗。
