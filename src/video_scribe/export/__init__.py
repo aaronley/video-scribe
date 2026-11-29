@@ -1,10 +1,11 @@
-"""Export orchestration for Markdown, Word, JSON IR, and provenance artifacts."""
+"""Export orchestration for Markdown, Word, PDF, Obsidian, Notion, JSON IR, and provenance."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 from video_scribe.export.docx import export_docx
+from video_scribe.export.knowledge_base import export_notion, export_obsidian
 from video_scribe.export.markdown import (
     export_json_ir,
     export_markdown,
@@ -17,6 +18,11 @@ from video_scribe.export.mermaid_render import (
     MermaidRendererFn,
     materialize_mermaid_assets,
 )
+from video_scribe.export.pdf import (
+    export_pdf,
+    pdf_engine_available,
+    render_print_html,
+)
 from video_scribe.export.report import (
     ReportArtifact,
     build_report_payload,
@@ -24,6 +30,7 @@ from video_scribe.export.report import (
     format_timestamp_label,
 )
 from video_scribe.export.review_server import ReviewSyncServer
+from video_scribe.ingest.subtitles import redact_secrets
 from video_scribe.schemas.document_ir import DiagramMode, MergedDocument
 from video_scribe.schemas.export import (
     ExportArtifact,
@@ -35,8 +42,19 @@ from video_scribe.schemas.export import (
 _FORMAT_ORDER = {
     ExportFormat.MARKDOWN: 0,
     ExportFormat.DOCX: 1,
-    ExportFormat.JSON_IR: 2,
+    ExportFormat.PDF: 2,
+    ExportFormat.OBSIDIAN: 3,
+    ExportFormat.NOTION: 4,
+    ExportFormat.JSON_IR: 5,
 }
+_PNG_FORMATS = frozenset(
+    {
+        ExportFormat.DOCX,
+        ExportFormat.PDF,
+        ExportFormat.OBSIDIAN,
+        ExportFormat.NOTION,
+    }
+)
 
 
 def export_document(
@@ -49,6 +67,7 @@ def export_document(
     render_mermaid_svg: bool | None = None,
     mermaid_renderer: MermaidRendererFn | None = None,
     include_toc: bool = False,
+    isolate_format_errors: bool = False,
 ) -> ExportResult:
     """Export every requested format into ``output_dir`` and write provenance."""
     output = Path(output_dir)
@@ -71,7 +90,7 @@ def export_document(
         if render_mermaid_svg is not None
         else bool(getattr(options, "export_mermaid_svg", False))
     )
-    need_png = ExportFormat.DOCX in ordered and effective_render_mermaid
+    need_png = any(fmt in _PNG_FORMATS for fmt in ordered) and effective_render_mermaid
     need_svg = ExportFormat.MARKDOWN in ordered and effective_export_svg
     png_map: dict[int, str] = {}
     svg_map: dict[int, str] = {}
@@ -86,39 +105,86 @@ def export_document(
         )
 
     for fmt in ordered:
-        if fmt == ExportFormat.MARKDOWN:
-            markdown_artifact = export_markdown(
-                doc,
-                output,
-                options,
-                source_assets_dir=None,
-                sync_source_assets=False,
-                render_mermaid_svg=render_mermaid_svg,
-                mermaid_svg_map=svg_map,
-                mermaid_renderer=mermaid_renderer,
-                include_toc=include_toc,
+        try:
+            if fmt == ExportFormat.MARKDOWN:
+                markdown_artifact = export_markdown(
+                    doc,
+                    output,
+                    options,
+                    source_assets_dir=None,
+                    sync_source_assets=False,
+                    render_mermaid_svg=render_mermaid_svg,
+                    mermaid_svg_map=svg_map,
+                    mermaid_renderer=mermaid_renderer,
+                    include_toc=include_toc,
+                )
+                markdown_artifact.warnings = shared_warnings + markdown_artifact.warnings
+                artifacts.append(markdown_artifact)
+            elif fmt == ExportFormat.DOCX:
+                docx_artifact = export_docx(
+                    doc,
+                    output,
+                    options,
+                    markdown_path=(
+                        Path(markdown_artifact.path)
+                        if markdown_artifact is not None
+                        else None
+                    ),
+                    source_assets_dir=None,
+                    sync_source_assets=False,
+                    render_mermaid=render_mermaid,
+                    mermaid_png_map=png_map,
+                    mermaid_renderer=mermaid_renderer,
+                    include_toc=include_toc,
+                )
+                docx_artifact.warnings = shared_warnings + docx_artifact.warnings
+                artifacts.append(docx_artifact)
+            elif fmt == ExportFormat.PDF:
+                pdf_artifact = export_pdf(
+                    doc,
+                    output,
+                    options,
+                    mermaid_png_map=png_map,
+                    include_toc=include_toc,
+                )
+                pdf_artifact.warnings = shared_warnings + pdf_artifact.warnings
+                artifacts.append(pdf_artifact)
+            elif fmt == ExportFormat.OBSIDIAN:
+                obsidian_artifact = export_obsidian(
+                    doc,
+                    output,
+                    options,
+                    mermaid_png_map=png_map,
+                    include_toc=include_toc,
+                )
+                obsidian_artifact.warnings = shared_warnings + obsidian_artifact.warnings
+                artifacts.append(obsidian_artifact)
+            elif fmt == ExportFormat.NOTION:
+                notion_artifact = export_notion(
+                    doc,
+                    output,
+                    options,
+                    mermaid_png_map=png_map,
+                    include_toc=include_toc,
+                )
+                notion_artifact.warnings = shared_warnings + notion_artifact.warnings
+                artifacts.append(notion_artifact)
+            elif fmt == ExportFormat.JSON_IR:
+                artifacts.append(export_json_ir(doc, output))
+        except Exception as exc:  # noqa: BLE001 - optional per-format error isolation
+            if not isolate_format_errors:
+                raise
+            safe_reason = redact_secrets(str(exc) or exc.__class__.__name__, ())
+            artifacts.append(
+                ExportArtifact(
+                    format=fmt,
+                    path="",
+                    size_bytes=0,
+                    engine="failed",
+                    assets_count=0,
+                    warnings=[safe_reason],
+                )
             )
-            markdown_artifact.warnings = shared_warnings + markdown_artifact.warnings
-            artifacts.append(markdown_artifact)
-        elif fmt == ExportFormat.DOCX:
-            docx_artifact = export_docx(
-                doc,
-                output,
-                options,
-                markdown_path=(
-                    Path(markdown_artifact.path) if markdown_artifact is not None else None
-                ),
-                source_assets_dir=None,
-                sync_source_assets=False,
-                render_mermaid=render_mermaid,
-                mermaid_png_map=png_map,
-                mermaid_renderer=mermaid_renderer,
-                include_toc=include_toc,
-            )
-            docx_artifact.warnings = shared_warnings + docx_artifact.warnings
-            artifacts.append(docx_artifact)
-        elif fmt == ExportFormat.JSON_IR:
-            artifacts.append(export_json_ir(doc, output))
 
     provenance_path: str | None = None
     if options.include_provenance_json:
@@ -142,8 +208,13 @@ __all__ = [
     "export_inspection_report",
     "export_json_ir",
     "export_markdown",
+    "export_notion",
+    "export_obsidian",
+    "export_pdf",
     "format_timestamp_label",
     "output_stem",
+    "pdf_engine_available",
     "render_markdown",
+    "render_print_html",
     "write_provenance",
 ]

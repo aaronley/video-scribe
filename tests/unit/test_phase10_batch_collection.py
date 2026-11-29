@@ -588,5 +588,5 @@ class TestEndToEndBatchExtractAndCLI:
         dummy_dir.mkdir()
         bad_sub = runner.invoke(app, ["batch-extract", str(dummy_dir), "--subtitles", "invalid"])
         assert bad_sub.exit_code == 2
-        bad_fmt = runner.invoke(app, ["batch-extract", str(dummy_dir), "-f", "pdf"])
+        bad_fmt = runner.invoke(app, ["batch-extract", str(dummy_dir), "-f", "epub"])
         assert bad_fmt.exit_code == 2

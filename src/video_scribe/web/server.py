@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -19,8 +21,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from PIL import Image
 from pydantic import ValidationError
 
 from video_scribe import __version__
@@ -31,6 +34,7 @@ from video_scribe.config import (
     AppConfig,
     RecognitionConfig,
 )
+from video_scribe.export.pdf import pdf_engine_available
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.export.review_server import (
     ALLOWED_STATIC_DIRS,
@@ -49,11 +53,19 @@ from video_scribe.ingest.images import (
     discover_images,
 )
 from video_scribe.ingest.subtitles import redact_secrets
+from video_scribe.mcp.installer import (
+    SUPPORTED_MCP_CLIENTS,
+    detect_mcp_clients,
+    install_mcp_client,
+)
 from video_scribe.pipeline import (
     PipelineError,
+    SelectionValidationError,
     VideoScribePipeline,
     _accepts_keyword,
+    _is_full_roi,
     _plain_job_dir_name,
+    normalize_roi_norm,
 )
 from video_scribe.recognition.openai_vlm import (
     check_vlm_endpoint,
@@ -69,7 +81,22 @@ from video_scribe.revision import (
     load_revision_history,
 )
 from video_scribe.schemas.export import ExportFormat
-from video_scribe.schemas.video import MotionMode
+from video_scribe.schemas.pipeline import JobStatus
+from video_scribe.schemas.video import FrameTriggerKind, KeyframeRecord, MotionMode
+from video_scribe.state.store import JobStore
+from video_scribe.web.settings_store import (
+    PRESETS_BY_ID,
+    STUDIO_PRESETS,
+    SettingsValidationError,
+    StorageValidationError,
+    StudioSettingsStore,
+    clean_reclaimable_cache,
+    diagnose_vlm_connection,
+    inspect_reclaimable_cache,
+    list_storage_drives,
+    open_storage_target,
+    validate_and_prepare_dir,
+)
 
 STUDIO_TEMPLATE_PATH = Path(__file__).with_name("templates") / "studio.html"
 
@@ -103,11 +130,15 @@ _FORBIDDEN_JOB_FILES: frozenset[str] = frozenset(
         "batches_plan.json",
         "revision_history.json",
         "revision_plan.json",
+        "frame_selection.json",
+        "export_artifacts.json",
     }
 )
 _ARTIFACT_MIME_OVERRIDES: dict[str, str] = {
     ".md": "text/markdown; charset=utf-8",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pdf": "application/pdf",
+    ".zip": "application/zip",
     ".json": "application/json; charset=utf-8",
 }
 
@@ -136,6 +167,23 @@ class UnsupportedRevisionTargetError(ValueError):
 
 class RevisionNotFoundError(FileNotFoundError):
     """Raised when a revision target job or merged document does not exist."""
+
+
+class AINotReadyError(RuntimeError):
+    """Raised when an AI-consuming action is requested before AI is configured."""
+
+
+class IdempotencyConflictError(RuntimeError):
+    """Raised when an Idempotency-Key is reused with a different request payload."""
+
+
+class FormatUnavailableError(ValueError):
+    """Raised when a requested export format lacks a required local capability."""
+
+    def __init__(self, fmt: str, reason_key: str) -> None:
+        super().__init__(f"Format {fmt!r} unavailable ({reason_key})")
+        self.fmt = fmt
+        self.reason_key = reason_key
 
 
 def _has_unsafe_json_keys(value: Any) -> bool:
@@ -238,7 +286,9 @@ def _is_allowlisted_artifact_name(filename: str) -> bool:
         return False
     if lowered in {"provenance.json", "collection_provenance.json"}:
         return True
-    return lowered.endswith((".md", ".docx", ".ir.json"))
+    return lowered.endswith(
+        (".md", ".docx", ".pdf", "_obsidian.zip", "_notion.zip", ".ir.json")
+    )
 
 
 def _artifact_kind(filename: str) -> str:
@@ -247,6 +297,12 @@ def _artifact_kind(filename: str) -> str:
         return "md"
     if lowered.endswith(".docx"):
         return "docx"
+    if lowered.endswith(".pdf"):
+        return "pdf"
+    if lowered.endswith("_obsidian.zip"):
+        return "obsidian"
+    if lowered.endswith("_notion.zip"):
+        return "notion"
     if lowered.endswith(".ir.json"):
         return "json"
     if lowered in {"provenance.json", "collection_provenance.json"}:
@@ -346,6 +402,8 @@ class StudioJobManager:
         pipeline_factory: Callable[..., Any] | None = None,
         default_lang: str = "zh",
         max_logs: int = MAX_JOB_LOGS,
+        strict_ai_check: bool | None = None,
+        settings_store: StudioSettingsStore | None = None,
     ) -> None:
         self._base_config = base_config if base_config is not None else AppConfig()
         self._work_root = Path(work_root).resolve()
@@ -354,6 +412,8 @@ class StudioJobManager:
         self._pipeline_factory = pipeline_factory
         self._default_lang = default_lang if default_lang in SUPPORTED_REPORT_LOCALES else "zh"
         self._max_logs = max(1, int(max_logs))
+        self._strict_ai_check = strict_ai_check
+        self._settings_store = settings_store
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -365,8 +425,61 @@ class StudioJobManager:
 
         self._upload_lock = threading.Lock()
         self._review_io_lock = threading.Lock()
+        self._idempotency_lock = threading.Lock()
+        self._idempotency_records: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         self._inflight_uploads: set[Path] = set()
         self._total_uploaded_files = 0
+
+    def set_storage_roots(self, work_root: Path, output_root: Path) -> None:
+        with self._lock:
+            self._work_root = Path(work_root).resolve()
+            self._output_root = Path(output_root).resolve()
+            self._uploads_root = (self._work_root / "_uploads").resolve()
+
+    def update_base_config(self, config: AppConfig) -> None:
+        with self._lock:
+            self._base_config = config
+
+    def active_job_ids(self) -> set[str]:
+        with self._lock:
+            return {
+                jid
+                for jid, rec in self._jobs.items()
+                if rec.status in {"queued", "running", "scanning", "extracting"}
+            }
+
+    def has_active_jobs(self) -> bool:
+        return bool(self.active_job_ids())
+
+    def _effective_recognition_config_for_check(
+        self, overrides: dict[str, Any] | None = None
+    ) -> RecognitionConfig:
+        with self._lock:
+            rec = self._base_config.recognition
+            store = self._settings_store
+        if store is not None:
+            rec = store.apply_to_recognition_config(rec)
+        if overrides:
+            req_provider = overrides.get("provider")
+            updates: dict[str, Any] = {}
+            for key in ("base_url", "model", "api_key"):
+                if overrides.get(key):
+                    updates[key] = overrides[key]
+            if req_provider and req_provider != rec.provider:
+                rec = RecognitionConfig.model_validate({"provider": req_provider, **updates})
+            elif updates:
+                rec = rec.model_copy(update=updates)
+        if not (rec.api_key or "").strip():
+            env_key = os.environ.get("VIDEO_SCRIBE_VLM_API_KEY", "").strip()
+            if (
+                not env_key
+                and rec.provider != "sidecar"
+                and not is_local_endpoint(rec.base_url)
+            ):
+                env_key = os.environ.get("OPENAI_API_KEY", "").strip()
+            if env_key:
+                rec = rec.model_copy(update={"api_key": env_key})
+        return rec
 
     @property
     def work_root(self) -> Path:
@@ -885,6 +998,31 @@ class StudioJobManager:
         artifacts, report_url, markdown_preview = self._collect_artifacts_and_preview(
             validated_id, eff_out
         )
+        ok_kinds = {str(art.get("kind") or "") for art in artifacts}
+        status_path = work_dir / "export_artifacts.json"
+        if status_path.is_file():
+            try:
+                status_data = json.loads(status_path.read_text(encoding="utf-8"))
+                for item in status_data.get("artifacts", []):
+                    if not isinstance(item, dict):
+                        continue
+                    fmt = str(item.get("fmt") or "").strip().lower()
+                    if not fmt or item.get("state") != "failed" or fmt in ok_kinds:
+                        continue
+                    artifacts.append(
+                        {
+                            "name": fmt.upper(),
+                            "kind": fmt,
+                            "fmt": fmt,
+                            "state": "failed",
+                            "engine": "failed",
+                            "size_bytes": 0,
+                            "download_url": None,
+                            "reason": str(item.get("reason") or ""),
+                        }
+                    )
+            except (OSError, ValueError):
+                pass
         is_batch = snapshot.get("source_kind") == "batch_collection" or (
             (work_dir / "batch_manifest.json").is_file()
             and not (work_dir / "merged_document.json").is_file()
@@ -1018,34 +1156,194 @@ class StudioJobManager:
             "api_key": api_key,
         }
 
+    def check_source(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate a local path or list of paths without mutating job state."""
+        if not isinstance(payload, dict):
+            raise ValueError("Source check payload must be a JSON object")
+
+        raw_paths = payload.get("paths")
+        raw_path = payload.get("path")
+        candidates: list[str] = []
+        if isinstance(raw_paths, list):
+            for item in raw_paths:
+                if not isinstance(item, str) or not item.strip():
+                    return {"ok": False, "code": "not_found", "message_key": "err.path.notfound"}
+                candidates.append(item.strip())
+        elif isinstance(raw_path, str) and raw_path.strip():
+            candidates = [raw_path.strip()]
+        else:
+            return {"ok": False, "code": "not_found", "message_key": "err.path.notfound"}
+
+        if not candidates or any(_CONTROL_CHARS_RE.search(c) for c in candidates):
+            return {"ok": False, "code": "not_found", "message_key": "err.path.notfound"}
+
+        resolved_paths = [Path(c) for c in candidates]
+        for p in resolved_paths:
+            if not p.exists():
+                return {"ok": False, "code": "not_found", "message_key": "err.path.notfound"}
+
+        if len(resolved_paths) == 1 and resolved_paths[0].is_dir():
+            src_dir = resolved_paths[0]
+            if not os.access(src_dir, os.R_OK):
+                return {"ok": False, "code": "unreadable", "message_key": "err.file.unreadable"}
+            videos: list[Path] = []
+            images: list[Path] = []
+            try:
+                for entry in sorted(src_dir.iterdir(), key=lambda item: _natural_key(item.name)):
+                    if not entry.is_file():
+                        continue
+                    ext = entry.suffix.lower()
+                    if ext in SUPPORTED_VIDEO_EXTENSIONS:
+                        videos.append(entry)
+                    elif ext in ALL_IMAGE_EXTENSIONS:
+                        images.append(entry)
+            except OSError:
+                return {"ok": False, "code": "unreadable", "message_key": "err.file.unreadable"}
+
+            if len(videos) > 1 or (videos and images):
+                all_files = videos + images
+                total_bytes = sum(f.stat().st_size for f in all_files if f.is_file())
+                return {
+                    "ok": True,
+                    "name": src_dir.name,
+                    "bytes": total_bytes,
+                    "duration_s": None,
+                    "kind": "batch_collection",
+                    "count": len(all_files),
+                    "estimated_work_bytes": max(total_bytes * 2, 64 * 1024 * 1024),
+                }
+            if len(videos) == 1 and not images:
+                v = videos[0]
+                sz = v.stat().st_size
+                return {
+                    "ok": True,
+                    "name": v.name,
+                    "bytes": sz,
+                    "duration_s": None,
+                    "kind": "video",
+                    "count": 1,
+                    "estimated_work_bytes": max(sz * 2, 64 * 1024 * 1024),
+                }
+            if images:
+                total_bytes = sum(f.stat().st_size for f in images)
+                return {
+                    "ok": True,
+                    "name": src_dir.name,
+                    "bytes": total_bytes,
+                    "duration_s": None,
+                    "kind": "images",
+                    "count": len(images),
+                    "estimated_work_bytes": max(total_bytes * 3, 16 * 1024 * 1024),
+                }
+            return {"ok": False, "code": "unsupported", "message_key": "err.file.unreadable"}
+
+        videos = []
+        images = []
+        total_bytes = 0
+        for p in resolved_paths:
+            if not p.is_file():
+                return {"ok": False, "code": "unsupported", "message_key": "err.file.unreadable"}
+            try:
+                with p.open("rb") as fh:
+                    fh.read(1)
+                total_bytes += p.stat().st_size
+            except OSError:
+                return {"ok": False, "code": "unreadable", "message_key": "err.file.unreadable"}
+            ext = p.suffix.lower()
+            if ext in SUPPORTED_VIDEO_EXTENSIONS:
+                videos.append(p)
+            elif ext in ALL_IMAGE_EXTENSIONS:
+                images.append(p)
+            else:
+                return {"ok": False, "code": "unsupported", "message_key": "err.file.unreadable"}
+
+        if videos and images:
+            return {"ok": False, "code": "unsupported", "message_key": "err.file.unreadable"}
+        if len(videos) > 1:
+            return {
+                "ok": True,
+                "name": f"{len(videos)} videos",
+                "bytes": total_bytes,
+                "duration_s": None,
+                "kind": "batch_collection",
+                "count": len(videos),
+                "estimated_work_bytes": max(total_bytes * 2, 64 * 1024 * 1024),
+            }
+        if len(videos) == 1:
+            return {
+                "ok": True,
+                "name": videos[0].name,
+                "bytes": total_bytes,
+                "duration_s": None,
+                "kind": "video",
+                "count": 1,
+                "estimated_work_bytes": max(total_bytes * 2, 64 * 1024 * 1024),
+            }
+        return {
+            "ok": True,
+            "name": images[0].name if len(images) == 1 else f"{len(images)} images",
+            "bytes": total_bytes,
+            "duration_s": None,
+            "kind": "images",
+            "count": len(images),
+            "estimated_work_bytes": max(total_bytes * 3, 16 * 1024 * 1024),
+        }
+
     def submit(self, payload: dict[str, Any]) -> StudioJobRecord:
         """Validate job payload and enqueue for sequential execution."""
         if not isinstance(payload, dict):
             raise ValueError("Job payload must be a JSON object")
 
-        raw_source_kind = str(payload.get("source_kind") or "").strip().lower()
+        merged_payload = dict(payload)
+        if isinstance(payload.get("options"), dict):
+            for k, v in payload["options"].items():
+                if k not in merged_payload:
+                    merged_payload[k] = v
+        if "mode" not in merged_payload and "motion_mode" in merged_payload:
+            merged_payload["mode"] = merged_payload["motion_mode"]
+
+        action = str(merged_payload.get("action") or "direct").strip().lower()
+        if action not in {"scan", "direct"}:
+            raise ValueError(f"Invalid action {action!r}; use scan or direct")
+
+        raw_source_kind = str(merged_payload.get("source_kind") or "").strip().lower()
         if raw_source_kind and raw_source_kind not in _SUPPORTED_SOURCE_KINDS:
             raise ValueError(f"Invalid source_kind {raw_source_kind!r}")
 
-        raw_upload_id = payload.get("upload_id")
-        raw_source_path = payload.get("source_path")
+        src_obj = merged_payload.get("source")
+        raw_upload_id = merged_payload.get("upload_id")
+        raw_source_path = merged_payload.get("source_path")
+        raw_source_paths = (
+            merged_payload.get("source_paths")
+            if merged_payload.get("source_paths") is not None
+            else merged_payload.get("paths")
+        )
+        if isinstance(src_obj, dict):
+            if raw_upload_id is None and src_obj.get("upload_id") is not None:
+                raw_upload_id = src_obj.get("upload_id")
+            if raw_source_path is None and src_obj.get("path") is not None:
+                raw_source_path = src_obj.get("path")
+            if raw_source_paths is None and src_obj.get("paths") is not None:
+                raw_source_paths = src_obj.get("paths")
+
         has_upload = isinstance(raw_upload_id, str) and bool(raw_upload_id.strip())
         has_source = isinstance(raw_source_path, str) and bool(raw_source_path.strip())
+        has_paths = isinstance(raw_source_paths, list) and len(raw_source_paths) > 0
         if raw_source_kind == "batch_collection":
             if has_upload or not has_source:
                 raise ValueError("batch_collection requires a local directory 'source_path'")
-        elif has_upload == has_source:
+        elif sum((has_upload, has_source, has_paths)) != 1:
             raise ValueError("Provide exactly one of 'upload_id' or 'source_path'")
 
         raw_sort = (
-            payload.get("sort_mode")
-            if payload.get("sort_mode") is not None
-            else payload.get("sort")
+            merged_payload.get("sort_mode")
+            if merged_payload.get("sort_mode") is not None
+            else merged_payload.get("sort")
         )
         sort_mode = str(raw_sort or "auto").strip().lower()
         if sort_mode not in IMAGE_SORT_MODES:
             raise ValueError(f"Invalid sort_mode {sort_mode!r}")
-        recursive = bool(payload.get("recursive", False))
+        recursive = bool(merged_payload.get("recursive", False))
 
         batch_title: str | None = None
         subtitles_mode = "off"
@@ -1060,15 +1358,18 @@ class StudioJobManager:
             src = Path(raw_path_str)
             if not src.exists() or not src.is_dir():
                 raise ValueError(f"Batch collection directory not found: {src}")
-            if isinstance(payload.get("title"), str) and payload["title"].strip():
-                batch_title = payload["title"].strip()
-            subtitles_mode = str(payload.get("subtitles") or "off").strip().lower()
+            if isinstance(merged_payload.get("title"), str) and merged_payload["title"].strip():
+                batch_title = merged_payload["title"].strip()
+            subtitles_mode = str(merged_payload.get("subtitles") or "off").strip().lower()
             if subtitles_mode not in _SUPPORTED_SUBTITLE_MODES:
                 raise ValueError(f"Invalid subtitles mode {subtitles_mode!r}; use off or auto")
-            if isinstance(payload.get("asr_model"), str) and payload["asr_model"].strip():
-                asr_model = payload["asr_model"].strip()
-            include_toc = bool(payload.get("include_toc", True))
-            continue_on_error = bool(payload.get("continue_on_error", False))
+            if (
+                isinstance(merged_payload.get("asr_model"), str)
+                and merged_payload["asr_model"].strip()
+            ):
+                asr_model = merged_payload["asr_model"].strip()
+            include_toc = bool(merged_payload.get("include_toc", True))
+            continue_on_error = bool(merged_payload.get("continue_on_error", False))
             source_kind = "batch_collection"
             source_inputs = [src]
             source_display = batch_title or f"{src.name} (batch)"
@@ -1107,6 +1408,32 @@ class StudioJobManager:
                 source_display = f"{len(images)} image(s) ({images[0].name})"
             else:
                 raise ValueError(f"No supported video or image files in upload {upload_id}")
+        elif has_paths:
+            assert isinstance(raw_source_paths, list)
+            resolved_list: list[Path] = []
+            for item in raw_source_paths:
+                if not isinstance(item, str) or not item.strip() or "\x00" in item:
+                    raise ValueError("Invalid source_paths entry")
+                p = Path(item.strip())
+                if not p.is_file():
+                    raise ValueError(f"Source path not found: {p}")
+                resolved_list.append(p)
+            videos = [p for p in resolved_list if p.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS]
+            images = [p for p in resolved_list if p.suffix.lower() in ALL_IMAGE_EXTENSIONS]
+            if videos and images:
+                raise ValueError("Cannot mix videos and images in source paths")
+            if len(videos) > 1:
+                raise ValueError("Use a directory with batch_collection for multiple videos")
+            if videos:
+                source_kind = "video"
+                source_inputs = [videos[0]]
+                source_display = videos[0].name
+            elif images:
+                source_kind = "images"
+                source_inputs = images
+                source_display = f"{len(images)} image(s) ({images[0].name})"
+            else:
+                raise ValueError("No supported video or image files in source_paths")
         else:
             raw_path_str = str(raw_source_path).strip()
             if "\x00" in raw_path_str:
@@ -1141,7 +1468,10 @@ class StudioJobManager:
                 f"Requested source_kind={raw_source_kind!r} does not match detected {source_kind!r}"
             )
 
-        raw_job_id = payload.get("job_id")
+        if action == "scan" and source_kind == "batch_collection":
+            raise ValueError("action='scan' is only supported for video or images sources")
+
+        raw_job_id = merged_payload.get("job_id")
         if raw_job_id is not None and str(raw_job_id).strip():
             job_id = _validate_studio_job_id(str(raw_job_id))
         else:
@@ -1150,24 +1480,37 @@ class StudioJobManager:
         work_dir, output_dir, _eff = self.resolve_job_dirs(job_id)
 
         default_mode = "page" if source_kind == "images" else "auto"
-        mode_raw = str(payload.get("mode") or default_mode).strip().lower()
+        mode_raw = str(merged_payload.get("mode") or default_mode).strip().lower()
         try:
             requested_mode = MotionMode(mode_raw)
         except ValueError as exc:
             raise ValueError(f"Invalid mode {mode_raw!r}; use auto, page, or scroll") from exc
 
-        common_opts = self._parse_common_job_options(payload)
-        generate_report = bool(payload.get("generate_report", True))
+        common_opts = self._parse_common_job_options(merged_payload)
+        generate_report = bool(merged_payload.get("generate_report", True))
 
-        dedup_burst_val = payload.get("dedup_burst")
+        dedup_burst_val = merged_payload.get("dedup_burst")
         dedup_burst = None if dedup_burst_val is None else bool(dedup_burst_val)
 
-        dewarp_val = payload.get("dewarp")
+        dewarp_val = merged_payload.get("dewarp")
         dewarp: str | None = None
         if dewarp_val is not None and str(dewarp_val).strip():
             dewarp = str(dewarp_val).strip().lower()
             if dewarp not in DEWARP_MODES:
                 raise ValueError(f"Invalid dewarp mode {dewarp!r}")
+
+        if action == "direct":
+            should_check_ai = (
+                self._strict_ai_check is True
+                or (
+                    self._strict_ai_check is None
+                    and (self._pipeline_factory is None or "action" in payload)
+                )
+            )
+            if should_check_ai:
+                eff_rec = self._effective_recognition_config_for_check(common_opts)
+                if not recognition_is_configured(eff_rec):
+                    raise AINotReadyError("cta.need.ai")
 
         known_secrets = tuple(
             _collect_known_secrets(
@@ -1187,6 +1530,7 @@ class StudioJobManager:
             known_secrets=known_secrets,
             options={
                 "operation": "extract",
+                "action": action,
                 "mode": requested_mode,
                 "sort_mode": sort_mode,
                 "recursive": recursive,
@@ -1201,7 +1545,7 @@ class StudioJobManager:
                 **common_opts,
             },
         )
-        record.append_log(f"Queued {source_kind} job {job_id}: {source_display}")
+        record.append_log(f"Queued {source_kind} job {job_id} ({action}): {source_display}")
 
         with self._cond:
             if self._stopping or self._stopped:
@@ -1523,6 +1867,76 @@ class StudioJobManager:
             pipeline.batch_extract(record.source_inputs[0], **batch_kwargs)
             return
 
+        if operation == "extract_from_scan":
+            with self._lock:
+                record.stage = "recognize"
+                record.updated_at = _utc_now_iso()
+            record.append_log("Extracting selected frames")
+            efs_kwargs: dict[str, Any] = {
+                "work_dir": record.work_dir,
+                "keep_frame_ids": opts["keep_frame_ids"],
+                "roi_norm": opts.get("roi_norm"),
+                "output_dir": record.output_dir,
+                "export_options": job_config.export,
+                "isolate_format_errors": True,
+                "generate_report": opts.get("generate_report", True),
+                "report_lang": opts.get("lang", self._default_lang),
+            }
+            if opts.get("enhance") is not None and _accepts_keyword(
+                pipeline.extract_from_scan, "photo_enhance"
+            ):
+                efs_kwargs["photo_enhance"] = opts["enhance"]
+            pipeline.extract_from_scan(record.job_id, **efs_kwargs)
+            return
+
+        if operation == "extract" and opts.get("action") == "scan":
+            with self._lock:
+                record.stage = "scan"
+                record.updated_at = _utc_now_iso()
+            record.append_log("Running zero-cost keyframe scan")
+            if record.source_kind == "video":
+                scan_kwargs: dict[str, Any] = {
+                    "job_id": record.job_id,
+                    "mode": opts["mode"],
+                    "work_dir": record.work_dir,
+                }
+                if _accepts_keyword(pipeline.scan, "final_status"):
+                    scan_kwargs["final_status"] = JobStatus.AWAITING_PICK
+                pipeline.scan(record.source_inputs[0], **scan_kwargs)
+            else:
+                scan_img_kwargs: dict[str, Any] = {
+                    "job_id": record.job_id,
+                    "mode": opts["mode"],
+                    "sort_mode": opts["sort_mode"],
+                    "recursive": opts["recursive"],
+                    "work_dir": record.work_dir,
+                }
+                if opts.get("dedup_burst") is not None and _accepts_keyword(
+                    pipeline.scan_images, "dedup_burst"
+                ):
+                    scan_img_kwargs["dedup_burst"] = opts["dedup_burst"]
+                if opts.get("dewarp") is not None and _accepts_keyword(
+                    pipeline.scan_images, "dewarp"
+                ):
+                    scan_img_kwargs["dewarp"] = opts["dewarp"]
+                if _accepts_keyword(pipeline.scan_images, "final_status"):
+                    scan_img_kwargs["final_status"] = JobStatus.AWAITING_PICK
+                pipeline.scan_images(record.source_inputs, **scan_img_kwargs)
+
+            # Ensure persisted manifest reflects awaiting_pick even for custom pipeline factories
+            if (record.work_dir / "state.db").is_file():
+                store = JobStore(record.work_dir)
+                manifest = store.load_manifest()
+                if manifest is not None and manifest.status != JobStatus.AWAITING_PICK:
+                    store.update_manifest(status=JobStatus.AWAITING_PICK)
+            with self._lock:
+                record.status = "awaiting_pick"
+                record.stage = "awaiting_pick"
+                record.error = None
+                record.updated_at = _utc_now_iso()
+            record.append_log(f"Scan ready for frame picking: {record.job_id}")
+            return
+
         if record.source_kind == "video":
             extract_kwargs: dict[str, Any] = {
                 "job_id": record.job_id,
@@ -1599,11 +2013,737 @@ class StudioJobManager:
                 record.append_log(f"Failed: {safe_err[:500]}")
             else:
                 with self._lock:
-                    record.status = "completed"
-                    record.stage = "done"
-                    record.error = None
+                    if record.status == "running":
+                        record.status = "completed"
+                        record.stage = "done"
+                        record.error = None
+                        record.updated_at = _utc_now_iso()
+                        completed_msg = True
+                    else:
+                        completed_msg = False
+                if completed_msg:
+                    record.append_log(f"Completed job {record.job_id}")
+
+    # ------------------------------------------------------------ Studio v3 frame picker / export
+    @staticmethod
+    def _format_frame_label(kf: KeyframeRecord, is_images: bool) -> str:
+        if is_images:
+            return f"#{kf.seq_index + 1:02d} · {Path(kf.image_path).name}"
+        total_s = max(0, int(round(kf.timestamp_sec)))
+        hours, rem = divmod(total_s, 3600)
+        minutes, secs = divmod(rem, 60)
+        if hours:
+            return f"{hours}:{minutes:02d}:{secs:02d}"
+        return f"{minutes:02d}:{secs:02d}"
+
+    def get_job_frames(
+        self, job_id: str, *, offset: int = 0, limit: int = 500
+    ) -> dict[str, Any]:
+        work_dir, _studio_out, _eff_out = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        if not work_dir.is_dir() or not (work_dir / "state.db").is_file():
+            raise FileNotFoundError(f"Job {validated_id!r} not found")
+
+        store = JobStore(work_dir)
+        manifest = store.load_manifest()
+        keyframes = store.load_keyframes()
+        is_images = bool(manifest and manifest.video_meta.codec == "image_sequence")
+
+        sharp_vals = sorted(kf.sharpness for kf in keyframes if kf.sharpness > 0.0)
+        median_sharp = sharp_vals[len(sharp_vals) // 2] if sharp_vals else 0.0
+
+        all_items: list[dict[str, Any]] = []
+        encoded_job = quote(validated_id, safe="")
+        for kf in keyframes:
+            quality = "sharp"
+            keep = True
+            if median_sharp > 0.0 and kf.sharpness < 0.35 * median_sharp:
+                quality = "blur"
+                keep = False
+            elif kf.overlap_ratio_est >= 0.92 and kf.seq_index > 0:
+                quality = "dup"
+                keep = False
+            elif kf.trigger_kind == FrameTriggerKind.SCENE_JUMP or (
+                kf.height > 0 and abs(kf.scroll_dy_from_prev) > 0.8 * kf.height
+            ):
+                quality = "motion"
+                keep = True
+            encoded_fid = quote(kf.frame_id, safe="")
+            all_items.append(
+                {
+                    "id": kf.frame_id,
+                    "idx": kf.seq_index,
+                    "t_ms": int(round(kf.timestamp_sec * 1000)),
+                    "label": self._format_frame_label(kf, is_images),
+                    "chapter": None,
+                    "source_name": Path(kf.image_path).name if is_images else None,
+                    "thumb_url": f"/api/jobs/{encoded_job}/frames/{encoded_fid}/thumb?w=320",
+                    "full_url": f"/api/jobs/{encoded_job}/frames/{encoded_fid}/full",
+                    "width": kf.width,
+                    "height": kf.height,
+                    "sharpness": kf.sharpness,
+                    "motion": kf.scroll_dy_from_prev,
+                    "quality": quality,
+                    "dup_of": None,
+                    "recommended_keep": keep,
+                }
+            )
+        if all_items and not any(item["recommended_keep"] for item in all_items):
+            all_items[0]["recommended_keep"] = True
+
+        detected_mode = manifest.detected_mode if manifest else MotionMode.AUTO
+        batch_size = (
+            self._base_config.recognition.batch_size_page
+            if detected_mode == MotionMode.PAGE_FLIP
+            else self._base_config.recognition.batch_size_scroll
+        )
+
+        suggested_trim = [0.0, 0.06, 1.0, 0.94]
+        if (
+            manifest
+            and manifest.roi is not None
+            and manifest.video_meta.width > 0
+            and manifest.video_meta.height > 0
+        ):
+            roi = manifest.roi
+            vw = float(manifest.video_meta.width)
+            vh = float(manifest.video_meta.height)
+            cand = [
+                round(max(0.0, min(1.0, roi.content_x / vw)), 4),
+                round(max(0.0, min(1.0, roi.content_y / vh)), 4),
+                round(max(0.0, min(1.0, (roi.content_x + roi.content_width) / vw)), 4),
+                round(max(0.0, min(1.0, (roi.content_y + roi.content_height) / vh)), 4),
+            ]
+            if (
+                (cand[2] - cand[0]) >= 0.05
+                and (cand[3] - cand[1]) >= 0.05
+                and not _is_full_roi(cand)
+            ):
+                suggested_trim = cand
+
+        current_roi = [0.0, 0.0, 1.0, 1.0]
+        sel_path = work_dir / "frame_selection.json"
+        if sel_path.is_file():
+            try:
+                sel_raw = json.loads(sel_path.read_text(encoding="utf-8-sig"))
+                if (
+                    isinstance(sel_raw, dict)
+                    and isinstance(sel_raw.get("roi_norm"), list)
+                    and len(sel_raw["roi_norm"]) == 4
+                ):
+                    current_roi = [float(x) for x in sel_raw["roi_norm"]]
+            except (OSError, ValueError, TypeError):
+                pass
+
+        rep_frame_id = None
+        kept_items = [item for item in all_items if item["recommended_keep"]]
+        if kept_items:
+            rep_frame_id = kept_items[len(kept_items) // 2]["id"]
+        elif all_items:
+            rep_frame_id = all_items[0]["id"]
+
+        with self._lock:
+            rec = self._jobs.get(validated_id)
+            fmts_opt = rec.options.get("formats") if rec else None
+        formats = (
+            [fmt.value for fmt in fmts_opt]
+            if fmts_opt
+            else [fmt.value for fmt in self._base_config.export.formats]
+        )
+
+        sliced = all_items[offset : offset + limit]
+        return {
+            "job_id": validated_id,
+            "mode": "photos" if is_images else "single",
+            "total": len(all_items),
+            "offset": offset,
+            "limit": limit,
+            "summary": {
+                "recommended_keep": sum(1 for item in all_items if item["recommended_keep"]),
+                "batch_size": batch_size,
+            },
+            "frames": sliced,
+            "chapters": [],
+            "roi": {
+                "current": current_roi,
+                "suggested_trim": suggested_trim,
+                "representative_frame_id": rep_frame_id,
+            },
+            "formats": formats,
+        }
+
+    def resolve_frame_image(
+        self, job_id: str, frame_id: str, *, width: int | None = None
+    ) -> tuple[int, Path | None, str]:
+        try:
+            work_dir, _so, _eo = self.resolve_job_dirs(job_id)
+        except PipelineError:
+            return HTTPStatus.FORBIDDEN, None, ""
+        if not work_dir.is_dir() or not (work_dir / "state.db").is_file():
+            return HTTPStatus.NOT_FOUND, None, ""
+
+        clean_fid = (frame_id or "").strip()
+        if (
+            not clean_fid
+            or "/" in clean_fid
+            or "\\" in clean_fid
+            or "\x00" in clean_fid
+            or clean_fid in {".", ".."}
+        ):
+            return HTTPStatus.FORBIDDEN, None, ""
+
+        store = JobStore(work_dir)
+        keyframes = store.load_keyframes()
+        target_kf = next((kf for kf in keyframes if kf.frame_id == clean_fid), None)
+        if target_kf is None:
+            return HTTPStatus.NOT_FOUND, None, ""
+
+        work_base = work_dir.resolve()
+        try:
+            src_path = Path(target_kf.image_path).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return HTTPStatus.FORBIDDEN, None, ""
+        if not src_path.is_relative_to(work_base):
+            return HTTPStatus.FORBIDDEN, None, ""
+        if not src_path.is_file():
+            return HTTPStatus.NOT_FOUND, None, ""
+
+        if width is None:
+            return HTTPStatus.OK, src_path, _guess_mime_type(src_path)
+
+        clamped_w = max(64, min(640, int(width)))
+        thumbs_dir = (work_base / "thumbs").resolve()
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+        thumb_path = (thumbs_dir / f"{clean_fid}_w{clamped_w}.jpg").resolve()
+        if not thumb_path.is_relative_to(thumbs_dir):
+            return HTTPStatus.FORBIDDEN, None, ""
+
+        if not thumb_path.is_file():
+            tmp_name = f".{clean_fid}_w{clamped_w}.{os.getpid()}.{threading.get_ident()}.tmp.jpg"
+            tmp_thumb = thumbs_dir / tmp_name
+            try:
+                with Image.open(src_path) as opened:
+                    rgb = opened.convert("RGB")
+                    orig_w, orig_h = rgb.size
+                    target_h = max(1, int(round(orig_h * (clamped_w / max(1, orig_w)))))
+                    resized = rgb.resize((clamped_w, target_h), Image.Resampling.LANCZOS)
+                    resized.save(tmp_thumb, format="JPEG", quality=82)
+                for attempt in range(3):
+                    try:
+                        os.replace(tmp_thumb, thumb_path)
+                        break
+                    except PermissionError:
+                        if attempt == 2:
+                            raise
+                        time.sleep(0.05)
+            finally:
+                tmp_thumb.unlink(missing_ok=True)
+
+        return HTTPStatus.OK, thumb_path, "image/jpeg"
+
+    def confirm_extract(
+        self,
+        job_id: str,
+        payload: dict[str, Any],
+        *,
+        idempotency_key: str,
+    ) -> tuple[int, dict[str, Any]]:
+        if not isinstance(payload, dict):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "code": "invalid_request"}
+        clean_key = (idempotency_key or "").strip()
+        if not clean_key or len(clean_key) > 128 or _CONTROL_CHARS_RE.search(clean_key):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "code": "invalid_idempotency_key"}
+
+        work_dir, studio_out, eff_out = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        if not work_dir.is_dir() or not (work_dir / "state.db").is_file():
+            return HTTPStatus.NOT_FOUND, {"ok": False, "code": "job_not_found"}
+
+        basis = str(payload.get("basis") or "keep").strip().lower()
+        if basis not in {"keep", "skip"}:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "code": "invalid_request"}
+        raw_frame_ids = payload.get("frame_ids")
+        if not isinstance(raw_frame_ids, list) or not all(
+            isinstance(fid, str) for fid in raw_frame_ids
+        ):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "code": "invalid_request"}
+        req_ids = [fid.strip() for fid in raw_frame_ids if fid.strip()]
+
+        raw_roi = payload.get("roi_norm")
+        raw_formats = payload.get("formats")
+
+        canon_payload = json.dumps(
+            {
+                "basis": basis,
+                "frame_ids": req_ids,
+                "roi_norm": raw_roi,
+                "formats": raw_formats,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        payload_hash = hashlib.sha256(canon_payload.encode("utf-8")).hexdigest()
+
+        with self._idempotency_lock:
+            prev = self._idempotency_records.get((validated_id, clean_key))
+            if prev is not None:
+                prev_hash, prev_resp = prev
+                if prev_hash == payload_hash:
+                    return HTTPStatus.ACCEPTED, dict(prev_resp)
+                return HTTPStatus.CONFLICT, {
+                    "ok": False,
+                    "code": "idempotency_conflict",
+                    "message_key": "err.generic",
+                }
+
+        with self._lock:
+            existing = self._jobs.get(validated_id)
+            if existing is not None and existing.status in {"queued", "running"}:
+                return HTTPStatus.CONFLICT, {
+                    "ok": False,
+                    "code": "already_running",
+                    "message_key": "err.generic",
+                }
+
+        store = JobStore(work_dir)
+        manifest = store.load_manifest()
+        keyframes = store.load_keyframes()
+        all_ids = [kf.frame_id for kf in keyframes]
+        all_id_set = set(all_ids)
+        unknown = [fid for fid in req_ids if fid not in all_id_set]
+        if unknown:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "code": "unknown_frames",
+                "params": {"frames": unknown[:10]},
+            }
+
+        req_set = set(req_ids)
+        if basis == "keep":
+            keep_ids = [fid for fid in all_ids if fid in req_set]
+        else:
+            keep_ids = [fid for fid in all_ids if fid not in req_set]
+
+        if not keep_ids:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "code": "empty_selection",
+                "message_key": "fp.empty",
+            }
+
+        try:
+            norm_roi = normalize_roi_norm(raw_roi)
+        except SelectionValidationError as exc:
+            code = "roi_too_small" if "too small" in str(exc).lower() else "invalid_request"
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "code": code,
+                "message_key": "roi.toosmall" if code == "roi_too_small" else "err.generic",
+            }
+
+        if raw_formats is not None:
+            if not isinstance(raw_formats, list) or not raw_formats:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "code": "invalid_request"}
+            parsed_formats: list[ExportFormat] = []
+            for item in raw_formats:
+                try:
+                    parsed_formats.append(ExportFormat(str(item).strip().lower()))
+                except ValueError:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "ok": False,
+                        "code": "format_unavailable",
+                        "params": {"fmt": str(item)},
+                    }
+        else:
+            parsed_formats = list(self._base_config.export.formats)
+
+        for fmt in parsed_formats:
+            if fmt == ExportFormat.PDF:
+                pdf_ok, pdf_reason = pdf_engine_available()
+                if not pdf_ok:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "ok": False,
+                        "code": "format_unavailable",
+                        "message_key": "fmt.unavailable",
+                        "params": {"fmt": "pdf", "reason": pdf_reason or "engine_missing"},
+                    }
+
+        eff_rec = self._effective_recognition_config_for_check()
+        if not recognition_is_configured(eff_rec):
+            return HTTPStatus.CONFLICT, {
+                "ok": False,
+                "code": "ai_not_ready",
+                "message_key": "cta.need.ai",
+            }
+
+        detected_mode = manifest.detected_mode if manifest else MotionMode.AUTO
+        batch_size = (
+            eff_rec.batch_size_page
+            if detected_mode == MotionMode.PAGE_FLIP
+            else eff_rec.batch_size_scroll
+        )
+        total_batches = max(1, math.ceil(len(keep_ids) / max(1, batch_size)))
+
+        target_out = eff_out if eff_out is not None else studio_out
+        known_secrets = tuple(_collect_known_secrets(eff_rec.api_key))
+
+        with self._cond:
+            if self._stopping or self._stopped:
+                return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "server_shutting_down"}
+            record = self._jobs.get(validated_id)
+            if record is not None and record.status in {"queued", "running"}:
+                return HTTPStatus.CONFLICT, {"ok": False, "code": "already_running"}
+            opts: dict[str, Any] = {
+                "operation": "extract_from_scan",
+                "keep_frame_ids": keep_ids,
+                "roi_norm": norm_roi,
+                "formats": parsed_formats,
+                "lang": (record.options.get("lang") if record else self._default_lang),
+                "enhance": (record.options.get("enhance") if record else None),
+                "generate_report": (
+                    record.options.get("generate_report", True) if record else True
+                ),
+            }
+            if record is None:
+                hist = self._scan_historical_jobs().get(validated_id)
+                record = StudioJobRecord(
+                    job_id=validated_id,
+                    source_kind=(hist["source_kind"] if hist else "video"),
+                    source_display=(hist["source_display"] if hist else validated_id),
+                    source_inputs=[],
+                    work_dir=work_dir,
+                    output_dir=target_out,
+                    status="queued",
+                    stage="extracting",
+                    logs=deque(maxlen=self._max_logs),
+                    known_secrets=known_secrets,
+                    options=opts,
+                )
+                self._jobs[validated_id] = record
+            else:
+                record.output_dir = target_out
+                record.status = "queued"
+                record.stage = "extracting"
+                record.error = None
+                record.updated_at = _utc_now_iso()
+                record.known_secrets = tuple(dict.fromkeys((*record.known_secrets, *known_secrets)))
+                record.options = opts
+            record.append_log(
+                f"Queued confirm-extract ({len(keep_ids)} frames, roi={norm_roi})"
+            )
+            self._queue.append(validated_id)
+            self._ensure_worker_locked()
+            self._cond.notify_all()
+
+        resp_payload = {
+            "ok": True,
+            "job_id": validated_id,
+            "status": "extracting",
+            "batch": {"i": 0, "n": total_batches},
+        }
+        with self._idempotency_lock:
+            self._idempotency_records[(validated_id, clean_key)] = (
+                payload_hash,
+                dict(resp_payload),
+            )
+        return HTTPStatus.ACCEPTED, resp_payload
+
+    def export_more(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Export payload must be a JSON object")
+        work_dir, studio_out, eff_out = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        with self._lock:
+            existing = self._jobs.get(validated_id)
+            if existing is not None and existing.status in {"queued", "running"}:
+                raise JobBusyError(f"Job {validated_id!r} is currently {existing.status}")
+        if not work_dir.is_dir() or not (work_dir / "merged_document.json").is_file():
+            raise RevisionNotFoundError(f"No merged_document.json found for job {validated_id!r}")
+
+        raw_formats = payload.get("formats")
+        if not isinstance(raw_formats, list) or not raw_formats:
+            raise ValueError("'formats' must be a non-empty list")
+        parsed_formats: list[ExportFormat] = []
+        for item in raw_formats:
+            try:
+                parsed_formats.append(ExportFormat(str(item).strip().lower()))
+            except ValueError as exc:
+                raise ValueError(f"Invalid export format {item!r}") from exc
+
+        target_out = eff_out if eff_out is not None else studio_out
+        pipeline = self._instantiate_pipeline(self._base_config, lambda _m: None)
+        pipeline.reexport_job(
+            validated_id,
+            work_dir=work_dir,
+            output_dir=target_out,
+            formats=parsed_formats,
+            isolate_format_errors=True,
+        )
+        return {
+            "ok": True,
+            "job_id": validated_id,
+            "artifacts": self.get_job_artifacts(validated_id)["artifacts"],
+        }
+
+    def get_job_artifacts(self, job_id: str) -> dict[str, Any]:
+        work_dir, _studio_out, eff_out = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        if not work_dir.is_dir() and eff_out is None:
+            raise FileNotFoundError(f"Job {validated_id!r} not found")
+
+        raw_artifacts, _report_url, _preview = self._collect_artifacts_and_preview(
+            validated_id, eff_out
+        )
+        by_fmt: dict[str, dict[str, Any]] = {}
+        for art in raw_artifacts:
+            kind = str(art.get("kind") or "")
+            if not kind or kind == "provenance":
+                continue
+            by_fmt[kind] = {
+                "fmt": kind,
+                "state": "ok",
+                "bytes": int(art.get("size_bytes") or 0),
+                "url": art.get("download_url"),
+                "filename": art.get("name"),
+            }
+
+        status_path = work_dir / "export_artifacts.json"
+        if status_path.is_file():
+            try:
+                status_data = json.loads(status_path.read_text(encoding="utf-8"))
+                for item in status_data.get("artifacts", []):
+                    if not isinstance(item, dict):
+                        continue
+                    fmt = str(item.get("fmt") or "")
+                    if not fmt:
+                        continue
+                    if item.get("state") == "failed" and fmt not in by_fmt:
+                        entry: dict[str, Any] = {
+                            "fmt": fmt,
+                            "state": "failed",
+                            "bytes": 0,
+                            "url": None,
+                            "filename": "",
+                        }
+                        if item.get("reason"):
+                            entry["reason"] = item["reason"]
+                        by_fmt[fmt] = entry
+            except (OSError, ValueError):
+                pass
+
+        return {"job_id": validated_id, "artifacts": list(by_fmt.values())}
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        work_dir, _so, _eo = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        with self._lock:
+            record = self._jobs.get(validated_id)
+            if record is not None:
+                if record.status in {"queued", "awaiting_pick"}:
+                    record.status = "cancelled"
+                    record.stage = "cancelled"
                     record.updated_at = _utc_now_iso()
-                record.append_log(f"Completed job {record.job_id}")
+                    try:
+                        self._queue.remove(validated_id)
+                    except ValueError:
+                        pass
+        if (work_dir / "state.db").is_file():
+            store = JobStore(work_dir)
+            manifest = store.load_manifest()
+            if manifest is not None and manifest.status in {
+                JobStatus.PENDING,
+                JobStatus.AWAITING_PICK,
+                JobStatus.PAUSED,
+            }:
+                store.update_manifest(status=JobStatus.CANCELLED)
+        return {"ok": True, "job_id": validated_id, "status": "cancelled"}
+
+    def pause_job(self, job_id: str) -> dict[str, Any]:
+        work_dir, _so, _eo = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        with self._lock:
+            record = self._jobs.get(validated_id)
+            if record is not None and record.status in {"queued", "running"}:
+                record.status = "paused"
+                record.stage = "paused"
+                record.updated_at = _utc_now_iso()
+                record.append_log("Job paused by user")
+                try:
+                    self._queue.remove(validated_id)
+                except ValueError:
+                    pass
+        if (work_dir / "state.db").is_file():
+            store = JobStore(work_dir)
+            manifest = store.load_manifest()
+            if manifest is not None and manifest.status in {
+                JobStatus.PENDING,
+                JobStatus.RUNNING,
+                JobStatus.AWAITING_PICK,
+            }:
+                store.update_manifest(status=JobStatus.PAUSED)
+        return {"ok": True, "job_id": validated_id, "status": "paused"}
+
+    def resume_job(self, job_id: str) -> tuple[int, dict[str, Any]]:
+        work_dir, studio_out, eff_out = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        if not work_dir.is_dir() or not (work_dir / "state.db").is_file():
+            return HTTPStatus.NOT_FOUND, {
+                "ok": False,
+                "code": "job_not_found",
+                "message_key": "err.generic",
+            }
+        eff_rec = self._effective_recognition_config_for_check()
+        if not recognition_is_configured(eff_rec):
+            return HTTPStatus.CONFLICT, {
+                "ok": False,
+                "code": "ai_not_ready",
+                "message_key": "cta.need.ai",
+            }
+        store = JobStore(work_dir)
+        keyframes = store.load_keyframes()
+        if not keyframes:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "code": "empty_selection",
+                "message_key": "fp.empty",
+            }
+
+        sel_path = work_dir / "frame_selection.json"
+        keep_ids = [kf.frame_id for kf in keyframes]
+        roi_norm: tuple[float, float, float, float] | None = None
+        if sel_path.is_file():
+            try:
+                sel = json.loads(sel_path.read_text(encoding="utf-8"))
+                raw_keep = sel.get("keep_frame_ids")
+                if isinstance(raw_keep, list) and raw_keep:
+                    valid_set = set(keep_ids)
+                    filtered = [str(fid) for fid in raw_keep if str(fid) in valid_set]
+                    if filtered:
+                        keep_ids = filtered
+                raw_roi = sel.get("roi_norm")
+                if isinstance(raw_roi, list) and len(raw_roi) == 4:
+                    roi_norm = normalize_roi_norm(raw_roi)
+            except (OSError, ValueError, SelectionValidationError):
+                pass
+
+        target_out = eff_out if eff_out is not None else studio_out
+        known_secrets = tuple(_collect_known_secrets(eff_rec.api_key))
+        with self._cond:
+            if self._stopping or self._stopped:
+                return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "server_shutting_down"}
+            record = self._jobs.get(validated_id)
+            if record is not None and record.status in {"queued", "running"}:
+                return HTTPStatus.CONFLICT, {"ok": False, "code": "already_running"}
+            opts: dict[str, Any] = {
+                "operation": "extract_from_scan",
+                "keep_frame_ids": keep_ids,
+                "roi_norm": roi_norm,
+                "formats": (
+                    list(record.options.get("formats") or self._base_config.export.formats)
+                    if record is not None
+                    else list(self._base_config.export.formats)
+                ),
+                "lang": (record.options.get("lang") if record else self._default_lang),
+                "enhance": (record.options.get("enhance") if record else None),
+                "generate_report": (
+                    record.options.get("generate_report", True) if record else True
+                ),
+            }
+            if record is None:
+                hist = self._scan_historical_jobs().get(validated_id)
+                record = StudioJobRecord(
+                    job_id=validated_id,
+                    source_kind=(hist["source_kind"] if hist else "video"),
+                    source_display=(hist["source_display"] if hist else validated_id),
+                    source_inputs=[],
+                    work_dir=work_dir,
+                    output_dir=target_out,
+                    status="queued",
+                    stage="extracting",
+                    logs=deque(maxlen=self._max_logs),
+                    known_secrets=known_secrets,
+                    options=opts,
+                )
+                self._jobs[validated_id] = record
+            else:
+                record.output_dir = target_out
+                record.status = "queued"
+                record.stage = "extracting"
+                record.error = None
+                record.updated_at = _utc_now_iso()
+                record.known_secrets = tuple(
+                    dict.fromkeys((*record.known_secrets, *known_secrets))
+                )
+                record.options = opts
+            record.append_log(f"Resumed job from cache ({len(keep_ids)} frames)")
+            self._queue.append(validated_id)
+            self._ensure_worker_locked()
+            self._cond.notify_all()
+        return HTTPStatus.ACCEPTED, {
+            "ok": True,
+            "job_id": validated_id,
+            "status": "extracting",
+        }
+
+    def rescan_job(
+        self, job_id: str, payload: dict[str, Any] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        work_dir, _so, _eo = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        if not work_dir.is_dir() or not (work_dir / "state.db").is_file():
+            return HTTPStatus.NOT_FOUND, {
+                "ok": False,
+                "code": "job_not_found",
+                "message_key": "err.generic",
+            }
+        body = payload if isinstance(payload, dict) else {}
+        raw_roi = body.get("roi_norm")
+        try:
+            norm_roi = normalize_roi_norm(raw_roi) if raw_roi is not None else None
+        except SelectionValidationError as exc:
+            code = "roi_too_small" if "too small" in str(exc).lower() else "invalid_request"
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "code": code,
+                "message_key": "roi.toosmall" if code == "roi_too_small" else "err.generic",
+            }
+
+        with self._cond:
+            if self._stopping or self._stopped:
+                return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "server_shutting_down"}
+            record = self._jobs.get(validated_id)
+            if record is not None and record.status in {"queued", "running"}:
+                return HTTPStatus.CONFLICT, {"ok": False, "code": "already_running"}
+
+            sel_path = work_dir / "frame_selection.json"
+            existing_sel: dict[str, Any] = {}
+            if sel_path.is_file():
+                try:
+                    loaded = json.loads(sel_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing_sel = loaded
+                except (OSError, ValueError):
+                    existing_sel = {}
+            if norm_roi is not None:
+                existing_sel["roi_norm"] = list(norm_roi)
+                _atomic_write_json(sel_path, existing_sel)
+
+            store = JobStore(work_dir)
+            manifest = store.load_manifest()
+            if manifest is not None:
+                store.update_manifest(status=JobStatus.AWAITING_PICK)
+            if record is not None:
+                record.status = "awaiting_pick"
+                record.stage = "awaiting_pick"
+                record.error = None
+                record.updated_at = _utc_now_iso()
+                record.append_log("Updated ROI selection for frame picker")
+        return HTTPStatus.ACCEPTED, {
+            "ok": True,
+            "job_id": validated_id,
+            "status": "awaiting_pick",
+            "roi_norm": list(norm_roi) if norm_roi is not None else [0.0, 0.0, 1.0, 1.0],
+        }
 
 
 class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
@@ -1643,6 +2783,12 @@ class WebStudioServer:
         pipeline_factory: Callable[..., Any] | None = None,
         template_path: Path | None = None,
         extra_allowed_hosts: Sequence[str] = (),
+        config_dir: Path | str | None = None,
+        strict_ai_check: bool | None = None,
+        storage_opener: Callable[[Path], None] | None = None,
+        mcp_platform: str | None = None,
+        mcp_home_dir: Path | None = None,
+        mcp_appdata_dir: Path | None = None,
     ) -> None:
         if not isinstance(host, str):
             raise ValueError(f"host must be a string; got {host!r}")
@@ -1661,12 +2807,39 @@ class WebStudioServer:
         self._template_path = (
             Path(template_path) if template_path is not None else STUDIO_TEMPLATE_PATH
         )
+        self._storage_opener = storage_opener
+        self._mcp_platform = mcp_platform
+        self._mcp_home_dir = mcp_home_dir
+        self._mcp_appdata_dir = mcp_appdata_dir
+
+        resolved_work = Path(work_root)
+        resolved_out = Path(output_root)
+        self._settings_store = StudioSettingsStore(
+            config_dir=Path(config_dir) if config_dir is not None else None,
+            work_root=resolved_work,
+        )
+        if self._settings_store.settings_path.is_file() or self._settings_store.env_path.is_file():
+            saved_work, saved_out = self._settings_store.load_storage_roots()
+            if saved_work is not None:
+                resolved_work = saved_work
+            if saved_out is not None:
+                resolved_out = saved_out
+            self._config = self._config.model_copy(
+                update={
+                    "recognition": self._settings_store.apply_to_recognition_config(
+                        self._config.recognition
+                    )
+                }
+            )
+
         self._job_manager = StudioJobManager(
             base_config=self._config,
-            work_root=work_root,
-            output_root=output_root,
+            work_root=resolved_work,
+            output_root=resolved_out,
             pipeline_factory=pipeline_factory,
             default_lang=self._lang,
+            strict_ai_check=strict_ai_check,
+            settings_store=self._settings_store,
         )
 
         self._state_lock = threading.Lock()
@@ -1854,15 +3027,8 @@ class WebStudioServer:
 
     def _config_payload(self) -> dict[str, Any]:
         rec = self._config.recognition
-        has_env_key = bool(
-            os.environ.get("VIDEO_SCRIBE_VLM_API_KEY", "").strip()
-            or (
-                rec.provider != "sidecar"
-                and not is_local_endpoint(rec.base_url)
-                and os.environ.get("OPENAI_API_KEY", "").strip()
-            )
-        )
-        has_api_key = bool((rec.api_key or "").strip()) or has_env_key
+        vlm_info = self._settings_store.get_vlm_dict(self._config)
+        has_api_key = bool(vlm_info.get("has_key"))
         providers_payload = [
             {
                 "name": name,
@@ -1872,6 +3038,11 @@ class WebStudioServer:
             }
             for name in PROVIDER_NAMES
         ]
+        pdf_ok, pdf_reason = pdf_engine_available()
+        pdf_cap: dict[str, Any] = {"ok": pdf_ok}
+        if not pdf_ok and pdf_reason:
+            pdf_cap["reason_key"] = pdf_reason
+
         return {
             "version": __version__,
             "lang": self._lang,
@@ -1883,6 +3054,7 @@ class WebStudioServer:
                 "model": rec.model,
                 "has_api_key": has_api_key,
                 "mode": "auto",
+                "motion_mode": "auto",
                 "formats": [fmt.value for fmt in self._config.export.formats],
                 "enhance": self._config.ingest.photo_enhance,
                 "dewarp": self._config.ingest.photo_dewarp,
@@ -1896,7 +3068,220 @@ class WebStudioServer:
                 "max_total_uploads": MAX_TOTAL_UPLOADS,
             },
             "recent_jobs": self._job_manager.list_jobs()[:30],
+            "vlm": vlm_info,
+            "presets": list(STUDIO_PRESETS),
+            "storage": {
+                "work_root": str(self.work_root),
+                "output_root": str(self.output_root),
+                "config_path": self._settings_store.config_path_hint,
+            },
+            "capabilities": {
+                "formats": {
+                    "md": {"ok": True},
+                    "docx": {"ok": True},
+                    "pdf": pdf_cap,
+                    "obsidian": {"ok": True},
+                    "notion": {"ok": True},
+                    "json": {"ok": True},
+                }
+            },
+            "batch_size": rec.batch_size_page,
         }
+
+    def _update_vlm_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        vlm_in = body.get("vlm") if isinstance(body.get("vlm"), dict) else body
+        if not isinstance(vlm_in, dict):
+            raise SettingsValidationError("invalid_preset", "Invalid config payload")
+        preset = str(vlm_in.get("preset") or "").strip()
+        group = (
+            str(vlm_in["group"]).strip()
+            if isinstance(vlm_in.get("group"), str) and vlm_in["group"].strip()
+            else None
+        )
+        base_url = (
+            str(vlm_in["base_url"])
+            if isinstance(vlm_in.get("base_url"), str)
+            else None
+        )
+        model = str(vlm_in.get("model") or "")
+        api_key = (
+            str(vlm_in["api_key"])
+            if isinstance(vlm_in.get("api_key"), str)
+            else None
+        )
+        clear_key = bool(vlm_in.get("clear_key", False))
+
+        vlm_dict = self._settings_store.save_vlm(
+            group=group,
+            preset=preset,
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            clear_key=clear_key,
+            base_config=self._config,
+        )
+        new_rec = self._settings_store.apply_to_recognition_config(self._config.recognition)
+        self._config = self._config.model_copy(update={"recognition": new_rec})
+        self._job_manager.update_base_config(self._config)
+        return {
+            "ok": True,
+            "vlm": vlm_dict,
+            "applies": "next_job" if self._job_manager.has_active_jobs() else "immediate",
+        }
+
+    def _test_vlm_v3(self, body: dict[str, Any]) -> dict[str, Any]:
+        current = self._settings_store.get_vlm_dict(self._config)
+        preset = str(body.get("preset") or current["preset"]).strip().lower()
+        if preset not in PRESETS_BY_ID:
+            raise SettingsValidationError("invalid_preset", f"Unknown preset: {preset!r}")
+        preset_meta = PRESETS_BY_ID[preset]
+        group = str(body.get("group") or preset_meta["group"]).strip().lower()
+        base_url = str(
+            body.get("base_url")
+            if isinstance(body.get("base_url"), str) and body["base_url"].strip()
+            else (current["base_url"] if preset == current["preset"] else preset_meta["base_url"])
+        ).strip()
+        default_model = (
+            current["model"]
+            if preset == current["preset"]
+            else (
+                preset_meta["models"][0]
+                if preset_meta["models"]
+                else self._config.recognition.model
+            )
+        )
+        model = str(
+            body.get("model")
+            if isinstance(body.get("model"), str) and body["model"].strip()
+            else default_model
+        ).strip()
+        raw_api_key = body.get("api_key") if isinstance(body.get("api_key"), str) else None
+        probe = str(body.get("probe") or "vision").strip().lower()
+        if probe not in {"ping", "vision"}:
+            probe = "vision"
+
+        fp, eff_key, _has_key = self._settings_store.draft_fingerprint(
+            group=group,
+            preset=preset,
+            base_url=base_url,
+            model=model,
+            api_key=raw_api_key,
+            base_config=self._config,
+        )
+        secrets_list = _collect_known_secrets(
+            self._config.recognition.api_key, eff_key, raw_api_key or ""
+        )
+        diag = diagnose_vlm_connection(
+            group=group,
+            preset=preset,
+            base_url=base_url,
+            model=model,
+            api_key=eff_key,
+            probe=probe,
+            timeout_sec=15.0,
+            known_secrets=secrets_list,
+            fingerprint=fp,
+        )
+        self._settings_store.record_last_test(diag)
+        return diag
+
+    def _storage_drives_payload(self) -> dict[str, Any]:
+        return list_storage_drives(
+            self.work_root,
+            self.output_root,
+            locked=self._job_manager.has_active_jobs(),
+        )
+
+    def _update_storage_payload(self, body: dict[str, Any]) -> dict[str, Any]:
+        raw_work = body.get("work_root")
+        raw_out = body.get("output_root")
+        if raw_work is None and raw_out is None:
+            raise StorageValidationError(
+                "invalid_path",
+                "Provide work_root or output_root",
+                message_key="st.err.invalid",
+            )
+        new_work = (
+            validate_and_prepare_dir(raw_work)
+            if raw_work is not None
+            else self.work_root
+        )
+        new_out = (
+            validate_and_prepare_dir(raw_out)
+            if raw_out is not None
+            else self.output_root
+        )
+        self._settings_store.save_storage(new_work, new_out)
+        self._job_manager.set_storage_roots(new_work, new_out)
+        drives = self._storage_drives_payload()
+        return {
+            "ok": True,
+            "roots": drives["roots"],
+            "locked": drives["locked"],
+        }
+
+    def _mcp_clients_payload(self) -> dict[str, Any]:
+        clients = detect_mcp_clients(
+            platform_name=self._mcp_platform,
+            home_dir=self._mcp_home_dir,
+            appdata_dir=self._mcp_appdata_dir,
+        )
+        return {
+            "default_data_root": str(self.output_root.parent),
+            "clients": clients,
+        }
+
+    def _mcp_install_payload(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        client_id = str(body.get("client_id") or "").strip()
+        if client_id not in SUPPORTED_MCP_CLIENTS:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "code": "invalid_client",
+                "message_key": "err.generic",
+            }
+        raw_root = body.get("data_root")
+        if raw_root is None or (isinstance(raw_root, str) and not raw_root.strip()):
+            data_root = self.output_root.parent
+        elif isinstance(raw_root, str):
+            data_root = Path(raw_root.strip())
+        else:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "code": "invalid_path",
+                "message_key": "st.err.invalid",
+            }
+        dry_run = bool(body.get("dry_run", False))
+        uninstall = bool(body.get("uninstall", False))
+        if not data_root.is_absolute():
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "code": "invalid_path",
+                "message_key": "st.err.invalid",
+            }
+
+        use_current_roots = data_root.resolve() == self.output_root.parent.resolve()
+        try:
+            result = install_mcp_client(
+                client_id,
+                data_root=data_root,
+                work_root=self.work_root if use_current_roots else None,
+                output_root=self.output_root if use_current_roots else None,
+                dry_run=dry_run,
+                uninstall=uninstall,
+                platform_name=self._mcp_platform,
+                home_dir=self._mcp_home_dir,
+                appdata_dir=self._mcp_appdata_dir,
+            )
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "code": "invalid_path",
+                "message_key": "st.err.invalid",
+                "detail_safe": str(exc),
+            }
+        if not result.get("ok"):
+            return HTTPStatus.CONFLICT, result
+        return HTTPStatus.OK, result
 
     def _check_vlm_payload(self, body: dict[str, Any]) -> dict[str, Any]:
         rec = self._config.recognition
@@ -1986,6 +3371,7 @@ class WebStudioServer:
                 content_type: str,
                 head_only: bool = False,
                 close: bool = False,
+                cache_control: str = "no-store",
                 extra_headers: dict[str, str] | None = None,
             ) -> None:
                 if close:
@@ -1993,7 +3379,7 @@ class WebStudioServer:
                 self.send_response(int(status))
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", cache_control)
                 self.send_header("X-Content-Type-Options", "nosniff")
                 if extra_headers:
                     for key, val in extra_headers.items():
@@ -2036,11 +3422,65 @@ class WebStudioServer:
                 if not owner._is_valid_token(self.headers.get("X-VS-Token")):
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
-                        {"error": "forbidden"},
+                        {"error": "forbidden", "code": "csrf"},
                         head_only=head_only,
                         close=True,
                     )
                     return False
+                return True
+
+            def _check_origin(self) -> bool:
+                origins = self.headers.get_all("Origin") or []
+                host_headers = self.headers.get_all("Host") or []
+                host_val = host_headers[0].strip().lower() if len(host_headers) == 1 else ""
+                if len(origins) > 1:
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "invalid_origin", "code": "origin"},
+                        close=True,
+                    )
+                    return False
+                if len(origins) == 1:
+                    raw_origin = origins[0].strip()
+                    if not raw_origin or raw_origin.lower() == "null":
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"ok": False, "error": "invalid_origin", "code": "origin"},
+                            close=True,
+                        )
+                        return False
+                    parsed = urlsplit(raw_origin)
+                    if (
+                        parsed.scheme.lower() != "http"
+                        or parsed.netloc.lower() != host_val
+                        or parsed.path not in {"", "/"}
+                        or bool(parsed.query)
+                        or bool(parsed.fragment)
+                    ):
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"ok": False, "error": "invalid_origin", "code": "origin"},
+                            close=True,
+                        )
+                        return False
+                    return True
+                referers = self.headers.get_all("Referer") or []
+                if len(referers) > 1:
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "invalid_origin", "code": "origin"},
+                        close=True,
+                    )
+                    return False
+                if len(referers) == 1:
+                    parsed = urlsplit(referers[0].strip())
+                    if parsed.scheme.lower() != "http" or parsed.netloc.lower() != host_val:
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"ok": False, "error": "invalid_origin", "code": "origin"},
+                            close=True,
+                        )
+                        return False
                 return True
 
             def _validate_content_length(
@@ -2251,8 +3691,11 @@ class WebStudioServer:
                     {
                         "upload_id": upload_id,
                         "filename": final_name,
+                        "name": final_name,
                         "size_bytes": bytes_written,
+                        "bytes": bytes_written,
                         "kind": kind,
+                        "estimated_work_bytes": max(bytes_written * 2, 64 * 1024 * 1024),
                     },
                 )
 
@@ -2313,7 +3756,9 @@ class WebStudioServer:
             def _handle_get_or_head(self, *, head_only: bool) -> None:
                 if not self._check_host(head_only=head_only):
                     return
-                raw_path = urlsplit(self.path).path
+                parsed_url = urlsplit(self.path)
+                raw_path = parsed_url.path
+                query_params = parse_qs(parsed_url.query, keep_blank_values=True)
 
                 if raw_path.startswith("/api/"):
                     if not self._check_token(head_only=head_only):
@@ -2322,6 +3767,40 @@ class WebStudioServer:
                         self._send_json(
                             HTTPStatus.OK,
                             owner._config_payload(),
+                            head_only=head_only,
+                        )
+                        return
+                    if raw_path == "/api/storage/drives":
+                        self._send_json(
+                            HTTPStatus.OK,
+                            owner._storage_drives_payload(),
+                            head_only=head_only,
+                        )
+                        return
+                    if raw_path == "/api/storage/cache":
+                        raw_days = (query_params.get("older_than_days") or ["30"])[0].strip()
+                        try:
+                            days = int(raw_days)
+                            if days < 0:
+                                raise ValueError("negative")
+                        except ValueError:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST,
+                                {"ok": False, "code": "invalid_request"},
+                                head_only=head_only,
+                            )
+                            return
+                        payload = inspect_reclaimable_cache(
+                            owner.work_root,
+                            older_than_days=days,
+                            active_job_ids=owner._job_manager.active_job_ids(),
+                        )
+                        self._send_json(HTTPStatus.OK, payload, head_only=head_only)
+                        return
+                    if raw_path == "/api/mcp/clients":
+                        self._send_json(
+                            HTTPStatus.OK,
+                            owner._mcp_clients_payload(),
                             head_only=head_only,
                         )
                         return
@@ -2382,6 +3861,116 @@ class WebStudioServer:
 
                         if "/" in tail:
                             job_part, _, sub_part = tail.partition("/")
+                            job_id = unquote(job_part)
+                            if job_part and sub_part == "artifacts":
+                                try:
+                                    payload = owner._job_manager.get_job_artifacts(job_id)
+                                except PipelineError:
+                                    self._send_json(
+                                        HTTPStatus.FORBIDDEN,
+                                        {"error": "invalid_job_id"},
+                                        head_only=head_only,
+                                    )
+                                    return
+                                except FileNotFoundError:
+                                    self._send_json(
+                                        HTTPStatus.NOT_FOUND,
+                                        {"error": "job_not_found"},
+                                        head_only=head_only,
+                                    )
+                                    return
+                                self._send_json(HTTPStatus.OK, payload, head_only=head_only)
+                                return
+
+                            if job_part and sub_part == "frames":
+                                raw_off = (query_params.get("offset") or ["0"])[0].strip()
+                                raw_lim = (query_params.get("limit") or ["500"])[0].strip()
+                                try:
+                                    offset = int(raw_off)
+                                    limit = int(raw_lim)
+                                    if offset < 0 or limit <= 0:
+                                        raise ValueError("bounds")
+                                    limit = min(2000, limit)
+                                except ValueError:
+                                    self._send_json(
+                                        HTTPStatus.BAD_REQUEST,
+                                        {"ok": False, "code": "invalid_request"},
+                                        head_only=head_only,
+                                    )
+                                    return
+                                try:
+                                    payload = owner._job_manager.get_job_frames(
+                                        job_id, offset=offset, limit=limit
+                                    )
+                                except PipelineError:
+                                    self._send_json(
+                                        HTTPStatus.FORBIDDEN,
+                                        {"error": "invalid_job_id"},
+                                        head_only=head_only,
+                                    )
+                                    return
+                                except FileNotFoundError:
+                                    self._send_json(
+                                        HTTPStatus.NOT_FOUND,
+                                        {"error": "job_not_found"},
+                                        head_only=head_only,
+                                    )
+                                    return
+                                self._send_json(HTTPStatus.OK, payload, head_only=head_only)
+                                return
+
+                            if job_part and sub_part.startswith("frames/"):
+                                frame_tail = sub_part[len("frames/") :]
+                                fid_part, _, img_kind = frame_tail.partition("/")
+                                if fid_part and img_kind in {"thumb", "full"}:
+                                    width_val: int | None = None
+                                    if img_kind == "thumb":
+                                        raw_w = (query_params.get("w") or ["320"])[0].strip()
+                                        try:
+                                            width_val = int(raw_w)
+                                            if width_val <= 0:
+                                                raise ValueError("non-positive")
+                                        except ValueError:
+                                            self._send_json(
+                                                HTTPStatus.BAD_REQUEST,
+                                                {"ok": False, "code": "invalid_width"},
+                                                head_only=head_only,
+                                            )
+                                            return
+                                    status, img_path, mime = owner._job_manager.resolve_frame_image(
+                                        job_id, unquote(fid_part), width=width_val
+                                    )
+                                    if status != HTTPStatus.OK or img_path is None:
+                                        self._send_json(
+                                            status,
+                                            {
+                                                "error": (
+                                                    "forbidden"
+                                                    if status == HTTPStatus.FORBIDDEN
+                                                    else "not_found"
+                                                )
+                                            },
+                                            head_only=head_only,
+                                        )
+                                        return
+                                    try:
+                                        img_bytes = img_path.read_bytes()
+                                    except OSError:
+                                        self._send_json(
+                                            HTTPStatus.NOT_FOUND,
+                                            {"error": "not_found"},
+                                            head_only=head_only,
+                                        )
+                                        return
+                                    self._send_bytes(
+                                        HTTPStatus.OK,
+                                        img_bytes,
+                                        content_type=mime,
+                                        head_only=head_only,
+                                        cache_control="private, max-age=3600",
+                                    )
+                                    return
+
                             if job_part and sub_part in {"review", "report-status"}:
                                 job_id = unquote(job_part)
                                 try:
@@ -2570,6 +4159,8 @@ class WebStudioServer:
             def do_POST(self) -> None:
                 if not self._check_host():
                     return
+                if not self._check_origin():
+                    return
                 raw_path = urlsplit(self.path).path
                 if not raw_path.startswith("/api/"):
                     self._send_json(
@@ -2600,6 +4191,109 @@ class WebStudioServer:
                     self._send_json(HTTPStatus.OK, result)
                     return
 
+                if raw_path == "/api/config/test-vlm":
+                    body = self._read_json_body(allow_empty=True)
+                    if body is None:
+                        return
+                    try:
+                        result = owner._test_vlm_v3(body)
+                    except SettingsValidationError as exc:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "code": exc.code, "message_key": exc.message_key},
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if raw_path == "/api/storage/open":
+                    body = self._read_json_body(allow_empty=False)
+                    if body is None:
+                        return
+                    target = str(body.get("target") or "").strip()
+                    job_id_val = (
+                        str(body["job_id"]).strip()
+                        if isinstance(body.get("job_id"), str) and body["job_id"].strip()
+                        else None
+                    )
+                    try:
+                        opened = open_storage_target(
+                            target,
+                            work_root=owner.work_root,
+                            output_root=owner.output_root,
+                            job_id=job_id_val,
+                            opener=owner._storage_opener,
+                        )
+                    except ValueError as exc:
+                        err_code = (
+                            "invalid_target"
+                            if target not in {"work", "output", "job_output"}
+                            else "invalid_job_id"
+                        )
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {
+                                "ok": False,
+                                "code": err_code,
+                                "detail_safe": str(exc),
+                            },
+                        )
+                        return
+                    except FileNotFoundError as exc:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"ok": False, "code": "not_found", "detail_safe": str(exc)},
+                        )
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "target": target, "path": str(opened)},
+                    )
+                    return
+
+                if raw_path == "/api/storage/cache/clean":
+                    body = self._read_json_body(allow_empty=True)
+                    if body is None:
+                        return
+                    raw_days = body.get("older_than_days", 30)
+                    if isinstance(raw_days, bool) or not isinstance(raw_days, int) or raw_days < 0:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "code": "invalid_request"},
+                        )
+                        return
+                    res = clean_reclaimable_cache(
+                        owner.work_root,
+                        older_than_days=raw_days,
+                        active_job_ids=owner._job_manager.active_job_ids(),
+                        output_root=owner.output_root,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+
+                if raw_path == "/api/source/check":
+                    body = self._read_json_body(allow_empty=False)
+                    if body is None:
+                        return
+                    try:
+                        res = owner._job_manager.check_source(body)
+                    except ValueError as exc:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "code": "invalid_request", "detail_safe": str(exc)},
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if raw_path == "/api/mcp/install":
+                    body = self._read_json_body(allow_empty=False)
+                    if body is None:
+                        return
+                    status_code, payload = owner._mcp_install_payload(body)
+                    self._send_json(status_code, payload)
+                    return
+
                 if raw_path == "/api/jobs":
                     if owner._job_manager.is_stopping:
                         cl = self._validate_content_length(
@@ -2618,6 +4312,16 @@ class WebStudioServer:
                         return
                     try:
                         record = owner._job_manager.submit(body)
+                    except AINotReadyError:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {
+                                "ok": False,
+                                "code": "ai_not_ready",
+                                "message_key": "cta.need.ai",
+                            },
+                        )
+                        return
                     except RuntimeError:
                         self._send_json(
                             HTTPStatus.SERVICE_UNAVAILABLE,
@@ -2651,6 +4355,134 @@ class WebStudioServer:
                     tail = raw_path[len("/api/jobs/") :]
                     if "/" in tail:
                         job_part, _, sub_part = tail.partition("/")
+                        job_id = unquote(job_part)
+                        if job_part and sub_part == "confirm-extract":
+                            if owner._job_manager.is_stopping:
+                                cl = self._validate_content_length(
+                                    max_bytes=MAX_JSON_BODY_BYTES, require_header=False
+                                )
+                                if cl is None:
+                                    return
+                                self._send_json(
+                                    HTTPStatus.SERVICE_UNAVAILABLE,
+                                    {"error": "server_shutting_down"},
+                                    close=True,
+                                )
+                                return
+                            body = self._read_json_body(allow_empty=False)
+                            if body is None:
+                                return
+                            idem_key = self.headers.get("Idempotency-Key") or ""
+                            try:
+                                status_code, payload = owner._job_manager.confirm_extract(
+                                    job_id, body, idempotency_key=idem_key
+                                )
+                            except PipelineError:
+                                self._send_json(
+                                    HTTPStatus.FORBIDDEN,
+                                    {"error": "invalid_job_id"},
+                                )
+                                return
+                            self._send_json(status_code, payload)
+                            return
+                        if job_part and sub_part == "export":
+                            body = self._read_json_body(allow_empty=False)
+                            if body is None:
+                                return
+                            try:
+                                result = owner._job_manager.export_more(job_id, body)
+                            except JobBusyError as exc:
+                                self._send_json(
+                                    HTTPStatus.CONFLICT,
+                                    {"ok": False, "code": "job_busy", "detail_safe": str(exc)},
+                                )
+                                return
+                            except RevisionNotFoundError as exc:
+                                self._send_json(
+                                    HTTPStatus.NOT_FOUND,
+                                    {"ok": False, "code": "job_not_found", "detail_safe": str(exc)},
+                                )
+                                return
+                            except (ValueError, PipelineError) as exc:
+                                self._send_json(
+                                    HTTPStatus.BAD_REQUEST,
+                                    {
+                                        "ok": False,
+                                        "code": "invalid_request",
+                                        "detail_safe": str(exc),
+                                    },
+                                )
+                                return
+                            self._send_json(HTTPStatus.OK, result)
+                            return
+                        if job_part and sub_part == "cancel":
+                            cl = self._validate_content_length(
+                                max_bytes=4096, require_header=False
+                            )
+                            if cl is None:
+                                return
+                            if cl > 0:
+                                self.rfile.read(cl)
+                            try:
+                                result = owner._job_manager.cancel_job(job_id)
+                            except PipelineError:
+                                self._send_json(
+                                    HTTPStatus.FORBIDDEN,
+                                    {"error": "invalid_job_id"},
+                                )
+                                return
+                            self._send_json(HTTPStatus.OK, result)
+                            return
+                        if job_part and sub_part == "pause":
+                            cl = self._validate_content_length(
+                                max_bytes=4096, require_header=False
+                            )
+                            if cl is None:
+                                return
+                            if cl > 0:
+                                self.rfile.read(cl)
+                            try:
+                                result = owner._job_manager.pause_job(job_id)
+                            except PipelineError:
+                                self._send_json(
+                                    HTTPStatus.FORBIDDEN,
+                                    {"error": "invalid_job_id"},
+                                )
+                                return
+                            self._send_json(HTTPStatus.OK, result)
+                            return
+                        if job_part and sub_part == "resume":
+                            cl = self._validate_content_length(
+                                max_bytes=4096, require_header=False
+                            )
+                            if cl is None:
+                                return
+                            if cl > 0:
+                                self.rfile.read(cl)
+                            try:
+                                status_code, payload = owner._job_manager.resume_job(job_id)
+                            except PipelineError:
+                                self._send_json(
+                                    HTTPStatus.FORBIDDEN,
+                                    {"error": "invalid_job_id"},
+                                )
+                                return
+                            self._send_json(status_code, payload)
+                            return
+                        if job_part and sub_part == "rescan":
+                            body = self._read_json_body(allow_empty=True)
+                            if body is None:
+                                return
+                            try:
+                                status_code, payload = owner._job_manager.rescan_job(job_id, body)
+                            except PipelineError:
+                                self._send_json(
+                                    HTTPStatus.FORBIDDEN,
+                                    {"error": "invalid_job_id"},
+                                )
+                                return
+                            self._send_json(status_code, payload)
+                            return
                         if job_part and sub_part == "review":
                             self._handle_save_review(unquote(job_part))
                             return
@@ -2755,7 +4587,51 @@ class WebStudioServer:
             def do_PUT(self) -> None:
                 if not self._check_host():
                     return
+                if not self._check_origin():
+                    return
                 raw_path = urlsplit(self.path).path
+                if raw_path == "/api/config":
+                    if not self._check_token():
+                        return
+                    body = self._read_json_body(allow_empty=False)
+                    if body is None:
+                        return
+                    try:
+                        result = owner._update_vlm_config(body)
+                    except SettingsValidationError as exc:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {
+                                "ok": False,
+                                "code": exc.code,
+                                "message_key": exc.message_key,
+                                "detail_safe": str(exc),
+                            },
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+                if raw_path == "/api/storage":
+                    if not self._check_token():
+                        return
+                    body = self._read_json_body(allow_empty=False)
+                    if body is None:
+                        return
+                    try:
+                        result = owner._update_storage_payload(body)
+                    except StorageValidationError as exc:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {
+                                "ok": False,
+                                "code": exc.code,
+                                "message_key": exc.message_key,
+                                "detail_safe": str(exc),
+                            },
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, result)
+                    return
                 if raw_path.startswith("/api/jobs/"):
                     tail = raw_path[len("/api/jobs/") :]
                     if "/" in tail:
@@ -2773,6 +4649,8 @@ class WebStudioServer:
 
             def _reject_method(self) -> None:
                 if not self._check_host():
+                    return
+                if self.command in {"DELETE", "PATCH"} and not self._check_origin():
                     return
                 self._send_json(
                     HTTPStatus.METHOD_NOT_ALLOWED,

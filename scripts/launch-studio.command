@@ -4,8 +4,13 @@ set -euo pipefail
 export PYTHONIOENCODING="utf-8"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-WORK_ROOT="$SCRIPT_DIR/data/work"
-OUTPUT_ROOT="$SCRIPT_DIR/data/output"
+if [ -n "${VIDEO_SCRIBE_DATA_ROOT:-}" ]; then
+    WORK_ROOT="$VIDEO_SCRIBE_DATA_ROOT/work"
+    OUTPUT_ROOT="$VIDEO_SCRIBE_DATA_ROOT/output"
+else
+    WORK_ROOT="$SCRIPT_DIR/data/work"
+    OUTPUT_ROOT="$SCRIPT_DIR/data/output"
+fi
 
 mkdir -p "$WORK_ROOT" "$OUTPUT_ROOT"
 

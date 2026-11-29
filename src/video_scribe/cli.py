@@ -346,6 +346,14 @@ def extract(
     output_dir: Annotated[
         Path | None, typer.Option("--output", "-o", help="Export output directory")
     ] = None,
+    formats: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--format",
+            "-f",
+            help="Output format: md, docx, pdf, obsidian, notion, json (repeatable)",
+        ),
+    ] = None,
     enhance: Annotated[
         str | None,
         typer.Option(
@@ -363,6 +371,14 @@ def extract(
         model=model,
         photo_enhance=enhance_value,
     )
+    if formats:
+        try:
+            parsed_formats = [ExportFormat(value.strip().lower()) for value in formats]
+        except ValueError as exc:
+            stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(code=2) from None
+        recognition_overrides = dict(recognition_overrides or {})
+        recognition_overrides["export"] = {"formats": parsed_formats}
     try:
         requested_mode = MotionMode(mode)
     except ValueError:
@@ -735,7 +751,11 @@ def export_command(
     ] = None,
     formats: Annotated[
         list[str] | None,
-        typer.Option("--format", "-f", help="Output format: md, docx, json (repeatable)"),
+        typer.Option(
+            "--format",
+            "-f",
+            help="Output format: md, docx, pdf, obsidian, notion, json (repeatable)",
+        ),
     ] = None,
     diagram_mode: Annotated[
         str | None,
@@ -1023,7 +1043,11 @@ def revise_command(
     ] = None,
     formats: Annotated[
         list[str] | None,
-        typer.Option("--format", "-f", help="Output format: md, docx, json (repeatable)"),
+        typer.Option(
+            "--format",
+            "-f",
+            help="Output format: md, docx, pdf, obsidian, notion, json (repeatable)",
+        ),
     ] = None,
     diagram_mode: Annotated[
         str | None,
@@ -1480,7 +1504,11 @@ def batch_extract_command(
     ] = None,
     formats: Annotated[
         list[str] | None,
-        typer.Option("--format", "-f", help="Output format: md, docx, json (repeatable)"),
+        typer.Option(
+            "--format",
+            "-f",
+            help="Output format: md, docx, pdf, obsidian, notion, json (repeatable)",
+        ),
     ] = None,
     enhance: Annotated[
         str | None,
@@ -1637,14 +1665,24 @@ def batch_extract_command(
 
 @app.command("ui")
 def ui_command(
+    data_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--data-root",
+            help=(
+                "Combined data directory (sets <data_root>/work and <data_root>/output; "
+                "recommended on a non-C: drive)"
+            ),
+        ),
+    ] = None,
     work_root: Annotated[
-        Path,
+        Path | None,
         typer.Option("--work-root", help="Root directory for job state and uploads"),
-    ] = Path("work"),
+    ] = None,
     output_root: Annotated[
-        Path,
+        Path | None,
         typer.Option("--output-root", help="Root directory for exported documents and reports"),
-    ] = Path("output"),
+    ] = None,
     config: Annotated[
         Path | None, typer.Option("--config", "-c", help="YAML configuration file")
     ] = None,
@@ -1678,6 +1716,16 @@ def ui_command(
             f"supported: {', '.join(SUPPORTED_REPORT_LOCALES)}"
         )
         raise typer.Exit(code=2)
+    effective_work = (
+        work_root
+        if work_root is not None
+        else (data_root / "work" if data_root is not None else Path("work"))
+    )
+    effective_output = (
+        output_root
+        if output_root is not None
+        else (data_root / "output" if data_root is not None else Path("output"))
+    )
     app_config = _load_config(config)
 
     from video_scribe.web.server import WebStudioServer
@@ -1685,8 +1733,8 @@ def ui_command(
     try:
         server = WebStudioServer(
             config=app_config,
-            work_root=work_root,
-            output_root=output_root,
+            work_root=effective_work,
+            output_root=effective_output,
             host=host,
             port=port,
             lang=locale_norm,
@@ -1729,6 +1777,16 @@ def install_shortcut_command(
         bool,
         typer.Option("--start-menu", help="Also create an application / Start Menu shortcut"),
     ] = False,
+    data_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--data-root",
+            help=(
+                "Combined data directory for the shortcut (sets work/ and output/ inside; "
+                "recommended on a non-C: drive)"
+            ),
+        ),
+    ] = None,
     work_root: Annotated[
         Path | None,
         typer.Option("--work-root", help="Default work root passed to Web Studio"),
@@ -1755,6 +1813,17 @@ def install_shortcut_command(
         )
         raise typer.Exit(code=2)
 
+    effective_work = (
+        work_root
+        if work_root is not None
+        else (data_root / "work" if data_root is not None else None)
+    )
+    effective_output = (
+        output_root
+        if output_root is not None
+        else (data_root / "output" if data_root is not None else None)
+    )
+
     from video_scribe.web.launcher import install_desktop_shortcut, remove_desktop_shortcut
 
     try:
@@ -1770,8 +1839,8 @@ def install_shortcut_command(
         result = install_desktop_shortcut(
             target_dir=target_dir,
             start_menu=start_menu,
-            work_root=work_root,
-            output_root=output_root,
+            work_root=effective_work,
+            output_root=effective_output,
             lang=locale_norm,
         )
     except Exception as exc:
@@ -1788,8 +1857,16 @@ def install_shortcut_command(
     console.print(table)
 
 
-@app.command("mcp")
+mcp_app = typer.Typer(
+    help="Built-in zero-dependency MCP Server and AI client installer.",
+    no_args_is_help=False,
+)
+app.add_typer(mcp_app, name="mcp")
+
+
+@mcp_app.callback(invoke_without_command=True)
 def mcp_command(
+    ctx: typer.Context,
     config: Annotated[
         Path | None, typer.Option("--config", "-c", help="YAML configuration file")
     ] = None,
@@ -1810,6 +1887,8 @@ def mcp_command(
     ] = None,
 ) -> None:
     """Run the built-in zero-dependency MCP Server over JSON-RPC 2.0 stdio."""
+    if ctx.invoked_subcommand is not None:
+        return
     app_config = _load_config(config)
 
     from video_scribe.mcp.server import VideoScribeMCPServer
@@ -1824,6 +1903,131 @@ def mcp_command(
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+
+
+@mcp_app.command("clients")
+def mcp_clients_command(
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print detected AI clients as JSON")
+    ] = False,
+) -> None:
+    """Detect supported AI clients (Claude Desktop, Cursor, Windsurf, OpenCode)."""
+    from video_scribe.mcp.installer import detect_mcp_clients
+
+    clients = detect_mcp_clients()
+    if as_json:
+        typer.echo(json.dumps(clients, ensure_ascii=False, indent=2))
+        return
+
+    table = Table(title="Detected MCP Clients")
+    table.add_column("Client ID", style="bold cyan")
+    table.add_column("Name")
+    table.add_column("Status")
+    table.add_column("Config Path")
+    for item in clients:
+        table.add_row(
+            str(item["id"]),
+            str(item["label"]),
+            str(item["status"]),
+            str(item["config_path_hint"]),
+        )
+    console.print(table)
+
+
+@mcp_app.command("install")
+def mcp_install_command(
+    client: Annotated[
+        str,
+        typer.Option(
+            "--client",
+            help="Target AI client: claude_desktop, cursor, windsurf, or opencode",
+        ),
+    ],
+    data_root: Annotated[
+        Path,
+        typer.Option(
+            "--data-root",
+            help="Absolute data directory for MCP work/output (recommended on a non-C: drive)",
+        ),
+    ] = Path("VideoScribeData"),
+    work_root: Annotated[
+        Path | None,
+        typer.Option("--work-root", help="Optional explicit work directory override"),
+    ] = None,
+    output_root: Annotated[
+        Path | None,
+        typer.Option("--output-root", help="Optional explicit output directory override"),
+    ] = None,
+    allowed_root: Annotated[
+        list[Path] | None,
+        typer.Option("--allowed-root", help="Optional additional allowed root (repeatable)"),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview config snippet without modifying any files"),
+    ] = False,
+    uninstall: Annotated[
+        bool,
+        typer.Option("--uninstall", help="Remove only the video-scribe MCP entry"),
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the installation result as JSON")
+    ] = False,
+) -> None:
+    """Install (or preview/uninstall) Video-Scribe MCP config for a supported AI client."""
+    from video_scribe.mcp.installer import install_mcp_client
+
+    resolved_data = data_root.expanduser()
+    if not resolved_data.is_absolute():
+        resolved_data = (Path.cwd() / resolved_data).resolve()
+    try:
+        result = install_mcp_client(
+            client.strip().lower(),
+            data_root=resolved_data,
+            work_root=work_root.expanduser().resolve() if work_root is not None else None,
+            output_root=output_root.expanduser().resolve() if output_root is not None else None,
+            allowed_roots=tuple(p.expanduser().resolve() for p in (allowed_root or ())),
+            dry_run=dry_run,
+            uninstall=uninstall,
+        )
+    except Exception as exc:
+        _fail(exc)
+        return
+
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result.get("ok"):
+            raise typer.Exit(code=1)
+        return
+
+    if not result.get("ok"):
+        stderr_console.print(
+            f"[bold red]Error ({result.get('code', 'failed')}):[/bold red] "
+            f"{result.get('detail') or result.get('message_key') or 'Installation failed'}"
+        )
+        raise typer.Exit(code=1)
+
+    if dry_run:
+        console.print(
+            f"[bold cyan]Dry-run preview for {client}[/bold cyan] "
+            f"({result['config_path_hint']})"
+        )
+        console.print(result.get("snippet", ""))
+        return
+
+    table = Table(title=f"MCP {result.get('action', 'updated').title()}", show_header=False)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Client", str(result["client_id"]))
+    table.add_row("Config", str(result["config_path_hint"]))
+    if result.get("backup_path_hint"):
+        table.add_row("Backup", str(result["backup_path_hint"]))
+    table.add_row("Data root", str(resolved_data))
+    table.add_row(
+        "Note",
+        "Restart the AI client to load the updated MCP server. No API keys were embedded.",
+    )
+    console.print(table)
 
 
 @app.command()

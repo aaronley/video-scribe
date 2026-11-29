@@ -81,7 +81,7 @@ from video_scribe.schemas.document_ir import (
     DocumentBlock,
     MergedDocument,
 )
-from video_scribe.schemas.export import ExportOptions, ExportResult
+from video_scribe.schemas.export import ExportFormat, ExportOptions, ExportResult
 from video_scribe.schemas.pipeline import (
     InspectReport,
     JobManifest,
@@ -99,6 +99,49 @@ class PipelineError(RuntimeError):
 
 class RecognitionNotConfiguredError(PipelineError):
     """Raised when no VLM backend or API key is available."""
+
+
+class SelectionValidationError(PipelineError, ValueError):
+    """Raised when frame selection or ROI coordinates are invalid."""
+
+
+def normalize_roi_norm(roi_norm: Sequence[float] | None) -> list[float]:
+    """Clip normalized ``[x0, y0, x1, y1]`` to ``[0, 1]`` and validate minimum size."""
+    if roi_norm is None:
+        return [0.0, 0.0, 1.0, 1.0]
+    if len(roi_norm) != 4:
+        raise SelectionValidationError("roi_norm must have exactly 4 coordinates")
+    vals: list[float] = []
+    for raw in roi_norm:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise SelectionValidationError("roi_norm coordinates must be numeric")
+        v = float(raw)
+        if v != v:  # NaN
+            raise SelectionValidationError("roi_norm coordinates must not be NaN")
+        vals.append(max(0.0, min(1.0, v)))
+    x0, x1 = sorted((vals[0], vals[2]))
+    y0, y1 = sorted((vals[1], vals[3]))
+    if (x1 - x0) < 0.05 or (y1 - y0) < 0.05:
+        raise SelectionValidationError(
+            "ROI too small: width and height must each be at least 0.05"
+        )
+    return [round(x0, 6), round(y0, 6), round(x1, 6), round(y1, 6)]
+
+
+def _is_full_roi(roi_norm: Sequence[float], tol: float = 1e-5) -> bool:
+    return (
+        len(roi_norm) == 4
+        and roi_norm[0] <= tol
+        and roi_norm[1] <= tol
+        and roi_norm[2] >= 1.0 - tol
+        and roi_norm[3] >= 1.0 - tol
+    )
+
+
+def _roi_equal(a: Sequence[float] | None, b: Sequence[float] | None, tol: float = 1e-5) -> bool:
+    if a is None or b is None or len(a) != 4 or len(b) != 4:
+        return False
+    return all(abs(float(x) - float(y)) <= tol for x, y in zip(a, b, strict=True))
 
 
 @dataclass(slots=True)
@@ -317,6 +360,7 @@ class VideoScribePipeline:
         job_id: str | None = None,
         mode: MotionMode = MotionMode.AUTO,
         work_dir: Path | None = None,
+        final_status: JobStatus = JobStatus.PAUSED,
     ) -> ScanResult:
         """Run Stages 1-2 only and write a batch plan for an external VLM run."""
         path = Path(video_path)
@@ -388,7 +432,7 @@ class VideoScribePipeline:
             _write_json_atomic(plan_path, payload)
             refreshed = store.update_manifest(
                 current_stage=StageName.EXTRACT_FRAMES,
-                status=JobStatus.PAUSED,
+                status=final_status,
                 total_keyframes=len(keyframes),
                 total_batches=len(planned),
                 roi=manifest.roi,
@@ -622,6 +666,7 @@ class VideoScribePipeline:
         work_dir: Path | None = None,
         dedup_burst: bool | None = None,
         dewarp: str | None = None,
+        final_status: JobStatus = JobStatus.PAUSED,
     ) -> ScanResult:
         """Ingest ordered photos offline and write ``batches_plan.json`` (no VLM calls)."""
         store, manifest, keyframes = self._prepare_image_sequence_job(
@@ -664,7 +709,7 @@ class VideoScribePipeline:
             _write_json_atomic(plan_path, payload)
             refreshed = store.update_manifest(
                 current_stage=StageName.EXTRACT_FRAMES,
-                status=JobStatus.PAUSED,
+                status=final_status,
                 total_keyframes=len(keyframes),
                 total_batches=len(planned),
                 roi=manifest.roi,
@@ -963,6 +1008,7 @@ class VideoScribePipeline:
         """
         work = Path(work_dir).resolve()
         keyframes_dir = (work / "keyframes").resolve()
+        selected_frames_dir = (work / "selected_frames").resolve()
         assets_root = (work / "assets").resolve()
         staging_root = Path(staging_dir).resolve()
         by_id = {record.frame_id: record for record in keyframes}
@@ -1001,7 +1047,10 @@ class VideoScribePipeline:
                 source = Path(image_path).resolve()
             except (OSError, RuntimeError, ValueError):
                 continue
-            if not source.is_file() or not source.is_relative_to(keyframes_dir):
+            if not source.is_file() or not (
+                source.is_relative_to(keyframes_dir)
+                or source.is_relative_to(selected_frames_dir)
+            ):
                 continue
             bbox = block.figure_bbox
             try:
@@ -1976,3 +2025,426 @@ class VideoScribePipeline:
                 error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
             )
             raise
+
+    @staticmethod
+    def _effective_keyframes_for_roi(
+        store: JobStore,
+        keyframes: Sequence[KeyframeRecord],
+        roi_norm: Sequence[float],
+    ) -> list[KeyframeRecord]:
+        """Return copies of ``keyframes``, cropped non-destructively for non-full ROI."""
+        if _is_full_roi(roi_norm):
+            return [kf.model_copy(deep=True) for kf in keyframes]
+
+        selected_dir = store.work_dir / "selected_frames"
+        selected_dir.mkdir(parents=True, exist_ok=True)
+        cropped_records: list[KeyframeRecord] = []
+        for kf in keyframes:
+            src_path = Path(kf.image_path)
+            if not src_path.is_file():
+                raise PipelineError(f"Keyframe image missing: {src_path}")
+            dest_path = selected_dir / f"{kf.frame_id}.png"
+            with Image.open(src_path) as opened:
+                rgb = opened.convert("RGB")
+                width, height = rgb.size
+                left = max(0, min(width - 1, int(round(roi_norm[0] * width))))
+                top = max(0, min(height - 1, int(round(roi_norm[1] * height))))
+                right = max(left + 1, min(width, int(round(roi_norm[2] * width))))
+                bottom = max(top + 1, min(height, int(round(roi_norm[3] * height))))
+                cropped = rgb.crop((left, top, right, bottom))
+                cw, ch = cropped.size
+                tmp_path = selected_dir / f".{kf.frame_id}.{os.getpid()}.tmp.png"
+                try:
+                    cropped.save(tmp_path, format="PNG")
+                    for attempt in range(3):
+                        try:
+                            os.replace(tmp_path, dest_path)
+                            break
+                        except PermissionError:
+                            if attempt == 2:
+                                raise
+                            time.sleep(0.05)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+            cropped_records.append(
+                kf.model_copy(
+                    update={
+                        "image_path": str(dest_path),
+                        "width": cw,
+                        "height": ch,
+                    }
+                )
+            )
+        return cropped_records
+
+    @staticmethod
+    def _record_export_artifacts(
+        work_dir: Path,
+        export_result: ExportResult,
+        *,
+        merge_existing: bool = False,
+    ) -> None:
+        status_path = work_dir / "export_artifacts.json"
+        existing_by_fmt: dict[str, dict[str, Any]] = {}
+        if merge_existing and status_path.is_file():
+            try:
+                raw = json.loads(status_path.read_text(encoding="utf-8"))
+                for item in raw.get("artifacts", []):
+                    if isinstance(item, dict) and item.get("fmt"):
+                        existing_by_fmt[str(item["fmt"])] = item
+            except (OSError, ValueError):
+                pass
+        for art in export_result.artifacts:
+            fmt = art.format.value
+            failed = art.engine == "failed" or not art.path
+            existing_by_fmt[fmt] = {
+                "fmt": fmt,
+                "state": "failed" if failed else "ok",
+                "bytes": int(art.size_bytes),
+                "filename": Path(art.path).name if art.path else "",
+                "reason": art.warnings[0] if failed and art.warnings else None,
+            }
+        _write_json_atomic(status_path, {"artifacts": list(existing_by_fmt.values())})
+
+    def extract_from_scan(
+        self,
+        job_id: str | None = None,
+        *,
+        work_dir: Path | None = None,
+        keep_frame_ids: Sequence[str],
+        roi_norm: Sequence[float] | None = None,
+        output_dir: Path | None = None,
+        export_options: ExportOptions | None = None,
+        isolate_format_errors: bool = False,
+        generate_report: bool = True,
+        report_lang: str = "zh",
+        photo_enhance: str | None = None,
+    ) -> PipelineResult:
+        """Resume a scanned job from user-selected frames and normalized ROI."""
+        resolved_dir = self._resolve_existing_job_dir(job_id, work_dir)
+        store = JobStore(resolved_dir)
+        manifest = store.load_manifest()
+        if manifest is None:
+            raise PipelineError(f"No job manifest found in {store.work_dir}")
+        all_keyframes = store.load_keyframes()
+        if not all_keyframes:
+            raise PipelineError(f"No scanned keyframes found in {store.work_dir}")
+
+        ordered_ids = list(
+            dict.fromkeys(str(fid).strip() for fid in keep_frame_ids if str(fid).strip())
+        )
+        if not ordered_ids:
+            raise SelectionValidationError("keep_frame_ids must not be empty")
+        by_id = {kf.frame_id: kf for kf in all_keyframes}
+        unknown = [fid for fid in ordered_ids if fid not in by_id]
+        if unknown:
+            raise SelectionValidationError(
+                "Unknown frame_id(s): " + ", ".join(unknown[:20])
+            )
+        keep_set = set(ordered_ids)
+        selected_keyframes = [kf for kf in all_keyframes if kf.frame_id in keep_set]
+        norm_roi = normalize_roi_norm(roi_norm)
+
+        selection_path = store.work_dir / "frame_selection.json"
+        prev_recognized_roi: list[float] | None = None
+        if selection_path.is_file():
+            try:
+                prev_raw = json.loads(selection_path.read_text(encoding="utf-8-sig"))
+                if isinstance(prev_raw, dict) and isinstance(
+                    prev_raw.get("recognized_roi_norm"), list
+                ):
+                    prev_recognized_roi = [
+                        float(x) for x in prev_raw["recognized_roi_norm"]
+                    ]
+            except (OSError, ValueError, TypeError):
+                prev_recognized_roi = None
+
+        is_full = _is_full_roi(norm_roi)
+        invalidate_batches = (
+            (prev_recognized_roi is None and not is_full)
+            or (
+                prev_recognized_roi is not None
+                and not _roi_equal(prev_recognized_roi, norm_roi)
+            )
+        )
+        if invalidate_batches:
+            store.delete_batches_from_index(0)
+
+        _write_json_atomic(
+            selection_path,
+            {
+                "keep_frame_ids": [kf.frame_id for kf in selected_keyframes],
+                "roi_norm": norm_roi,
+                "recognized_roi_norm": norm_roi,
+            },
+        )
+
+        refreshed = store.update_manifest(
+            current_stage=StageName.RECOGNIZE,
+            status=JobStatus.RUNNING,
+            error_message=None,
+        )
+        if refreshed is not None:
+            manifest = refreshed
+
+        enhance_mode = (
+            photo_enhance
+            if photo_enhance is not None
+            else self.config.ingest.photo_enhance
+        )
+        effective_export_opts = (
+            export_options if export_options is not None else self.config.export
+        )
+        target = Path(output_dir) if output_dir is not None else store.work_dir / "output"
+
+        try:
+            effective_keyframes = self._effective_keyframes_for_roi(
+                store, selected_keyframes, norm_roi
+            )
+
+            self._progress("Stage 3: preparing selected keyframe batches")
+            cached_batches = sorted(
+                store.load_batches(), key=lambda batch: batch.batch_index
+            )
+            covered_frame_ids = [
+                frame_id for batch in cached_batches for frame_id in batch.frame_ids
+            ]
+            expected_frame_ids = [record.frame_id for record in effective_keyframes]
+            fully_cached = (
+                not invalidate_batches
+                and bool(cached_batches)
+                and covered_frame_ids == expected_frame_ids
+                and [batch.batch_index for batch in cached_batches]
+                == list(range(len(cached_batches)))
+            )
+            if fully_cached:
+                batches = cached_batches
+                self._progress(
+                    f"Stage 3: reusing {len(batches)} cached batches (no VLM calls)"
+                )
+            else:
+                backend = (
+                    self.recognizer
+                    if self.recognizer is not None
+                    else self._build_recognizer()
+                )
+                batcher = BatchRecognizer(
+                    backend,
+                    store,
+                    self.config.recognition,
+                    detected_mode=manifest.detected_mode,
+                    progress=self._progress,
+                )
+                batches = batcher.run(effective_keyframes)
+            refreshed = store.update_manifest(
+                current_stage=StageName.RECOGNIZE,
+                total_batches=len(batches),
+                completed_batches=len(batches),
+            )
+            if refreshed is not None:
+                manifest = refreshed
+
+            self._progress("Stage 4: stitching selected document blocks")
+            try:
+                stitcher = self._build_stitcher()
+                stitch_kwargs: dict[str, Any] = {
+                    "job_id": manifest.job_id,
+                    "source_video": manifest.video_meta.path,
+                    "detected_mode": manifest.detected_mode,
+                    "keyframes_by_id": {
+                        record.frame_id: record for record in effective_keyframes
+                    },
+                    "assets_dir": store.assets_dir,
+                    "diagram_mode": effective_export_opts.diagram_mode,
+                }
+                if _accepts_keyword(stitcher.stitch, "photo_enhance"):
+                    stitch_kwargs["photo_enhance"] = enhance_mode
+                stitched = stitcher.stitch(batches, **stitch_kwargs)
+            finally:
+                if self._active_arbiter is not None:
+                    self._active_arbiter.close()
+                    self._active_arbiter = None
+            decisions: list[Any] = []
+            if isinstance(stitched, tuple):
+                document, decisions = stitched
+            else:
+                document = stitched
+            store.save_merged_document(document)
+            self._write_stitch_decisions(store, decisions)
+            refreshed = store.update_manifest(current_stage=StageName.STITCH)
+            if refreshed is not None:
+                manifest = refreshed
+
+            self._progress("Stage 5: exporting selected document formats")
+            export_result = export_document(
+                document,
+                target,
+                effective_export_opts,
+                source_assets_dir=store.assets_dir,
+                isolate_format_errors=isolate_format_errors,
+            )
+            self._record_export_artifacts(
+                store.work_dir, export_result, merge_existing=False
+            )
+            if (
+                isolate_format_errors
+                and export_result.artifacts
+                and all(art.engine == "failed" for art in export_result.artifacts)
+            ):
+                raise PipelineError("All requested export formats failed")
+
+            refreshed = store.update_manifest(
+                current_stage=StageName.DONE,
+                status=JobStatus.COMPLETED,
+                error_message=None,
+                total_keyframes=len(effective_keyframes),
+                total_batches=len(batches),
+                completed_batches=len(batches),
+            )
+            if refreshed is not None:
+                manifest = refreshed
+
+            if generate_report:
+                self.generate_report(
+                    manifest.job_id,
+                    work_dir=store.work_dir,
+                    output_dir=target,
+                    locale=report_lang,
+                )
+
+            self._progress(f"Done: {len(document.blocks)} blocks -> {target}")
+            return PipelineResult(
+                job_id=manifest.job_id,
+                work_dir=store.work_dir,
+                manifest=manifest,
+                keyframes=effective_keyframes,
+                batches=batches,
+                document=document,
+                export_result=export_result,
+            )
+        except Exception as exc:
+            store.update_manifest(
+                status=JobStatus.FAILED,
+                error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
+            )
+            raise
+
+    def reexport_job(
+        self,
+        job_id: str | None = None,
+        *,
+        work_dir: Path | None = None,
+        output_dir: Path | None = None,
+        export_options: ExportOptions | None = None,
+        formats: Sequence[ExportFormat | str] | None = None,
+        isolate_format_errors: bool = False,
+        photo_enhance: str | None = None,
+    ) -> ExportResult:
+        """Export additional formats from persisted ``merged_document.json`` with zero VLM calls."""
+        if work_dir is not None and not (Path(work_dir) / "state.db").is_file():
+            resolved_dir = Path(work_dir).resolve()
+            if not resolved_dir.is_dir():
+                raise PipelineError(f"Job directory does not exist: {resolved_dir}")
+            doc_path = resolved_dir / "merged_document.json"
+            if not doc_path.is_file():
+                raise PipelineError(f"No merged_document.json found in {resolved_dir}")
+            document = MergedDocument.model_validate_json(
+                doc_path.read_text(encoding="utf-8-sig")
+            )
+            assets_dir = resolved_dir / "assets"
+            keyframes: list[KeyframeRecord] = []
+        else:
+            resolved_dir = self._resolve_existing_job_dir(job_id, work_dir)
+            store = JobStore(resolved_dir)
+            document = store.load_merged_document()
+            if document is None:
+                doc_path = resolved_dir / "merged_document.json"
+                if doc_path.is_file():
+                    document = MergedDocument.model_validate_json(
+                        doc_path.read_text(encoding="utf-8-sig")
+                    )
+                else:
+                    raise PipelineError(
+                        f"No merged document found in {resolved_dir}; run extract/resume first"
+                    )
+            assets_dir = store.assets_dir
+            keyframes = store.load_keyframes()
+
+        base_opts = export_options if export_options is not None else self.config.export
+        if formats is not None:
+            parsed_formats = [
+                fmt
+                if isinstance(fmt, ExportFormat)
+                else ExportFormat(str(fmt).strip().lower())
+                for fmt in formats
+            ]
+            effective_opts = base_opts.model_copy(update={"formats": parsed_formats})
+        else:
+            effective_opts = base_opts
+
+        target = Path(output_dir) if output_dir is not None else resolved_dir / "output"
+        effective_enhance = (
+            photo_enhance
+            if photo_enhance is not None
+            else getattr(effective_opts, "photo_enhance", None)
+        )
+        explicit_enhance = photo_enhance is not None or (
+            export_options is not None
+            and getattr(export_options, "photo_enhance", None) is not None
+        )
+
+        if explicit_enhance and keyframes:
+            sel_path = resolved_dir / "frame_selection.json"
+            if sel_path.is_file():
+                try:
+                    sel = json.loads(sel_path.read_text(encoding="utf-8-sig"))
+                    sel_roi = sel.get("recognized_roi_norm") or sel.get("roi_norm")
+                    if isinstance(sel_roi, list) and not _is_full_roi(sel_roi):
+                        keyframes = [
+                            kf.model_copy(
+                                update={
+                                    "image_path": str(
+                                        resolved_dir / "selected_frames" / f"{kf.frame_id}.png"
+                                    )
+                                }
+                            )
+                            if (
+                                resolved_dir / "selected_frames" / f"{kf.frame_id}.png"
+                            ).is_file()
+                            else kf
+                            for kf in keyframes
+                        ]
+                except (OSError, ValueError):
+                    pass
+            mode = EnhanceMode(effective_enhance or photo_enhance)
+            with tempfile.TemporaryDirectory(
+                prefix="vs-enhanced-assets-",
+                ignore_cleanup_errors=True,
+            ) as staging_tmp:
+                staging = Path(staging_tmp)
+                if assets_dir.is_dir():
+                    shutil.copytree(assets_dir, staging, dirs_exist_ok=True)
+                self._recrop_figures_for_export(
+                    document, keyframes, resolved_dir, staging, mode
+                )
+                result = export_document(
+                    document,
+                    target,
+                    effective_opts,
+                    source_assets_dir=staging,
+                    isolate_format_errors=isolate_format_errors,
+                )
+                self._record_export_artifacts(
+                    resolved_dir, result, merge_existing=True
+                )
+                return result
+
+        result = export_document(
+            document,
+            target,
+            effective_opts,
+            source_assets_dir=assets_dir,
+            isolate_format_errors=isolate_format_errors,
+        )
+        self._record_export_artifacts(resolved_dir, result, merge_existing=True)
+        return result

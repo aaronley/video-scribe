@@ -629,7 +629,7 @@ def test_cli_conflict_matrix_exits_two(tmp_path: Path) -> None:
         ("revise", "--vlm"),
         ("revise", "--apply-patch", str(patch), "--plan-out", str(tmp_path / "p.json")),
         ("revise", "--plan-only", "-r", str(review), "--lang", "fr"),
-        ("revise", "--apply-patch", str(patch), "--format", "pdf"),
+        ("revise", "--apply-patch", str(patch), "--format", "epub"),
         ("revise", "--apply-patch", str(patch), "--diagram-mode", "spin"),
     ]
     for args in cases:

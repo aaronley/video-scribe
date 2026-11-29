@@ -102,9 +102,10 @@ Full flags: `uv run video-scribe <command> --help`.
 
 | Scenario | Key command / flag | Notes |
 | :--- | :--- | :--- |
-| One-Click Web Studio | `Video-Scribe-Studio-win64.zip` / `launch-studio.bat` / `install-shortcut` | Portable Windows ZIP (bundled FFmpeg + Pandoc), double-click scripts, or desktop icon |
-| Zero-CLI Web Studio | `video-scribe ui` (or `docker compose up`) | Loopback UI for drag-drop, batch folders, live review sync, one-click revise, and Word download |
-| Built-in MCP Server | `video-scribe mcp --allowed-root /path` | Zero-dependency JSON-RPC 2.0 stdio server exposing 8 tools to Claude Desktop / Cursor / agents |
+| One-Click Web Studio | `Video-Scribe-Studio-win64.zip` / `launch-studio.bat` / `install-shortcut --data-root E:\VideoScribeData` | Portable Windows ZIP (bundled FFmpeg + Pandoc), user-chosen storage drive, double-click scripts, or desktop icon |
+| Zero-Tutorial Web Studio v3 | `video-scribe ui --data-root /path` (or `docker compose up`) | 3-step visual flow: in-browser AI setup & 15s test, C-drive protection, scan-first frame picker & ROI crop, live review/revise |
+| Multi-Format Knowledge Export | `--format md -f docx -f pdf -f obsidian -f notion` | Offline Chromium/Edge high-fidelity PDF, Obsidian Vault ZIP (frontmatter + assets), and Notion-ready import ZIP |
+| Built-in MCP Server & Installer | `video-scribe mcp install --client cursor --data-root /path` | One-click zero-secret setup for Claude Desktop / Cursor / Windsurf / OpenCode + 8 tools, MCP Resources & progress notifications |
 | Local GPU VLM / OCR Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar` (MinerU & PaddleOCR-VL); loopback needs no API key |
 | Two-stage offline (video) | `scan demo.mp4 --job-id id` → `import-batches <dir> id` | Decouples frame scanning from external VLM / agent recognition |
 | Screen-photo tuning | `--enhance auto\|on\|off`, `--dewarp auto\|on\|off`, `--dedup-burst` | Only affects derived figures and photo pages that pass safety gates |
@@ -139,6 +140,7 @@ uv run pytest tests/unit tests/adversarial tests/integration
   - Multi-source batching and subtitles: [docs/architecture/11-batch-collection-contract.md](docs/architecture/11-batch-collection-contract.md)
   - Web Studio, HEIC/4K batch capture, and OCR sidecar: [docs/architecture/12-phase11-evolution-contract.md](docs/architecture/12-phase11-evolution-contract.md)
   - MCP server, Docker stack, and Web Studio v2 revision loop: [docs/architecture/13-phase12-mcp-docker-studio-contract.md](docs/architecture/13-phase12-mcp-docker-studio-contract.md)
+  - Web Studio v3 zero-tutorial UX, PDF/Obsidian/Notion export, C-drive protection, and MCP installer: [docs/architecture/14-phase13-studio-v3-export-mcp-contract.md](docs/architecture/14-phase13-studio-v3-export-mcp-contract.md)
 - **Contributing and operations**:
   - Contributor guide: [CONTRIBUTING.md](CONTRIBUTING.md)
   - Security policy: [SECURITY.md](SECURITY.md)

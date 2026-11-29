@@ -12,6 +12,9 @@ from video_scribe.schemas.document_ir import DiagramMode
 class ExportFormat(StrEnum):
     MARKDOWN = "md"
     DOCX = "docx"
+    PDF = "pdf"
+    OBSIDIAN = "obsidian"
+    NOTION = "notion"
     JSON_IR = "json"
 
 

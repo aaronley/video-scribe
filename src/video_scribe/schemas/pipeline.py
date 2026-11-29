@@ -24,9 +24,11 @@ class StageName(StrEnum):
 class JobStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
+    AWAITING_PICK = "awaiting_pick"
     COMPLETED = "completed"
     FAILED = "failed"
     PAUSED = "paused"
+    CANCELLED = "cancelled"
 
 
 class StitchDecisionKind(StrEnum):

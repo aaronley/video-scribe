@@ -479,6 +479,12 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Launch the Video-Scribe zero-CLI Web Studio.",
     )
     parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=None,
+        help="Combined data directory for work/ and output/ (recommended on a non-C: drive)",
+    )
+    parser.add_argument(
         "--work-root",
         type=Path,
         default=None,
@@ -554,9 +560,25 @@ def launch_studio_gui(argv: Sequence[str] | None = None) -> int:
         return 2
 
     prepend_bundled_bin_to_path()
+    env_data_root = os.environ.get("VIDEO_SCRIBE_DATA_ROOT", "").strip()
+    effective_data_root = (
+        args.data_root
+        if args.data_root is not None
+        else (Path(env_data_root) if env_data_root else None)
+    )
+    effective_work = (
+        args.work_root
+        if args.work_root is not None
+        else (effective_data_root / "work" if effective_data_root is not None else None)
+    )
+    effective_output = (
+        args.output_root
+        if args.output_root is not None
+        else (effective_data_root / "output" if effective_data_root is not None else None)
+    )
     resolved_work, resolved_output = resolve_portable_roots(
-        work_root=args.work_root,
-        output_root=args.output_root,
+        work_root=effective_work,
+        output_root=effective_output,
     )
 
     from video_scribe.config import load_config

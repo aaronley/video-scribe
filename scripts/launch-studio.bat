@@ -5,6 +5,8 @@ set "PYTHONIOENCODING=utf-8"
 
 set "WORK_ROOT=%~dp0data\work"
 set "OUTPUT_ROOT=%~dp0data\output"
+if defined VIDEO_SCRIBE_DATA_ROOT set "WORK_ROOT=%VIDEO_SCRIBE_DATA_ROOT%\work"
+if defined VIDEO_SCRIBE_DATA_ROOT set "OUTPUT_ROOT=%VIDEO_SCRIBE_DATA_ROOT%\output"
 
 if not exist "%WORK_ROOT%" mkdir "%WORK_ROOT%"
 if not exist "%OUTPUT_ROOT%" mkdir "%OUTPUT_ROOT%"

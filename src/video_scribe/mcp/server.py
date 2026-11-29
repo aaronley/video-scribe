@@ -144,20 +144,29 @@ def _normalize_mode(value: Any) -> MotionMode:
         ) from exc
 
 
+_MAX_RESOURCE_BYTES = 2 * 1024 * 1024  # 2 MiB
+_RESOURCE_TRUNCATION_SUFFIX = "\n\n[truncated at 2 MiB]"
+
+
+def _export_format_values() -> list[str]:
+    return [fmt.value for fmt in ExportFormat]
+
+
 def _normalize_formats(value: Any) -> list[ExportFormat] | None:
+    allowed = ", ".join(_export_format_values())
     if value is None:
         return None
     if not isinstance(value, list) or not value:
-        raise MCPToolError("formats must be a non-empty list of md, docx, or json")
+        raise MCPToolError(f"formats must be a non-empty list of: {allowed}")
     parsed: list[ExportFormat] = []
     for item in value:
         if not isinstance(item, str) or not item.strip():
-            raise MCPToolError(f"Invalid export format {item!r}; use md, docx, or json")
+            raise MCPToolError(f"Invalid export format {item!r}; use one of: {allowed}")
         try:
             parsed.append(ExportFormat(item.strip().lower()))
         except ValueError as exc:
             raise MCPToolError(
-                f"Invalid export format {item!r}; use md, docx, or json"
+                f"Invalid export format {item!r}; use one of: {allowed}"
             ) from exc
     return parsed
 
@@ -292,7 +301,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "recursive": {"type": "boolean", "default": False},
                     "formats": {
                         "type": ["array", "null"],
-                        "items": {"type": "string", "enum": ["md", "docx", "json"]},
+                        "items": {"type": "string", "enum": _export_format_values()},
                     },
                     "enhance": {
                         "type": ["string", "null"],
@@ -349,7 +358,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "formats": {
                         "type": ["array", "null"],
-                        "items": {"type": "string", "enum": ["md", "docx", "json"]},
+                        "items": {"type": "string", "enum": _export_format_values()},
                     },
                     "enhance": {
                         "type": ["string", "null"],
@@ -447,7 +456,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "output_dir": {"type": ["string", "null"]},
                     "formats": {
                         "type": ["array", "null"],
-                        "items": {"type": "string", "enum": ["md", "docx", "json"]},
+                        "items": {"type": "string", "enum": _export_format_values()},
                     },
                     "no_export": {"type": "boolean", "default": False},
                     "no_report": {"type": "boolean", "default": False},
@@ -507,6 +516,7 @@ class VideoScribeMCPServer:
         )
         self._stdin: BinaryIO = stdin_stream if stdin_stream is not None else sys.stdin.buffer
         self._stdout: BinaryIO = stdout_stream if stdout_stream is not None else sys.stdout.buffer
+        self._active_framing: _Framing | None = None
         self._pipeline_factory = pipeline_factory
         self._vlm_checker = vlm_checker
         self._tools = _build_tool_definitions()
@@ -1081,9 +1091,7 @@ class VideoScribeMCPServer:
             ),
         }
 
-    def _tool_list_jobs(self, args: dict[str, Any]) -> dict[str, Any]:
-        explicit_root = self._validate_optional_path(args.get("work_root"), "work_root")
-        root = explicit_root if explicit_root is not None else self._work_root.resolve()
+    def _list_jobs_data(self, root: Path) -> dict[str, Any]:
         if not root.is_dir():
             return {"work_root": str(root), "jobs": []}
 
@@ -1182,6 +1190,249 @@ class VideoScribeMCPServer:
         )
         return {"work_root": str(root), "jobs": jobs}
 
+    def _tool_list_jobs(self, args: dict[str, Any]) -> dict[str, Any]:
+        explicit_root = self._validate_optional_path(args.get("work_root"), "work_root")
+        root = explicit_root if explicit_root is not None else self._work_root.resolve()
+        return self._list_jobs_data(root)
+
+    # ------------------------------------------------------------------ MCP resources
+    def _confined_job_dir(self, base_root: Path, job_id: str) -> Path:
+        root = base_root.resolve()
+        candidate = (root / job_id).resolve()
+        if not candidate.is_relative_to(root):
+            raise MCPToolError(f"Resource path escapes root directory for job {job_id!r}")
+        return candidate
+
+    def _confined_file(self, job_dir: Path, filename: str) -> Path | None:
+        candidate = job_dir / filename
+        if not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(job_dir):
+            raise MCPToolError(f"Resource file escapes job directory: {filename!r}")
+        return resolved
+
+    def _find_job_document_file(self, job_out_dir: Path) -> Path | None:
+        if not job_out_dir.is_dir():
+            return None
+        doc_default = self._confined_file(job_out_dir, "document.md")
+        if doc_default is not None:
+            return doc_default
+        try:
+            md_candidates = sorted(
+                (
+                    entry
+                    for entry in job_out_dir.iterdir()
+                    if entry.is_file()
+                    and not entry.name.startswith(".")
+                    and entry.suffix.lower() == ".md"
+                ),
+                key=lambda p: p.name,
+            )
+        except OSError:
+            return None
+        for candidate in md_candidates:
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(job_out_dir):
+                return resolved
+        return None
+
+    def _find_job_provenance_file(self, job_out_dir: Path) -> Path | None:
+        if not job_out_dir.is_dir():
+            return None
+        for name in ("provenance.json", "collection_provenance.json"):
+            found = self._confined_file(job_out_dir, name)
+            if found is not None:
+                return found
+        return None
+
+    def _find_job_manifest_file(self, job_work_dir: Path) -> Path | None:
+        if not job_work_dir.is_dir():
+            return None
+        for name in ("manifest.json", "batch_manifest.json"):
+            found = self._confined_file(job_work_dir, name)
+            if found is not None:
+                return found
+        return None
+
+    def _read_text_capped(self, path: Path) -> str:
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_RESOURCE_BYTES + 1)
+        if len(raw) > _MAX_RESOURCE_BYTES:
+            suffix_bytes = _RESOURCE_TRUNCATION_SUFFIX.encode("utf-8")
+            budget = max(0, _MAX_RESOURCE_BYTES - len(suffix_bytes))
+            text = raw[:budget].decode("utf-8", errors="ignore") + _RESOURCE_TRUNCATION_SUFFIX
+        else:
+            text = raw.decode("utf-8-sig", errors="replace")
+        return self._redact(text)
+
+    def _discover_plain_job_ids(self) -> list[str]:
+        job_ids: set[str] = set()
+        for root in (self._work_root.resolve(), self._output_root.resolve()):
+            if not root.is_dir():
+                continue
+            try:
+                entries = root.iterdir()
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                if name == "_uploads" or name.startswith(".") or not entry.is_dir():
+                    continue
+                try:
+                    validated = _plain_job_dir_name(name)
+                except PipelineError:
+                    continue
+                if ":" in validated or Path(validated).drive:
+                    continue
+                job_ids.add(validated)
+        return sorted(job_ids)
+
+    def _list_resources(self) -> list[dict[str, Any]]:
+        resources: list[dict[str, Any]] = [
+            {
+                "uri": "videoscribe://jobs",
+                "name": "Video-Scribe Jobs",
+                "description": "JSON summary list of known jobs in work_root and output_root.",
+                "mimeType": "application/json",
+            }
+        ]
+        for job_id in self._discover_plain_job_ids():
+            try:
+                job_out_dir = self._confined_job_dir(self._output_root, job_id)
+                job_work_dir = self._confined_job_dir(self._work_root, job_id)
+            except MCPToolError:
+                continue
+
+            if self._find_job_document_file(job_out_dir) is not None:
+                resources.append(
+                    {
+                        "uri": f"videoscribe://jobs/{job_id}/document",
+                        "name": f"{job_id} Document",
+                        "description": f"Extracted Markdown document for job {job_id}.",
+                        "mimeType": "text/markdown",
+                    }
+                )
+            if self._find_job_provenance_file(job_out_dir) is not None:
+                resources.append(
+                    {
+                        "uri": f"videoscribe://jobs/{job_id}/provenance",
+                        "name": f"{job_id} Provenance",
+                        "description": f"Block-to-frame provenance JSON for job {job_id}.",
+                        "mimeType": "application/json",
+                    }
+                )
+            if self._find_job_manifest_file(job_work_dir) is not None:
+                resources.append(
+                    {
+                        "uri": f"videoscribe://jobs/{job_id}/manifest",
+                        "name": f"{job_id} Manifest",
+                        "description": f"Job manifest JSON for job {job_id}.",
+                        "mimeType": "application/json",
+                    }
+                )
+        return resources
+
+    def _parse_resource_uri(self, uri: Any) -> tuple[str, str | None]:
+        if not isinstance(uri, str) or not uri:
+            raise MCPToolError("Invalid params: resources/read requires a non-empty string 'uri'")
+        if any(ch in uri for ch in ("\\", "\x00", "%", "?", "#")) or uri != uri.strip():
+            raise MCPToolError(f"Invalid resource URI: {uri!r}")
+        if uri == "videoscribe://jobs":
+            return ("jobs", None)
+        prefix = "videoscribe://jobs/"
+        if not uri.startswith(prefix):
+            raise MCPToolError(f"Unsupported resource URI: {uri!r}")
+        rest = uri[len(prefix):]
+        parts = rest.split("/")
+        if len(parts) != 2:
+            raise MCPToolError(f"Invalid resource URI path: {uri!r}")
+        raw_job_id, kind = parts
+        if kind not in {"document", "provenance", "manifest"}:
+            raise MCPToolError(f"Unsupported resource kind {kind!r} in URI {uri!r}")
+        validated_job_id = self._validate_job_id(raw_job_id)
+        if validated_job_id != raw_job_id:
+            raise MCPToolError(f"Invalid job_id in resource URI: {uri!r}")
+        return (kind, validated_job_id)
+
+    def _read_resource(self, uri: Any) -> dict[str, Any]:
+        kind, job_id = self._parse_resource_uri(uri)
+        if kind == "jobs":
+            payload = self._list_jobs_data(self._work_root.resolve())
+            text = self._redact(json.dumps(payload, ensure_ascii=False, indent=2))
+            return {
+                "contents": [
+                    {
+                        "uri": "videoscribe://jobs",
+                        "mimeType": "application/json",
+                        "text": text,
+                    }
+                ]
+            }
+
+        assert job_id is not None
+        if kind == "document":
+            job_out_dir = self._confined_job_dir(self._output_root, job_id)
+            target = self._find_job_document_file(job_out_dir)
+            mime_type = "text/markdown"
+        elif kind == "provenance":
+            job_out_dir = self._confined_job_dir(self._output_root, job_id)
+            target = self._find_job_provenance_file(job_out_dir)
+            mime_type = "application/json"
+        else:  # manifest
+            job_work_dir = self._confined_job_dir(self._work_root, job_id)
+            target = self._find_job_manifest_file(job_work_dir)
+            mime_type = "application/json"
+
+        if target is None:
+            raise FileNotFoundError(f"Resource not found: {uri}")
+
+        return {
+            "contents": [
+                {
+                    "uri": str(uri),
+                    "mimeType": mime_type,
+                    "text": self._read_text_capped(target),
+                }
+            ]
+        }
+
+    # ------------------------------------------------------------------ progress notifications
+    @staticmethod
+    def _extract_progress_token(params_dict: dict[str, Any]) -> str | int | None:
+        meta = params_dict.get("_meta")
+        if not isinstance(meta, dict):
+            return None
+        token = meta.get("progressToken")
+        if isinstance(token, bool):
+            return None
+        if isinstance(token, int):
+            return token
+        if isinstance(token, str) and token.strip():
+            return token
+        return None
+
+    def _emit_progress(
+        self,
+        token: str | int | None,
+        progress: int | float,
+        total: int | float,
+        message: str,
+    ) -> None:
+        if token is None or self._active_framing is None:
+            return
+        payload = {
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+                "progressToken": token,
+                "progress": progress,
+                "total": total,
+                "message": self._redact(message),
+            },
+        }
+        self._write_frame(self._active_framing, payload)
+
     # ------------------------------------------------------------------ JSON-RPC dispatch
     def handle_request(self, message: Any) -> dict[str, Any] | None:
         if not isinstance(message, dict):
@@ -1230,7 +1481,10 @@ class VideoScribeMCPServer:
                 raw_id,
                 {
                     "protocolVersion": negotiated,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"listChanged": False},
+                    },
                     "serverInfo": {"name": "video-scribe", "version": __version__},
                 },
             )
@@ -1240,6 +1494,23 @@ class VideoScribeMCPServer:
 
         if method == "ping":
             return _jsonrpc_result(raw_id, {})
+
+        if method == "resources/list":
+            return _jsonrpc_result(raw_id, {"resources": self._list_resources()})
+
+        if method == "resources/read":
+            uri = params_dict.get("uri")
+            try:
+                return _jsonrpc_result(raw_id, self._read_resource(uri))
+            except MCPToolError as exc:
+                return _jsonrpc_error(raw_id, -32602, self._redact(str(exc)))
+            except FileNotFoundError as exc:
+                return _jsonrpc_error(
+                    raw_id,
+                    -32002,
+                    self._redact(str(exc)),
+                    {"uri": uri} if isinstance(uri, str) else None,
+                )
 
         if method == "tools/list":
             return _jsonrpc_result(raw_id, {"tools": self._tools})
@@ -1260,12 +1531,15 @@ class VideoScribeMCPServer:
                     raw_id, -32602, "Invalid params: 'arguments' must be an object"
                 )
 
+            progress_token = self._extract_progress_token(params_dict)
             handler = self._tool_handlers.get(tool_name)
             try:
                 if handler is None:
                     raise MCPToolError(f"Unknown tool: {tool_name}")
+                self._emit_progress(progress_token, 0, 1, f"Starting {tool_name}")
                 with contextlib.redirect_stdout(sys.stderr):
                     result = handler(tool_args)
+                self._emit_progress(progress_token, 1, 1, f"Completed {tool_name}")
                 return _jsonrpc_result(
                     raw_id,
                     {
@@ -1279,6 +1553,8 @@ class VideoScribeMCPServer:
                     },
                 )
             except Exception as exc:
+                if handler is not None:
+                    self._emit_progress(progress_token, 1, 1, f"Failed {tool_name}")
                 safe_msg = self._redact(f"{exc.__class__.__name__}: {exc}")
                 err_payload = json.dumps({"error": safe_msg}, ensure_ascii=False)
                 return _jsonrpc_result(
@@ -1431,6 +1707,10 @@ class VideoScribeMCPServer:
                     _jsonrpc_error(None, -32700, f"Parse error: {exc}"),
                 )
                 continue
-            response = self.handle_request(message)
+            self._active_framing = framing
+            try:
+                response = self.handle_request(message)
+            finally:
+                self._active_framing = None
             if response is not None:
                 self._write_frame(framing, response)

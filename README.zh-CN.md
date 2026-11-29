@@ -102,9 +102,10 @@ uv run video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<j
 
 | 场景 | 关键命令 / 参数 | 说明 |
 | :--- | :--- | :--- |
-| 一键双击开启 Studio | `Video-Scribe-Studio-win64.zip` / `launch-studio.bat` / `install-shortcut` | Releases 免安装 Windows 便携包（内置 FFmpeg+Pandoc）、双击脚本或桌面快捷方式图标 |
-| 零命令行 Web Studio | `video-scribe ui`（或 `docker compose up`） | 本机回环界面：拖拽上传、批量合集、报告实时写回审阅、一键回修与 Word 下载 |
-| 内置 MCP Server | `video-scribe mcp --allowed-root /path` | 零新增依赖 JSON-RPC 2.0 stdio 服务，向 Claude Desktop / Cursor / Agent 暴露 8 个核心工具 |
+| 一键双击开启 Studio | `Video-Scribe-Studio-win64.zip` / `launch-studio.bat` / `install-shortcut --data-root E:\VideoScribeData` | Releases 免安装 Windows 便携包（内置 FFmpeg+Pandoc）、自选非 C 盘目录、双击脚本或桌面图标 |
+| 小白零教程 Web Studio v3 | `video-scribe ui --data-root E:\VideoScribeData`（或 `docker compose up`） | 3 步极简引导：界面配模型与 15s 连通诊断、多盘符 C 盘保护、先扫后认选帧与 ROI 框选省额度、审阅回修闭环 |
+| 多格式知识库导出 | `--format md -f docx -f pdf -f obsidian -f notion` | 离线高保真 PDF 直出、Obsidian 笔记包（frontmatter + 相对资产 ZIP）与 Notion 导入包 ZIP |
+| 内置 MCP 与一键接入 | `video-scribe mcp install --client cursor --data-root E:\VideoScribeData` | 一键安全接入 Claude Desktop / Cursor / Windsurf / OpenCode（零密钥嵌入），支持 8 工具、Resources 与进度推送 |
 | 本地 GPU VLM / 离线 Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | 支持 `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar`（MinerU & PaddleOCR-VL），本机回环免填 Key |
 | 离线两段式（视频） | `scan demo.mp4 --job-id id` → `import-batches <dir> id` | 将关键帧扫描与外部 VLM / Agent 识别解耦 |
 | 屏摄优化与纠偏 | `--enhance auto\|on\|off`、`--dewarp auto\|on\|off`、`--dedup-burst` | 仅对派生图表与通过安全门禁的翻拍页生效 |
@@ -139,6 +140,7 @@ uv run pytest tests/unit tests/adversarial tests/integration
   - 多源批处理与字幕对齐：[docs/architecture/11-batch-collection-contract.md](docs/architecture/11-batch-collection-contract.md)
   - 轻量 Web Studio、HEIC/4K 批量抓帧与离线 Sidecar：[docs/architecture/12-phase11-evolution-contract.md](docs/architecture/12-phase11-evolution-contract.md)
   - MCP Server、Docker 全栈镜像与 Web Studio v2 回修闭环：[docs/architecture/13-phase12-mcp-docker-studio-contract.md](docs/architecture/13-phase12-mcp-docker-studio-contract.md)
+  - Web Studio v3 零教程交互、PDF/Obsidian/Notion 导出、C 盘保护与 MCP 一键接入：[docs/architecture/14-phase13-studio-v3-export-mcp-contract.md](docs/architecture/14-phase13-studio-v3-export-mcp-contract.md)
 - **协作与工程规范**：
   - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
   - 安全策略：[SECURITY.md](SECURITY.md)

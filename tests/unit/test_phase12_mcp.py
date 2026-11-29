@@ -621,7 +621,10 @@ def test_stdio_ndjson_protocol_lifecycle_and_errors(tmp_path: Path) -> None:
     # notifications/initialized has no id -> silent (5 responses, not 6)
     assert [r["id"] for r in responses] == [1, 2, 3, 4, 5]
     assert responses[0]["result"]["protocolVersion"] == "2025-03-26"
-    assert responses[0]["result"]["capabilities"] == {"tools": {"listChanged": False}}
+    assert responses[0]["result"]["capabilities"] == {
+        "tools": {"listChanged": False},
+        "resources": {"listChanged": False},
+    }
     assert responses[0]["result"]["serverInfo"] == {"name": "video-scribe", "version": __version__}
     assert SUPPORTED_PROTOCOL_VERSIONS == ("2025-03-26", "2024-11-05")
     assert responses[1]["result"] == {}
