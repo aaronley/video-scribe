@@ -1632,18 +1632,24 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const el = document.getElementById("vs-live-config");
     if (!el) return null;
     if (location.protocol !== "http:") return null;
-    if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return null;
+    if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost" && location.hostname !== "[::1]" && location.hostname !== "::1") return null;
     let parsed = null;
     try { parsed = JSON.parse(el.textContent || ""); } catch { return null; }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const token = String(parsed.token || "").trim();
     if (!token || String(parsed.job_id || "") !== String(jobId)) return null;
+    const reviewUrl = (typeof parsed.review_url === "string" && parsed.review_url) ? parsed.review_url : "/api/review";
+    const statusUrl = (typeof parsed.status_url === "string" && parsed.status_url) ? parsed.status_url : "/api/status";
+    const shutdownUrl = (typeof parsed.shutdown_url === "string") ? parsed.shutdown_url : "/api/shutdown";
     return {
       token,
       job_id: String(parsed.job_id),
       review_path: String(parsed.review_path || ""),
       poll_ms: Math.max(500, Number(parsed.poll_ms) || 2500),
       report_mtime_ns: typeof parsed.report_mtime_ns === "number" && Number.isFinite(parsed.report_mtime_ns) ? parsed.report_mtime_ns : null,
+      review_url: reviewUrl,
+      status_url: statusUrl,
+      shutdown_url: shutdownUrl,
     };
   }
 
@@ -1661,7 +1667,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     }
     const stopBtn = $("#stopServeBtn"), stopLbl = $("#stopServeLabel");
     if (stopBtn && stopLbl) {
-      stopBtn.hidden = !liveActive;
+      const canStop = Boolean(liveActive && liveConfig && liveConfig.shutdown_url);
+      stopBtn.hidden = !canStop;
       stopBtn.setAttribute("title", t("stopServeTitle"));
       stopLbl.textContent = t("stopServeLabel");
     }
@@ -1702,7 +1709,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     if (unload && byteLength <= KEEPALIVE_LIMIT_BYTES) opts.keepalive = true;
     setSyncState("saving");
     syncInFlight = true;
-    const req = fetch("/api/review", opts)
+    const req = fetch(liveConfig.review_url, opts)
       .then((res) => (res.ok ? res.json().catch(() => null) : null))
       .then((data) => {
         if (data && data.ok === true) {
@@ -1756,7 +1763,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   async function hydrateLiveReview() {
     if (!liveActive || !liveConfig) return;
     try {
-      const res = await fetch("/api/review", {
+      const res = await fetch(liveConfig.review_url, {
         method: "GET",
         headers: { "X-VS-Token": liveConfig.token },
       });
@@ -1797,7 +1804,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   async function pollLiveStatus() {
     if (!liveActive || !liveConfig || document.hidden) return;
     try {
-      const res = await fetch("/api/status", {
+      const res = await fetch(liveConfig.status_url, {
         method: "GET",
         headers: { "X-VS-Token": liveConfig.token },
       });
@@ -1826,13 +1833,13 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     }
   }
   async function stopLiveServer() {
-    if (!liveActive || !liveConfig) return;
+    if (!liveActive || !liveConfig || !liveConfig.shutdown_url) return;
     if (!confirm(t("stopServeConfirm"))) return;
     const stopBtn = $("#stopServeBtn");
     if (stopBtn) stopBtn.disabled = true;
     try {
       await flushLiveSync({ unload: false, showToast: false });
-      const res = await fetch("/api/shutdown", {
+      const res = await fetch(liveConfig.shutdown_url, {
         method: "POST",
         headers: { "X-VS-Token": liveConfig.token },
       });
@@ -1862,7 +1869,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const pill = $("#syncPill");
     if (pill) pill.addEventListener("click", () => { if (liveActive) flushLiveSync({ unload: false, showToast: true }); });
     const stopBtn = $("#stopServeBtn");
-    if (stopBtn) stopBtn.addEventListener("click", stopLiveServer);
+    if (stopBtn && liveConfig.shutdown_url) stopBtn.addEventListener("click", stopLiveServer);
     const reloadBtn = $("#updateReloadBtn");
     if (reloadBtn) {
       reloadBtn.addEventListener("click", async () => {

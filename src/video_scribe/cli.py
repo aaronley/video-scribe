@@ -1648,6 +1648,13 @@ def ui_command(
     config: Annotated[
         Path | None, typer.Option("--config", "-c", help="YAML configuration file")
     ] = None,
+    host: Annotated[
+        str,
+        typer.Option(
+            "--host",
+            help="Bind address (default 127.0.0.1; use 0.0.0.0 inside Docker containers)",
+        ),
+    ] = "127.0.0.1",
     port: Annotated[
         int, typer.Option("--port", help="Loopback port (0 = auto-pick free port)")
     ] = 0,
@@ -1680,6 +1687,7 @@ def ui_command(
             config=app_config,
             work_root=work_root,
             output_root=output_root,
+            host=host,
             port=port,
             lang=locale_norm,
         )
@@ -1709,6 +1717,44 @@ def ui_command(
         pass
     finally:
         server.stop()
+
+
+@app.command("mcp")
+def mcp_command(
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    work_root: Annotated[
+        Path,
+        typer.Option("--work-root", help="Root directory for job state"),
+    ] = Path("work"),
+    output_root: Annotated[
+        Path,
+        typer.Option("--output-root", help="Root directory for exported documents and reports"),
+    ] = Path("output"),
+    allowed_root: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--allowed-root",
+            help="Optional sandbox root directory (repeatable); restricts all path arguments",
+        ),
+    ] = None,
+) -> None:
+    """Run the built-in zero-dependency MCP Server over JSON-RPC 2.0 stdio."""
+    app_config = _load_config(config)
+
+    from video_scribe.mcp.server import VideoScribeMCPServer
+
+    server = VideoScribeMCPServer(
+        config=app_config,
+        work_root=work_root,
+        output_root=output_root,
+        allowed_roots=allowed_root or (),
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 @app.command()

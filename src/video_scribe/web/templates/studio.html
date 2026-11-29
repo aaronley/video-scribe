@@ -78,7 +78,7 @@ body {
   grid-template-rows: auto minmax(0, 1fr);
   min-height: 100vh;
 }
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
 .topbar {
@@ -148,7 +148,7 @@ button, input, select { font: inherit; color: inherit; }
 .muted { color: var(--ink-3); font-size: 12px; }
 
 .tabs {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
   padding: 3px; border-radius: var(--r); background: var(--sunk); border: 1px solid var(--line);
 }
 .tab {
@@ -200,7 +200,12 @@ button, input, select { font: inherit; color: inherit; }
   border: 1px solid var(--line-2); background: var(--panel);
   font-size: 12.5px; width: 100%; min-width: 0;
 }
-.input:focus, .select:focus { outline: none; border-color: var(--primary); background: var(--paper); }
+.input:focus, .select:focus, .textarea:focus { outline: none; border-color: var(--primary); background: var(--paper); }
+.textarea {
+  width: 100%; min-height: 110px; padding: 8px 10px; border-radius: var(--r-sm);
+  border: 1px solid var(--line-2); background: var(--panel);
+  font: 12px/1.5 var(--mono); resize: vertical;
+}
 
 .checks { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
 .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
@@ -286,6 +291,7 @@ button, input, select { font: inherit; color: inherit; }
       <div class="tabs" role="tablist">
         <button type="button" class="tab" id="tabUpload" role="tab" aria-selected="true" data-i18n="tabUpload">Upload Files</button>
         <button type="button" class="tab" id="tabLocal" role="tab" aria-selected="false" data-i18n="tabLocal">Local Path</button>
+        <button type="button" class="tab" id="tabBatch" role="tab" aria-selected="false" data-i18n="tabBatch">Batch Collection</button>
       </div>
 
       <div id="panelUpload">
@@ -305,6 +311,31 @@ button, input, select { font: inherit; color: inherit; }
         <div class="field">
           <label for="sourcePathInput" data-i18n="localPathLabel">Local video file or photo directory path</label>
           <input type="text" class="input" id="sourcePathInput" data-i18n-placeholder="localPathPlaceholder" placeholder="E:\recordings\lecture.mp4 or E:\photos\">
+        </div>
+      </div>
+
+      <div id="panelBatch" hidden>
+        <div class="field">
+          <label for="batchPathInput" data-i18n="batchPathLabel">Mixed folder containing videos and/or photo subfolders</label>
+          <input type="text" class="input" id="batchPathInput" data-i18n-placeholder="batchPathPlaceholder" placeholder="E:\course_recordings\">
+        </div>
+        <div class="grid-2" style="margin-top: 8px;">
+          <div class="field">
+            <label for="batchTitleInput" data-i18n="batchTitleLabel">Collection Title (optional)</label>
+            <input type="text" class="input" id="batchTitleInput" data-i18n-placeholder="batchTitlePlaceholder" placeholder="Auto from folder name">
+          </div>
+          <div class="field">
+            <label for="batchSubtitlesSelect" data-i18n="batchSubtitlesLabel">Subtitles / ASR</label>
+            <select class="select" id="batchSubtitlesSelect">
+              <option value="off" data-i18n="batchSubOff">Off</option>
+              <option value="auto" data-i18n="batchSubAuto">Auto (sidecar / ASR)</option>
+            </select>
+          </div>
+        </div>
+        <div class="checks" style="margin-top: 10px;">
+          <label class="chk"><input type="checkbox" id="batchRecursiveChk"><span data-i18n="batchRecursiveLabel">Recursive scan</span></label>
+          <label class="chk"><input type="checkbox" id="batchIncludeTocChk" checked><span data-i18n="batchTocLabel">Include unified TOC</span></label>
+          <label class="chk"><input type="checkbox" id="batchContinueOnErrorChk"><span data-i18n="batchContinueLabel">Continue on item error</span></label>
         </div>
       </div>
     </div>
@@ -418,6 +449,33 @@ button, input, select { font: inherit; color: inherit; }
       <pre class="preview-box" id="markdownPreview"></pre>
     </div>
 
+    <div class="card" id="reviewRevisionCard">
+      <div class="card-head">
+        <h2 class="card-title" data-i18n="reviewHeading">Review &amp; Revision</h2>
+        <div class="artifact-bar">
+          <button type="button" class="btn sm" id="refreshReviewBtn" disabled data-i18n="refreshReview">Refresh Review</button>
+          <a class="btn sm primary" id="openLiveReportBtn" target="_blank" rel="noopener" hidden data-i18n="openLiveReport">Open Live Inspection Report</a>
+        </div>
+      </div>
+      <div class="muted" id="reviewSummaryText" data-i18n="reviewSelectHint">Select a completed job to inspect live review annotations and run revisions.</div>
+      <div class="alert" id="batchRevisionNotice" hidden data-i18n="batchReviseDisabledNote">Batch collections aggregate multiple chapters and cannot be revised as a whole. Revise individual child jobs under items/&lt;child_job_id&gt;.</div>
+      <div class="artifact-bar">
+        <button type="button" class="btn sm" id="planRevisionBtn" disabled data-i18n="planRevisionBtn">Plan Revision</button>
+        <button type="button" class="btn sm" id="togglePatchBtn" disabled data-i18n="togglePatchBtn">JSON Patch</button>
+        <button type="button" class="btn sm primary" id="vlmReviseBtn" disabled data-i18n="vlmReviseBtn">VLM Revise</button>
+      </div>
+      <div id="patchEditorWrap" hidden>
+        <div class="field">
+          <label for="patchJsonInput" data-i18n="patchJsonLabel">Revision Patch JSON (video-scribe-revision-patch/1.0)</label>
+          <textarea class="textarea" id="patchJsonInput" data-i18n-placeholder="patchJsonPlaceholder" placeholder='{"schema":"video-scribe-revision-patch/1.0","edits":[]}'></textarea>
+        </div>
+        <div class="artifact-bar" style="margin-top: 8px;">
+          <button type="button" class="btn sm primary" id="applyPatchBtn" disabled data-i18n="applyPatchBtn">Apply Patch</button>
+        </div>
+      </div>
+      <pre class="preview-box" id="revisionResultBox" hidden style="min-height: 70px; max-height: 180px;"></pre>
+    </div>
+
     <div class="card">
       <div class="card-head">
         <h2 class="card-title" data-i18n="historyHeading">Recent Jobs</h2>
@@ -469,10 +527,21 @@ button, input, select { font: inherit; color: inherit; }
       sourceHeading: "输入源",
       tabUpload: "拖拽 / 选择文件",
       tabLocal: "本地路径",
+      tabBatch: "批量合集",
       dropTitle: "将录屏视频或文档照片拖放到此处",
       dropHint: "点击选择文件 · 支持 MP4/MKV/MOV 或多张 JPG/PNG/HEIC 照片",
       localPathLabel: "本地视频文件或照片文件夹路径",
       localPathPlaceholder: "例如 E:\\recordings\\lecture.mp4 或 E:\\photos\\",
+      batchPathLabel: "包含多个视频或照片子文件夹的本地根目录",
+      batchPathPlaceholder: "例如 E:\\course_recordings\\",
+      batchTitleLabel: "合集总标题（可选）",
+      batchTitlePlaceholder: "留空则使用文件夹名称",
+      batchSubtitlesLabel: "字幕 / ASR 旁注",
+      batchSubOff: "关闭 (off)",
+      batchSubAuto: "自动对齐 (auto)",
+      batchRecursiveLabel: "递归扫描子目录",
+      batchTocLabel: "生成总目录 (TOC)",
+      batchContinueLabel: "单项失败时继续",
       extractHeading: "提取参数",
       modeLabel: "运动 / 版面模式",
       modeAuto: "自动检测 (auto)",
@@ -497,6 +566,22 @@ button, input, select { font: inherit; color: inherit; }
       stageLabel: "阶段：",
       outputsHeading: "导出产物与 Markdown 预览",
       openReport: "打开抽检报告",
+      reviewHeading: "审阅与回修闭环",
+      refreshReview: "刷新审阅状态",
+      openLiveReport: "打开实时同步抽检报告",
+      reviewSelectHint: "选择已完成任务以查看实时审阅状态并触发回修。",
+      reviewNoneYet: "暂无 review.json（在实时同步抽检报告中标红或批注后将自动落盘）。",
+      reviewSummaryFmt: "已同步 review.json：待处理 {act} 项（标红 {flag} / 批注 {note}）",
+      batchReviseDisabledNote: "批量合集汇总多章结果，不支持整体回修；请对 items/<child_job_id> 单章任务执行修订。",
+      planRevisionBtn: "生成修订计划",
+      togglePatchBtn: "应用补丁 JSON",
+      vlmReviseBtn: "一键 VLM 回修",
+      patchJsonLabel: "修订补丁 JSON (video-scribe-revision-patch/1.0)",
+      patchJsonPlaceholder: "{\"schema\":\"video-scribe-revision-patch/1.0\",\"edits\":[]}",
+      applyPatchBtn: "提交并应用补丁",
+      errInvalidPatchJson: "补丁 JSON 格式无效：",
+      errNoBatchPath: "请填写批量合集本地目录路径。",
+      planResultHeader: "修订计划已生成：共 {count} 个目标块",
       historyHeading: "近期任务（含历史 CLI 任务）",
       refreshJobs: "刷新",
       noLogsYet: "等待任务开始…",
@@ -524,10 +609,21 @@ button, input, select { font: inherit; color: inherit; }
       sourceHeading: "Source Input",
       tabUpload: "Upload Files",
       tabLocal: "Local Path",
+      tabBatch: "Batch Collection",
       dropTitle: "Drop screen recording or document photos here",
       dropHint: "Click to browse · Supports MP4/MKV/MOV or multi-photo JPG/PNG/HEIC",
       localPathLabel: "Local video file or photo directory path",
       localPathPlaceholder: "e.g. E:\\recordings\\lecture.mp4 or E:\\photos\\",
+      batchPathLabel: "Local root directory containing videos and/or photo folders",
+      batchPathPlaceholder: "e.g. E:\\course_recordings\\",
+      batchTitleLabel: "Collection Title (optional)",
+      batchTitlePlaceholder: "Auto from folder name",
+      batchSubtitlesLabel: "Subtitles / ASR",
+      batchSubOff: "Off",
+      batchSubAuto: "Auto (sidecar / ASR)",
+      batchRecursiveLabel: "Recursive scan",
+      batchTocLabel: "Include unified TOC",
+      batchContinueLabel: "Continue on item error",
       extractHeading: "Extraction Options",
       modeLabel: "Motion / Layout Mode",
       modeAuto: "Auto Detect (auto)",
@@ -552,6 +648,22 @@ button, input, select { font: inherit; color: inherit; }
       stageLabel: "Stage:",
       outputsHeading: "Outputs & Markdown Preview",
       openReport: "Open Inspection Report",
+      reviewHeading: "Review & Revision",
+      refreshReview: "Refresh Review",
+      openLiveReport: "Open Live Inspection Report",
+      reviewSelectHint: "Select a completed job to inspect live review annotations and run revisions.",
+      reviewNoneYet: "No review.json yet. Flag or annotate blocks in the Live Inspection Report to sync.",
+      reviewSummaryFmt: "review.json synced: {act} actionable ({flag} flagged / {note} noted)",
+      batchReviseDisabledNote: "Batch collections cannot be revised as a whole; revise individual child jobs under items/<child_job_id>.",
+      planRevisionBtn: "Plan Revision",
+      togglePatchBtn: "JSON Patch",
+      vlmReviseBtn: "VLM Revise",
+      patchJsonLabel: "Revision Patch JSON (video-scribe-revision-patch/1.0)",
+      patchJsonPlaceholder: "{\"schema\":\"video-scribe-revision-patch/1.0\",\"edits\":[]}",
+      applyPatchBtn: "Apply Patch",
+      errInvalidPatchJson: "Invalid patch JSON: ",
+      errNoBatchPath: "Enter a local batch collection directory path.",
+      planResultHeader: "Revision plan ready: {count} target block(s)",
       historyHeading: "Recent Jobs",
       refreshJobs: "Refresh",
       noLogsYet: "Waiting for job output...",
@@ -584,6 +696,7 @@ button, input, select { font: inherit; color: inherit; }
     providerMap: {},
     hasServerKey: false,
     activeJobId: null,
+    activeDetail: null,
     pollTimer: null,
     stopped: false,
     busy: false
@@ -597,8 +710,10 @@ button, input, select { font: inherit; color: inherit; }
     stopServerBtn: document.getElementById("stopServerBtn"),
     tabUpload: document.getElementById("tabUpload"),
     tabLocal: document.getElementById("tabLocal"),
+    tabBatch: document.getElementById("tabBatch"),
     panelUpload: document.getElementById("panelUpload"),
     panelLocal: document.getElementById("panelLocal"),
+    panelBatch: document.getElementById("panelBatch"),
     dropzone: document.getElementById("dropzone"),
     fileInput: document.getElementById("fileInput"),
     fileList: document.getElementById("fileList"),
@@ -607,6 +722,12 @@ button, input, select { font: inherit; color: inherit; }
     uploadProgressText: document.getElementById("uploadProgressText"),
     uploadProgressBar: document.getElementById("uploadProgressBar"),
     sourcePathInput: document.getElementById("sourcePathInput"),
+    batchPathInput: document.getElementById("batchPathInput"),
+    batchTitleInput: document.getElementById("batchTitleInput"),
+    batchSubtitlesSelect: document.getElementById("batchSubtitlesSelect"),
+    batchRecursiveChk: document.getElementById("batchRecursiveChk"),
+    batchIncludeTocChk: document.getElementById("batchIncludeTocChk"),
+    batchContinueOnErrorChk: document.getElementById("batchContinueOnErrorChk"),
     modeSelect: document.getElementById("modeSelect"),
     enhanceSelect: document.getElementById("enhanceSelect"),
     dewarpSelect: document.getElementById("dewarpSelect"),
@@ -632,6 +753,17 @@ button, input, select { font: inherit; color: inherit; }
     artifactBar: document.getElementById("artifactBar"),
     openReportLink: document.getElementById("openReportLink"),
     markdownPreview: document.getElementById("markdownPreview"),
+    refreshReviewBtn: document.getElementById("refreshReviewBtn"),
+    openLiveReportBtn: document.getElementById("openLiveReportBtn"),
+    reviewSummaryText: document.getElementById("reviewSummaryText"),
+    batchRevisionNotice: document.getElementById("batchRevisionNotice"),
+    planRevisionBtn: document.getElementById("planRevisionBtn"),
+    togglePatchBtn: document.getElementById("togglePatchBtn"),
+    vlmReviseBtn: document.getElementById("vlmReviseBtn"),
+    patchEditorWrap: document.getElementById("patchEditorWrap"),
+    patchJsonInput: document.getElementById("patchJsonInput"),
+    applyPatchBtn: document.getElementById("applyPatchBtn"),
+    revisionResultBox: document.getElementById("revisionResultBox"),
     historyList: document.getElementById("historyList"),
     refreshJobsBtn: document.getElementById("refreshJobsBtn")
   };
@@ -673,6 +805,9 @@ button, input, select { font: inherit; color: inherit; }
     if (!state.activeJobId) {
       el.jobLogs.textContent = t("noLogsYet");
       el.markdownPreview.textContent = t("noPreviewYet");
+      el.reviewSummaryText.textContent = t("reviewSelectHint");
+    } else if (state.activeDetail) {
+      renderReviewCard(state.activeDetail);
     }
     renderFileList();
   }
@@ -680,10 +815,14 @@ button, input, select { font: inherit; color: inherit; }
   function switchSourceTab(tabName) {
     state.sourceTab = tabName;
     var isUpload = tabName === "upload";
+    var isLocal = tabName === "local";
+    var isBatch = tabName === "batch";
     el.tabUpload.setAttribute("aria-selected", isUpload ? "true" : "false");
-    el.tabLocal.setAttribute("aria-selected", isUpload ? "false" : "true");
+    el.tabLocal.setAttribute("aria-selected", isLocal ? "true" : "false");
+    el.tabBatch.setAttribute("aria-selected", isBatch ? "true" : "false");
     el.panelUpload.hidden = !isUpload;
-    el.panelLocal.hidden = isUpload;
+    el.panelLocal.hidden = !isLocal;
+    el.panelBatch.hidden = !isBatch;
   }
 
   function renderFileList() {
@@ -833,8 +972,41 @@ button, input, select { font: inherit; color: inherit; }
     setTimeout(function () { URL.revokeObjectURL(objUrl); }, 1500);
   }
 
+  function renderReviewCard(detail) {
+    var rs = detail && detail.review_summary ? detail.review_summary : null;
+    if (!detail || !detail.job_id) {
+      el.reviewSummaryText.textContent = t("reviewSelectHint");
+    } else if (rs && rs.exists) {
+      el.reviewSummaryText.textContent = t("reviewSummaryFmt")
+        .replace("{act}", String(rs.actionable_count || 0))
+        .replace("{flag}", String(rs.flagged_count || 0))
+        .replace("{note}", String(rs.noted_count || 0));
+    } else {
+      el.reviewSummaryText.textContent = t("reviewNoneYet");
+    }
+
+    if (detail && detail.report_url) {
+      el.openLiveReportBtn.hidden = false;
+      el.openLiveReportBtn.setAttribute("href", detail.report_url);
+    } else {
+      el.openLiveReportBtn.hidden = true;
+      el.openLiveReportBtn.removeAttribute("href");
+    }
+
+    var isBatch = Boolean(detail && (detail.is_batch_collection || detail.source_kind === "batch_collection"));
+    var isBusy = Boolean(detail && (detail.status === "queued" || detail.status === "running"));
+    el.batchRevisionNotice.hidden = !isBatch;
+    el.refreshReviewBtn.disabled = state.stopped || !detail || !detail.job_id;
+    var disableRevise = state.stopped || !detail || !detail.job_id || isBatch || isBusy;
+    el.planRevisionBtn.disabled = disableRevise;
+    el.togglePatchBtn.disabled = disableRevise;
+    el.applyPatchBtn.disabled = disableRevise;
+    el.vlmReviseBtn.disabled = disableRevise;
+  }
+
   function renderJobDetail(detail) {
     state.activeJobId = detail.job_id;
+    state.activeDetail = detail;
     el.activeJobId.textContent = detail.job_id || "-";
     el.activeJobStage.textContent = detail.stage || "-";
     el.jobStatusPill.textContent = detail.status || "-";
@@ -886,6 +1058,7 @@ button, input, select { font: inherit; color: inherit; }
     }
 
     el.markdownPreview.textContent = detail.markdown_preview ? detail.markdown_preview : t("noPreviewYet");
+    renderReviewCard(detail);
   }
 
   function renderJobList(jobs) {
@@ -994,6 +1167,21 @@ button, input, select { font: inherit; color: inherit; }
           throw new Error(t("errNoSource"));
         }
         payload.upload_id = await uploadAllFiles();
+      } else if (state.sourceTab === "batch") {
+        var bp = el.batchPathInput.value.trim();
+        if (!bp) {
+          throw new Error(t("errNoBatchPath"));
+        }
+        payload.source_kind = "batch_collection";
+        payload.source_path = bp;
+        payload.recursive = el.batchRecursiveChk.checked;
+        payload.include_toc = el.batchIncludeTocChk.checked;
+        payload.subtitles = el.batchSubtitlesSelect.value;
+        payload.continue_on_error = el.batchContinueOnErrorChk.checked;
+        var bt = el.batchTitleInput.value.trim();
+        if (bt) {
+          payload.title = bt;
+        }
       } else {
         var sp = el.sourcePathInput.value.trim();
         if (!sp) {
@@ -1053,6 +1241,70 @@ button, input, select { font: inherit; color: inherit; }
     }
   }
 
+  async function runRevision(mode) {
+    if (state.stopped || !state.activeJobId) return;
+    el.revisionResultBox.hidden = true;
+    el.revisionResultBox.textContent = "";
+
+    var formats = [];
+    if (el.fmtMd.checked) formats.push("md");
+    if (el.fmtDocx.checked) formats.push("docx");
+    if (el.fmtJson.checked) formats.push("json");
+
+    var bodyPayload = {
+      mode: mode,
+      lang: lang,
+      enhance: el.enhanceSelect.value,
+      provider: el.providerSelect.value,
+      base_url: el.baseUrlInput.value.trim(),
+      model: el.modelInput.value.trim(),
+      api_key: el.apiKeyInput.value.trim()
+    };
+    if (formats.length) {
+      bodyPayload.formats = formats;
+    }
+
+    if (mode === "apply_patch") {
+      var rawPatch = el.patchJsonInput.value.trim();
+      var parsedPatch = null;
+      try {
+        parsedPatch = JSON.parse(rawPatch);
+      } catch (err) {
+        el.revisionResultBox.hidden = false;
+        el.revisionResultBox.textContent = t("errInvalidPatchJson") + String((err && err.message) || err);
+        return;
+      }
+      bodyPayload.patch = parsedPatch;
+    }
+
+    try {
+      var resp = await apiFetch("/api/jobs/" + encodeURIComponent(state.activeJobId) + "/revise", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyPayload)
+      });
+      var data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.detail || data.error || ("HTTP " + resp.status));
+      }
+      if (mode === "plan_only") {
+        var lines = [t("planResultHeader").replace("{count}", String(data.targets_count || 0))];
+        var targets = data.plan && Array.isArray(data.plan.targets) ? data.plan.targets : [];
+        for (var i = 0; i < targets.length; i += 1) {
+          var tg = targets[i];
+          lines.push("- " + String(tg.block_id || "") + " [" + String(tg.status || "") + "] " + String(tg.note || ""));
+        }
+        el.revisionResultBox.hidden = false;
+        el.revisionResultBox.textContent = lines.join("\n");
+      } else {
+        await loadJobDetail(state.activeJobId);
+      }
+    } catch (err) {
+      el.revisionResultBox.hidden = false;
+      el.revisionResultBox.textContent = String((err && err.message) || err);
+    }
+  }
+
   async function stopServer() {
     if (state.stopped) return;
     stopPolling();
@@ -1063,6 +1315,11 @@ button, input, select { font: inherit; color: inherit; }
     el.startBtn.disabled = true;
     el.stopServerBtn.disabled = true;
     el.testVlmBtn.disabled = true;
+    el.refreshReviewBtn.disabled = true;
+    el.planRevisionBtn.disabled = true;
+    el.togglePatchBtn.disabled = true;
+    el.applyPatchBtn.disabled = true;
+    el.vlmReviseBtn.disabled = true;
     el.serverStatePill.textContent = t("serverStopped");
     el.serverStatePill.className = "pill failed";
     el.submitErrorBox.hidden = false;
@@ -1116,6 +1373,16 @@ button, input, select { font: inherit; color: inherit; }
     el.stopServerBtn.addEventListener("click", stopServer);
     el.tabUpload.addEventListener("click", function () { switchSourceTab("upload"); });
     el.tabLocal.addEventListener("click", function () { switchSourceTab("local"); });
+    el.tabBatch.addEventListener("click", function () { switchSourceTab("batch"); });
+    el.refreshReviewBtn.addEventListener("click", function () {
+      if (state.activeJobId) loadJobDetail(state.activeJobId);
+    });
+    el.planRevisionBtn.addEventListener("click", function () { runRevision("plan_only"); });
+    el.togglePatchBtn.addEventListener("click", function () {
+      el.patchEditorWrap.hidden = !el.patchEditorWrap.hidden;
+    });
+    el.applyPatchBtn.addEventListener("click", function () { runRevision("apply_patch"); });
+    el.vlmReviseBtn.addEventListener("click", function () { runRevision("vlm"); });
 
     el.dropzone.addEventListener("click", function () { el.fileInput.click(); });
     el.dropzone.addEventListener("keydown", function (ev) {

@@ -1,0 +1,18 @@
+services:
+  video-scribe:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./data/input:/data/input:ro
+      - ./data/work:/data/work
+      - ./data/output:/data/output
+    # On Linux hosts, pre-create bind-mount directories before starting so Docker
+    # does not create them as root, or override UID/GID to match your host user:
+    #   mkdir -p data/input data/work data/output
+    #   user: "${UID:-10001}:${GID:-10001}"
+    env_file:
+      - path: .env
+        required: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

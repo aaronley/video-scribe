@@ -102,7 +102,8 @@ uv run video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<j
 
 | 场景 | 关键命令 / 参数 | 说明 |
 | :--- | :--- | :--- |
-| 零命令行 Web Studio | `video-scribe ui` | 本机 `127.0.0.1` 拖拽上传、实时进度、Word 下载与离线抽检报告直达 |
+| 零命令行 Web Studio | `video-scribe ui`（或 `docker compose up`） | 本机回环界面：拖拽上传、批量合集、报告实时写回审阅、一键回修与 Word 下载 |
+| 内置 MCP Server | `video-scribe mcp --allowed-root /path` | 零新增依赖 JSON-RPC 2.0 stdio 服务，向 Claude Desktop / Cursor / Agent 暴露 8 个核心工具 |
 | 本地 GPU VLM / 离线 Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | 支持 `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar`（MinerU & PaddleOCR-VL），本机回环免填 Key |
 | 离线两段式（视频） | `scan demo.mp4 --job-id id` → `import-batches <dir> id` | 将关键帧扫描与外部 VLM / Agent 识别解耦 |
 | 屏摄优化与纠偏 | `--enhance auto\|on\|off`、`--dewarp auto\|on\|off`、`--dedup-burst` | 仅对派生图表与通过安全门禁的翻拍页生效 |
@@ -136,6 +137,7 @@ uv run pytest tests/unit tests/adversarial tests/integration
   - 复杂长表与公式校验：[docs/architecture/10-complex-document-contract.md](docs/architecture/10-complex-document-contract.md)
   - 多源批处理与字幕对齐：[docs/architecture/11-batch-collection-contract.md](docs/architecture/11-batch-collection-contract.md)
   - 轻量 Web Studio、HEIC/4K 批量抓帧与离线 Sidecar：[docs/architecture/12-phase11-evolution-contract.md](docs/architecture/12-phase11-evolution-contract.md)
+  - MCP Server、Docker 全栈镜像与 Web Studio v2 回修闭环：[docs/architecture/13-phase12-mcp-docker-studio-contract.md](docs/architecture/13-phase12-mcp-docker-studio-contract.md)
 - **协作与工程规范**：
   - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
   - 安全策略：[SECURITY.md](SECURITY.md)

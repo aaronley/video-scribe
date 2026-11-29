@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 from collections import deque
@@ -20,6 +21,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
+from pydantic import ValidationError
+
 from video_scribe import __version__
 from video_scribe.batch import SUPPORTED_VIDEO_EXTENSIONS
 from video_scribe.config import (
@@ -31,7 +34,11 @@ from video_scribe.config import (
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.export.review_server import (
     ALLOWED_STATIC_DIRS,
+    DEFAULT_POLL_MS,
+    MAX_REVIEW_BYTES,
+    _atomic_write_json,
     _guess_mime_type,
+    _inject_live_config,
     _safe_json_for_script,
 )
 from video_scribe.ingest.dewarp import DEWARP_MODES
@@ -52,6 +59,14 @@ from video_scribe.recognition.openai_vlm import (
     check_vlm_endpoint,
     is_local_endpoint,
     recognition_is_configured,
+)
+from video_scribe.revision import (
+    ReviewDocument,
+    RevisionError,
+    RevisionPatch,
+    default_review_path,
+    extract_actionable_items,
+    load_revision_history,
 )
 from video_scribe.schemas.export import ExportFormat
 from video_scribe.schemas.video import MotionMode
@@ -98,6 +113,47 @@ _ARTIFACT_MIME_OVERRIDES: dict[str, str] = {
 
 _TMP_SEQ_LOCK = threading.Lock()
 _TMP_SEQ = 0
+_PROTO_POLLUTION_KEYS: frozenset[str] = frozenset(
+    {"__proto__", "constructor", "prototype"}
+)
+_WILDCARD_HOSTS: frozenset[str] = frozenset({"0.0.0.0", "::", ""})
+_SUPPORTED_SOURCE_KINDS: frozenset[str] = frozenset(
+    {"auto", "video", "images", "batch_collection"}
+)
+_SUPPORTED_SUBTITLE_MODES: frozenset[str] = frozenset({"off", "auto"})
+_SUPPORTED_REVISION_MODES: frozenset[str] = frozenset(
+    {"plan_only", "apply_patch", "vlm"}
+)
+
+
+class JobBusyError(RuntimeError):
+    """Raised when a job cannot be revised while queued or running."""
+
+
+class UnsupportedRevisionTargetError(ValueError):
+    """Raised when attempting whole-collection revision on a batch collection."""
+
+
+class RevisionNotFoundError(FileNotFoundError):
+    """Raised when a revision target job or merged document does not exist."""
+
+
+def _has_unsafe_json_keys(value: Any) -> bool:
+    """Iteratively reject prototype-pollution object keys anywhere in a JSON tree."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str) and key in _PROTO_POLLUTION_KEYS:
+                    return True
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+        elif isinstance(current, list):
+            for item in current:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return False
 
 
 def _next_tmp_seq() -> int:
@@ -180,7 +236,7 @@ def _is_allowlisted_artifact_name(filename: str) -> bool:
     lowered = filename.lower()
     if lowered in _FORBIDDEN_JOB_FILES:
         return False
-    if lowered == "provenance.json":
+    if lowered in {"provenance.json", "collection_provenance.json"}:
         return True
     return lowered.endswith((".md", ".docx", ".ir.json"))
 
@@ -193,7 +249,7 @@ def _artifact_kind(filename: str) -> str:
         return "docx"
     if lowered.endswith(".ir.json"):
         return "json"
-    if lowered == "provenance.json":
+    if lowered in {"provenance.json", "collection_provenance.json"}:
         return "provenance"
     return "file"
 
@@ -226,12 +282,14 @@ def _infer_stage_from_progress(message: str, current: str) -> str:
         return "scan"
     if "ingesting" in lowered:
         return "extract_frames"
-    if "stage 3" in lowered or "batch" in lowered:
+    if "stage 3" in lowered or "[batch " in lowered:
         return "recognize"
     if "stage 4" in lowered or "stitch" in lowered:
         return "stitch"
     if "stage 5" in lowered or "export" in lowered:
         return "export"
+    if "revis" in lowered:
+        return "revise"
     if "done:" in lowered:
         return "done"
     return current
@@ -306,6 +364,7 @@ class StudioJobManager:
         self._worker: threading.Thread | None = None
 
         self._upload_lock = threading.Lock()
+        self._review_io_lock = threading.Lock()
         self._inflight_uploads: set[Path] = set()
         self._total_uploaded_files = 0
 
@@ -338,6 +397,7 @@ class StudioJobManager:
     def begin_shutdown(self) -> list[str]:
         """Enter shutdown mode, reject future jobs, and cancel queued unstarted jobs."""
         cancelled: list[str] = []
+        patch_paths: list[Path] = []
         with self._cond:
             self._stopping = True
             while self._queue:
@@ -348,8 +408,16 @@ class StudioJobManager:
                     record.stage = "cancelled"
                     record.updated_at = _utc_now_iso()
                     record.logs.append("Cancelled during server shutdown")
+                    raw_patch = record.options.get("patch_path")
+                    if raw_patch:
+                        patch_paths.append(Path(raw_patch))
                     cancelled.append(job_id)
             self._cond.notify_all()
+        for patch_path in patch_paths:
+            try:
+                patch_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return cancelled
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -454,7 +522,7 @@ class StudioJobManager:
         return work_dir, studio_out, effective
 
     def _scan_historical_jobs(self) -> dict[str, dict[str, Any]]:
-        """Read-only scan of ``<work_root>/*/manifest.json`` without instantiating ``JobStore``."""
+        """Read-only scan of ``manifest.json`` and ``batch_manifest.json``."""
         results: dict[str, dict[str, Any]] = {}
         if not self._work_root.is_dir():
             return results
@@ -474,34 +542,70 @@ class StudioJobManager:
             except PipelineError:
                 continue
             manifest_path = entry / "manifest.json"
-            if not manifest_path.is_file():
+            batch_manifest_path = entry / "batch_manifest.json"
+            if manifest_path.is_file():
+                try:
+                    raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                video_meta = (
+                    raw.get("video_meta")
+                    if isinstance(raw.get("video_meta"), dict)
+                    else {}
+                )
+                source_raw = str(video_meta.get("path") or "")
+                codec = str(video_meta.get("codec") or "")
+                source_kind = "images" if codec == "image_sequence" else "video"
+                _wd, _studio_out, eff_out = self.resolve_job_dirs(name)
+                results[name] = {
+                    "job_id": name,
+                    "source_kind": source_kind,
+                    "source_display": Path(source_raw).name if source_raw else name,
+                    "status": str(raw.get("status") or "unknown"),
+                    "stage": str(raw.get("current_stage") or "unknown"),
+                    "created_at": str(raw.get("created_at") or ""),
+                    "updated_at": str(raw.get("updated_at") or ""),
+                    "error": _redact_text(
+                        str(raw["error_message"]) if raw.get("error_message") else None,
+                        secrets_list,
+                    ),
+                    "has_report": bool(eff_out and (eff_out / "inspection_report.html").is_file()),
+                    "is_batch_collection": False,
+                    "historical": True,
+                }
                 continue
-            try:
-                raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if not isinstance(raw, dict):
-                continue
-            video_meta = raw.get("video_meta") if isinstance(raw.get("video_meta"), dict) else {}
-            source_raw = str(video_meta.get("path") or "")
-            codec = str(video_meta.get("codec") or "")
-            source_kind = "images" if codec == "image_sequence" else "video"
-            _wd, _studio_out, eff_out = self.resolve_job_dirs(name)
-            results[name] = {
-                "job_id": name,
-                "source_kind": source_kind,
-                "source_display": Path(source_raw).name if source_raw else name,
-                "status": str(raw.get("status") or "unknown"),
-                "stage": str(raw.get("current_stage") or "unknown"),
-                "created_at": str(raw.get("created_at") or ""),
-                "updated_at": str(raw.get("updated_at") or ""),
-                "error": _redact_text(
-                    str(raw["error_message"]) if raw.get("error_message") else None,
-                    secrets_list,
-                ),
-                "has_report": bool(eff_out and (eff_out / "inspection_report.html").is_file()),
-                "historical": True,
-            }
+            if batch_manifest_path.is_file():
+                try:
+                    raw = json.loads(batch_manifest_path.read_text(encoding="utf-8-sig"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                root_raw = str(raw.get("root_dir") or "")
+                title_raw = str(raw.get("title") or "").strip()
+                items_raw = raw.get("items") if isinstance(raw.get("items"), list) else []
+                display_base = title_raw or (Path(root_raw).name if root_raw else name)
+                source_display = (
+                    f"{display_base} ({len(items_raw)} items)" if items_raw else display_base
+                )
+                status_val = str(raw.get("status") or "unknown")
+                updated_at = str(raw.get("updated_at") or "")
+                _wd, _studio_out, eff_out = self.resolve_job_dirs(name)
+                results[name] = {
+                    "job_id": name,
+                    "source_kind": "batch_collection",
+                    "source_display": source_display,
+                    "status": status_val,
+                    "stage": "done" if status_val == "completed" else status_val,
+                    "created_at": str(raw.get("created_at") or updated_at),
+                    "updated_at": updated_at,
+                    "error": None,
+                    "has_report": bool(eff_out and (eff_out / "inspection_report.html").is_file()),
+                    "is_batch_collection": True,
+                    "historical": True,
+                }
         return results
 
     def list_jobs(self) -> list[dict[str, Any]]:
@@ -515,6 +619,7 @@ class StudioJobManager:
             summary["has_report"] = bool(
                 eff_out and (eff_out / "inspection_report.html").is_file()
             )
+            summary["is_batch_collection"] = record.source_kind == "batch_collection"
             merged[record.job_id] = summary
         return sorted(
             merged.values(),
@@ -564,6 +669,169 @@ class StudioJobManager:
             else None
         )
         return artifacts, report_url, markdown_preview
+
+    def _summarize_review(self, work_dir: Path, validated_id: str) -> dict[str, Any]:
+        review_path = default_review_path(work_dir)
+        empty = {
+            "exists": False,
+            "actionable_count": 0,
+            "flagged_count": 0,
+            "noted_count": 0,
+        }
+        with self._review_io_lock:
+            if not review_path.is_file():
+                return empty
+            try:
+                parsed = json.loads(review_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(parsed, dict) or _has_unsafe_json_keys(parsed):
+                    return empty
+                doc = ReviewDocument.model_validate(parsed)
+                if doc.job_id != validated_id:
+                    return empty
+                actionable = extract_actionable_items(doc)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError):
+                return empty
+        flagged_count = sum(1 for item in actionable if item.status == "flagged")
+        noted_count = sum(1 for item in actionable if item.note.strip())
+        return {
+            "exists": True,
+            "actionable_count": len(actionable),
+            "flagged_count": flagged_count,
+            "noted_count": noted_count,
+        }
+
+    def read_review_payload(self, job_id: str) -> dict[str, Any]:
+        work_dir, _studio_out, _eff_out = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        if not work_dir.is_dir():
+            raise FileNotFoundError(f"Job {validated_id!r} not found")
+        review_path = default_review_path(work_dir)
+        with self._review_io_lock:
+            if not review_path.is_file():
+                return {"exists": False, "review": None, "mtime_ns": None}
+            try:
+                mtime_ns = review_path.stat().st_mtime_ns
+                raw_text = review_path.read_text(encoding="utf-8-sig")
+                parsed = json.loads(raw_text)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return {
+                    "exists": False,
+                    "review": None,
+                    "mtime_ns": None,
+                    "error": f"Failed to read review.json: {exc}",
+                }
+            if not isinstance(parsed, dict):
+                return {
+                    "exists": False,
+                    "review": None,
+                    "mtime_ns": None,
+                    "error": "review.json root must be a JSON object",
+                }
+            if _has_unsafe_json_keys(parsed):
+                return {
+                    "exists": False,
+                    "review": None,
+                    "mtime_ns": None,
+                    "error": "review.json contains unsafe object keys",
+                }
+            try:
+                doc = ReviewDocument.model_validate(parsed)
+            except ValidationError as exc:
+                msg = exc.errors()[0].get("msg", "validation failed")
+                return {
+                    "exists": False,
+                    "review": None,
+                    "mtime_ns": None,
+                    "error": f"Invalid review schema: {msg}",
+                }
+            if doc.job_id != validated_id:
+                return {
+                    "exists": False,
+                    "review": None,
+                    "mtime_ns": None,
+                    "error": (
+                        f"review.json job_id {doc.job_id!r} does not match "
+                        f"job {validated_id!r}"
+                    ),
+                }
+            return {
+                "exists": True,
+                "review": parsed,
+                "mtime_ns": mtime_ns,
+            }
+
+    def save_review_payload(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        work_dir, _studio_out, _eff_out = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        if not work_dir.is_dir():
+            raise FileNotFoundError(f"Job {validated_id!r} not found")
+        if not isinstance(payload, dict):
+            raise ValueError("invalid_review_payload")
+        if _has_unsafe_json_keys(payload):
+            raise ValueError("unsafe_review_keys")
+        try:
+            doc = ReviewDocument.model_validate(payload)
+        except ValidationError as exc:
+            msg = exc.errors()[0].get("msg", "validation failed")
+            raise ValueError(f"invalid_review_schema:{msg}") from exc
+        for item in (*doc.items, *doc.actionable_items):
+            if item.block_id in _PROTO_POLLUTION_KEYS:
+                raise ValueError("unsafe_review_keys")
+        if doc.job_id != validated_id:
+            raise ValueError("job_id_mismatch")
+
+        review_path = default_review_path(work_dir)
+        with self._review_io_lock:
+            mtime_ns = _atomic_write_json(review_path, payload)
+        summary = payload.get("summary")
+        return {
+            "ok": True,
+            "saved_at": datetime.now(UTC).isoformat(),
+            "review_path": str(review_path),
+            "mtime_ns": mtime_ns,
+            "summary": summary if isinstance(summary, dict) else {},
+        }
+
+    def read_report_status_payload(self, job_id: str) -> dict[str, Any]:
+        work_dir, _studio_out, eff_out = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+        if not work_dir.is_dir():
+            raise FileNotFoundError(f"Job {validated_id!r} not found")
+        report_path = (eff_out / "inspection_report.html") if eff_out is not None else None
+        review_path = default_review_path(work_dir)
+
+        report_mtime_ns: int | None = None
+        try:
+            if report_path is not None and report_path.is_file():
+                report_mtime_ns = report_path.stat().st_mtime_ns
+        except OSError:
+            report_mtime_ns = None
+
+        review_mtime_ns: int | None = None
+        try:
+            if review_path.is_file():
+                review_mtime_ns = review_path.stat().st_mtime_ns
+        except OSError:
+            review_mtime_ns = None
+
+        latest_revision_id: str | None = None
+        revision_count = 0
+        try:
+            history = load_revision_history(work_dir)
+        except (RevisionError, OSError):
+            history = None
+        if history is not None and history.revisions:
+            revision_count = len(history.revisions)
+            latest_revision_id = history.revisions[-1].revision_id
+
+        return {
+            "job_id": validated_id,
+            "report_mtime_ns": report_mtime_ns,
+            "latest_revision_id": latest_revision_id,
+            "revision_count": revision_count,
+            "review_exists": review_mtime_ns is not None,
+            "review_mtime_ns": review_mtime_ns,
+        }
 
     def get_job_detail(self, job_id: str) -> dict[str, Any] | None:
         work_dir, _studio_out, eff_out = self.resolve_job_dirs(job_id)
@@ -617,9 +885,15 @@ class StudioJobManager:
         artifacts, report_url, markdown_preview = self._collect_artifacts_and_preview(
             validated_id, eff_out
         )
+        is_batch = snapshot.get("source_kind") == "batch_collection" or (
+            (work_dir / "batch_manifest.json").is_file()
+            and not (work_dir / "merged_document.json").is_file()
+        )
         snapshot["artifacts"] = artifacts
         snapshot["report_url"] = report_url
         snapshot["markdown_preview"] = markdown_preview
+        snapshot["is_batch_collection"] = bool(is_batch)
+        snapshot["review_summary"] = self._summarize_review(work_dir, validated_id)
         return snapshot
 
     def resolve_artifact_path(self, job_id: str, raw_name: str) -> tuple[int, Path | None]:
@@ -688,24 +962,117 @@ class StudioJobManager:
         return HTTPStatus.OK, candidate
 
     # ------------------------------------------------------------------ submission & worker
+    def _parse_common_job_options(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_formats = payload.get("formats")
+        parsed_formats: list[ExportFormat] | None = None
+        if raw_formats is not None:
+            if not isinstance(raw_formats, list) or not raw_formats:
+                raise ValueError("'formats' must be a non-empty list")
+            parsed_formats = []
+            for item in raw_formats:
+                try:
+                    parsed_formats.append(ExportFormat(str(item).strip().lower()))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid export format {item!r}") from exc
+
+        lang_raw = str(payload.get("lang") or self._default_lang).strip().lower().split("-", 1)[0]
+        if lang_raw not in SUPPORTED_REPORT_LOCALES:
+            raise ValueError(f"Unsupported report language {lang_raw!r}")
+
+        enhance_val = payload.get("enhance")
+        enhance: str | None = None
+        if enhance_val is not None and str(enhance_val).strip():
+            enhance = str(enhance_val).strip().lower()
+            if enhance not in {"auto", "on", "off"}:
+                raise ValueError(f"Invalid enhance mode {enhance!r}")
+
+        provider_val = payload.get("provider")
+        provider: str | None = None
+        if provider_val is not None and str(provider_val).strip():
+            provider = str(provider_val).strip().lower()
+            if provider not in PROVIDER_NAMES:
+                raise ValueError(f"Invalid provider {provider!r}")
+
+        base_url = (
+            str(payload["base_url"]).strip()
+            if isinstance(payload.get("base_url"), str) and payload["base_url"].strip()
+            else None
+        )
+        model = (
+            str(payload["model"]).strip()
+            if isinstance(payload.get("model"), str) and payload["model"].strip()
+            else None
+        )
+        api_key = (
+            str(payload["api_key"]).strip()
+            if isinstance(payload.get("api_key"), str) and payload["api_key"].strip()
+            else None
+        )
+        return {
+            "formats": parsed_formats,
+            "lang": lang_raw,
+            "enhance": enhance,
+            "provider": provider,
+            "base_url": base_url,
+            "model": model,
+            "api_key": api_key,
+        }
+
     def submit(self, payload: dict[str, Any]) -> StudioJobRecord:
         """Validate job payload and enqueue for sequential execution."""
         if not isinstance(payload, dict):
             raise ValueError("Job payload must be a JSON object")
 
+        raw_source_kind = str(payload.get("source_kind") or "").strip().lower()
+        if raw_source_kind and raw_source_kind not in _SUPPORTED_SOURCE_KINDS:
+            raise ValueError(f"Invalid source_kind {raw_source_kind!r}")
+
         raw_upload_id = payload.get("upload_id")
         raw_source_path = payload.get("source_path")
         has_upload = isinstance(raw_upload_id, str) and bool(raw_upload_id.strip())
         has_source = isinstance(raw_source_path, str) and bool(raw_source_path.strip())
-        if has_upload == has_source:
+        if raw_source_kind == "batch_collection":
+            if has_upload or not has_source:
+                raise ValueError("batch_collection requires a local directory 'source_path'")
+        elif has_upload == has_source:
             raise ValueError("Provide exactly one of 'upload_id' or 'source_path'")
 
-        sort_mode = str(payload.get("sort_mode") or "auto").strip().lower()
+        raw_sort = (
+            payload.get("sort_mode")
+            if payload.get("sort_mode") is not None
+            else payload.get("sort")
+        )
+        sort_mode = str(raw_sort or "auto").strip().lower()
         if sort_mode not in IMAGE_SORT_MODES:
             raise ValueError(f"Invalid sort_mode {sort_mode!r}")
         recursive = bool(payload.get("recursive", False))
 
-        if has_upload:
+        batch_title: str | None = None
+        subtitles_mode = "off"
+        asr_model: str | None = None
+        include_toc = True
+        continue_on_error = False
+
+        if raw_source_kind == "batch_collection":
+            raw_path_str = str(raw_source_path).strip()
+            if "\x00" in raw_path_str:
+                raise ValueError("Invalid source_path")
+            src = Path(raw_path_str)
+            if not src.exists() or not src.is_dir():
+                raise ValueError(f"Batch collection directory not found: {src}")
+            if isinstance(payload.get("title"), str) and payload["title"].strip():
+                batch_title = payload["title"].strip()
+            subtitles_mode = str(payload.get("subtitles") or "off").strip().lower()
+            if subtitles_mode not in _SUPPORTED_SUBTITLE_MODES:
+                raise ValueError(f"Invalid subtitles mode {subtitles_mode!r}; use off or auto")
+            if isinstance(payload.get("asr_model"), str) and payload["asr_model"].strip():
+                asr_model = payload["asr_model"].strip()
+            include_toc = bool(payload.get("include_toc", True))
+            continue_on_error = bool(payload.get("continue_on_error", False))
+            source_kind = "batch_collection"
+            source_inputs = [src]
+            source_display = batch_title or f"{src.name} (batch)"
+        elif has_upload:
             upload_id = str(raw_upload_id).strip()
             if not _UPLOAD_ID_RE.fullmatch(upload_id):
                 raise ValueError("Invalid upload_id")
@@ -769,6 +1136,11 @@ class StudioJobManager:
             else:
                 raise ValueError(f"Source path not found: {src}")
 
+        if raw_source_kind in {"video", "images"} and source_kind != raw_source_kind:
+            raise ValueError(
+                f"Requested source_kind={raw_source_kind!r} does not match detected {source_kind!r}"
+            )
+
         raw_job_id = payload.get("job_id")
         if raw_job_id is not None and str(raw_job_id).strip():
             job_id = _validate_studio_job_id(str(raw_job_id))
@@ -784,22 +1156,8 @@ class StudioJobManager:
         except ValueError as exc:
             raise ValueError(f"Invalid mode {mode_raw!r}; use auto, page, or scroll") from exc
 
-        raw_formats = payload.get("formats")
-        parsed_formats: list[ExportFormat] | None = None
-        if raw_formats is not None:
-            if not isinstance(raw_formats, list) or not raw_formats:
-                raise ValueError("'formats' must be a non-empty list")
-            parsed_formats = []
-            for item in raw_formats:
-                try:
-                    parsed_formats.append(ExportFormat(str(item).strip().lower()))
-                except ValueError as exc:
-                    raise ValueError(f"Invalid export format {item!r}") from exc
-
+        common_opts = self._parse_common_job_options(payload)
         generate_report = bool(payload.get("generate_report", True))
-        lang_raw = str(payload.get("lang") or self._default_lang).strip().lower().split("-", 1)[0]
-        if lang_raw not in SUPPORTED_REPORT_LOCALES:
-            raise ValueError(f"Unsupported report language {lang_raw!r}")
 
         dedup_burst_val = payload.get("dedup_burst")
         dedup_burst = None if dedup_burst_val is None else bool(dedup_burst_val)
@@ -811,38 +1169,10 @@ class StudioJobManager:
             if dewarp not in DEWARP_MODES:
                 raise ValueError(f"Invalid dewarp mode {dewarp!r}")
 
-        enhance_val = payload.get("enhance")
-        enhance: str | None = None
-        if enhance_val is not None and str(enhance_val).strip():
-            enhance = str(enhance_val).strip().lower()
-            if enhance not in {"auto", "on", "off"}:
-                raise ValueError(f"Invalid enhance mode {enhance!r}")
-
-        provider_val = payload.get("provider")
-        provider: str | None = None
-        if provider_val is not None and str(provider_val).strip():
-            provider = str(provider_val).strip().lower()
-            if provider not in PROVIDER_NAMES:
-                raise ValueError(f"Invalid provider {provider!r}")
-
-        base_url = (
-            str(payload["base_url"]).strip()
-            if isinstance(payload.get("base_url"), str) and payload["base_url"].strip()
-            else None
-        )
-        model = (
-            str(payload["model"]).strip()
-            if isinstance(payload.get("model"), str) and payload["model"].strip()
-            else None
-        )
-        api_key = (
-            str(payload["api_key"]).strip()
-            if isinstance(payload.get("api_key"), str) and payload["api_key"].strip()
-            else None
-        )
-
         known_secrets = tuple(
-            _collect_known_secrets(self._base_config.recognition.api_key, api_key or "")
+            _collect_known_secrets(
+                self._base_config.recognition.api_key, common_opts["api_key"] or ""
+            )
         )
         record = StudioJobRecord(
             job_id=job_id,
@@ -856,19 +1186,19 @@ class StudioJobManager:
             logs=deque(maxlen=self._max_logs),
             known_secrets=known_secrets,
             options={
+                "operation": "extract",
                 "mode": requested_mode,
                 "sort_mode": sort_mode,
                 "recursive": recursive,
-                "formats": parsed_formats,
+                "title": batch_title,
+                "subtitles": subtitles_mode,
+                "asr_model": asr_model,
+                "include_toc": include_toc,
+                "continue_on_error": continue_on_error,
                 "generate_report": generate_report,
-                "lang": lang_raw,
                 "dedup_burst": dedup_burst,
                 "dewarp": dewarp,
-                "enhance": enhance,
-                "provider": provider,
-                "base_url": base_url,
-                "model": model,
-                "api_key": api_key,
+                **common_opts,
             },
         )
         record.append_log(f"Queued {source_kind} job {job_id}: {source_display}")
@@ -883,6 +1213,161 @@ class StudioJobManager:
             self._ensure_worker_locked()
             self._cond.notify_all()
         return record
+
+    def revise_job(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Plan or enqueue a revision (``plan_only``, ``apply_patch``, or ``vlm``)."""
+        if not isinstance(payload, dict):
+            raise ValueError("Revision payload must be a JSON object")
+
+        work_dir, studio_out, eff_out = self.resolve_job_dirs(job_id)
+        validated_id = work_dir.name
+
+        with self._lock:
+            existing = self._jobs.get(validated_id)
+            if existing is not None and existing.status in {"queued", "running"}:
+                raise JobBusyError(
+                    f"Job {validated_id!r} is currently {existing.status}"
+                )
+            existing_kind = existing.source_kind if existing is not None else None
+
+        if existing_kind == "batch_collection":
+            raise UnsupportedRevisionTargetError(
+                "Batch collections cannot be revised as a whole; "
+                "revise an individual child job under items/<child_job_id>."
+            )
+        if not work_dir.is_dir():
+            raise RevisionNotFoundError(f"Job {validated_id!r} not found")
+        if (work_dir / "batch_manifest.json").is_file() and not (
+            work_dir / "merged_document.json"
+        ).is_file():
+            raise UnsupportedRevisionTargetError(
+                "Batch collections cannot be revised as a whole; "
+                "revise an individual child job under items/<child_job_id>."
+            )
+        if not (work_dir / "merged_document.json").is_file():
+            raise RevisionNotFoundError(
+                f"No merged_document.json found for job {validated_id!r}"
+            )
+
+        mode = str(payload.get("mode") or "").strip().lower()
+        if mode not in _SUPPORTED_REVISION_MODES:
+            raise ValueError(
+                f"Invalid revision mode {mode!r}; use plan_only, apply_patch, or vlm"
+            )
+
+        if mode == "plan_only":
+            if self.is_stopping:
+                raise RuntimeError("Server is shutting down")
+            pipeline = self._instantiate_pipeline(self._base_config, lambda _msg: None)
+            plan = pipeline.plan_revision(None, job_id=validated_id, work_dir=work_dir)
+            plan_dict = (
+                plan.model_dump(mode="json", by_alias=True)
+                if hasattr(plan, "model_dump")
+                else plan
+            )
+            targets_count = (
+                len(plan.targets)
+                if hasattr(plan, "targets")
+                else len(plan_dict.get("targets", []) if isinstance(plan_dict, dict) else [])
+            )
+            return {
+                "ok": True,
+                "mode": "plan_only",
+                "job_id": validated_id,
+                "targets_count": targets_count,
+                "plan": plan_dict,
+            }
+
+        common_opts = self._parse_common_job_options(payload)
+        target_out = eff_out if eff_out is not None else studio_out
+        patch_path: Path | None = None
+
+        if mode == "apply_patch":
+            raw_patch = payload.get("patch")
+            if not isinstance(raw_patch, dict):
+                raise ValueError("'patch' must be a JSON object")
+            if _has_unsafe_json_keys(raw_patch):
+                raise ValueError("Patch contains unsafe object keys")
+            try:
+                patch_obj = RevisionPatch.model_validate(raw_patch)
+            except ValidationError as exc:
+                msg = exc.errors()[0].get("msg", "validation failed")
+                raise ValueError(f"Invalid revision patch: {msg}") from exc
+            if patch_obj.job_id is not None and patch_obj.job_id != validated_id:
+                raise ValueError(
+                    f"Patch job_id {patch_obj.job_id!r} does not match job {validated_id!r}"
+                )
+            patch_path = (
+                work_dir
+                / f".studio_patch_{int(time.time() * 1000)}_{_next_tmp_seq()}.json"
+            )
+            _atomic_write_json(patch_path, raw_patch)
+
+        known_secrets = tuple(
+            _collect_known_secrets(
+                self._base_config.recognition.api_key, common_opts["api_key"] or ""
+            )
+        )
+        operation = "revise_patch" if mode == "apply_patch" else "revise_vlm"
+        rev_options: dict[str, Any] = {
+            "operation": operation,
+            "patch_path": str(patch_path) if patch_path is not None else None,
+            **common_opts,
+        }
+
+        try:
+            with self._cond:
+                if self._stopping or self._stopped:
+                    raise RuntimeError("Server is shutting down")
+                record = self._jobs.get(validated_id)
+                if record is not None and record.status in {"queued", "running"}:
+                    raise JobBusyError(
+                        f"Job {validated_id!r} is currently {record.status}"
+                    )
+                if record is None:
+                    hist = self._scan_historical_jobs().get(validated_id)
+                    record = StudioJobRecord(
+                        job_id=validated_id,
+                        source_kind=(hist["source_kind"] if hist else "video"),
+                        source_display=(
+                            hist["source_display"] if hist else validated_id
+                        ),
+                        source_inputs=[],
+                        work_dir=work_dir,
+                        output_dir=target_out,
+                        status="queued",
+                        stage="queued",
+                        logs=deque(maxlen=self._max_logs),
+                        known_secrets=known_secrets,
+                        options=rev_options,
+                    )
+                    self._jobs[validated_id] = record
+                else:
+                    record.output_dir = target_out
+                    record.status = "queued"
+                    record.stage = "queued"
+                    record.error = None
+                    record.updated_at = _utc_now_iso()
+                    record.known_secrets = tuple(
+                        dict.fromkeys((*record.known_secrets, *known_secrets))
+                    )
+                    record.options = rev_options
+                record.append_log(f"Queued revision ({mode}) for {validated_id}")
+                self._queue.append(validated_id)
+                self._ensure_worker_locked()
+                self._cond.notify_all()
+        except BaseException:
+            if patch_path is not None:
+                patch_path.unlink(missing_ok=True)
+            raise
+
+        return {
+            "ok": True,
+            "mode": mode,
+            "job_id": record.job_id,
+            "status": record.status,
+            "stage": record.stage,
+        }
 
     def _build_job_config(self, opts: dict[str, Any]) -> AppConfig:
         rec = self._base_config.recognition
@@ -947,10 +1432,96 @@ class StudioJobManager:
 
     def _execute_job(self, record: StudioJobRecord) -> None:
         opts = record.options
+        operation = str(opts.get("operation") or "extract")
         job_config = self._build_job_config(opts)
         record.append_log("Starting pipeline execution")
         pipeline = self._instantiate_pipeline(job_config, record.append_log)
         record.output_dir.mkdir(parents=True, exist_ok=True)
+
+        if operation == "revise_patch":
+            patch_path = Path(str(opts["patch_path"]))
+            with self._lock:
+                record.stage = "revise"
+                record.updated_at = _utc_now_iso()
+            record.append_log("Applying revision patch and re-exporting")
+            try:
+                rev_kwargs: dict[str, Any] = {
+                    "job_id": record.job_id,
+                    "work_dir": record.work_dir,
+                    "output_dir": record.output_dir,
+                    "run_export": True,
+                    "generate_report": True,
+                    "report_locale": opts.get("lang", self._default_lang),
+                }
+                review_file = default_review_path(record.work_dir)
+                if review_file.is_file():
+                    rev_kwargs["review_path"] = review_file
+                if opts.get("formats") is not None:
+                    rev_kwargs["export_options"] = job_config.export
+                if opts.get("enhance") is not None and _accepts_keyword(
+                    pipeline.apply_revision_patch, "photo_enhance"
+                ):
+                    rev_kwargs["photo_enhance"] = opts["enhance"]
+                pipeline.apply_revision_patch(patch_path, **rev_kwargs)
+            finally:
+                try:
+                    patch_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return
+
+        if operation == "revise_vlm":
+            with self._lock:
+                record.stage = "revise"
+                record.updated_at = _utc_now_iso()
+            record.append_log("Running VLM revision and re-exporting")
+            vlm_kwargs: dict[str, Any] = {
+                "job_id": record.job_id,
+                "work_dir": record.work_dir,
+                "output_dir": record.output_dir,
+                "run_export": True,
+                "generate_report": True,
+                "report_locale": opts.get("lang", self._default_lang),
+            }
+            if opts.get("formats") is not None:
+                vlm_kwargs["export_options"] = job_config.export
+            if opts.get("enhance") is not None and _accepts_keyword(
+                pipeline.revise_with_vlm, "photo_enhance"
+            ):
+                vlm_kwargs["photo_enhance"] = opts["enhance"]
+            pipeline.revise_with_vlm(None, **vlm_kwargs)
+            return
+
+        if record.source_kind == "batch_collection":
+            batch_kwargs: dict[str, Any] = {
+                "collection_id": record.job_id,
+                "title": opts.get("title"),
+                "recursive": opts.get("recursive", False),
+                "mode": opts["mode"],
+                "sort_mode": opts["sort_mode"],
+                "work_dir": record.work_dir,
+                "output_dir": record.output_dir,
+                "subtitles": opts.get("subtitles", "off"),
+                "asr_model": opts.get("asr_model"),
+                "include_toc": opts.get("include_toc", True),
+                "generate_report": opts.get("generate_report", True),
+                "report_locale": opts.get("lang", self._default_lang),
+                "continue_on_error": opts.get("continue_on_error", False),
+            }
+            if opts.get("enhance") is not None and _accepts_keyword(
+                pipeline.batch_extract, "photo_enhance"
+            ):
+                batch_kwargs["photo_enhance"] = opts["enhance"]
+            if opts.get("dedup_burst") is not None and _accepts_keyword(
+                pipeline.batch_extract, "dedup_burst"
+            ):
+                batch_kwargs["dedup_burst"] = opts["dedup_burst"]
+            if opts.get("dewarp") is not None and _accepts_keyword(
+                pipeline.batch_extract, "dewarp"
+            ):
+                batch_kwargs["dewarp"] = opts["dewarp"]
+            pipeline.batch_extract(record.source_inputs[0], **batch_kwargs)
+            return
 
         if record.source_kind == "video":
             extract_kwargs: dict[str, Any] = {
@@ -1040,6 +1611,22 @@ class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+class _IPv6ThreadingHTTPServer(_LoopbackThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _add_allowed_host(allowed: set[str], raw_entry: str, port: int) -> None:
+    cleaned = raw_entry.strip().lower()
+    if not cleaned:
+        return
+    allowed.add(cleaned)
+    has_explicit_port = (
+        ("]:" in cleaned) if cleaned.startswith("[") else (":" in cleaned)
+    )
+    if not has_explicit_port:
+        allowed.add(f"{cleaned}:{port}")
+
+
 class WebStudioServer:
     """Zero-dependency loopback HTTP server for the Video-Scribe Web Studio."""
 
@@ -1049,12 +1636,16 @@ class WebStudioServer:
         config: AppConfig | None = None,
         work_root: Path | str = Path("work"),
         output_root: Path | str = Path("output"),
+        host: str = "127.0.0.1",
         port: int = 0,
         token: str | None = None,
         lang: str = "zh",
         pipeline_factory: Callable[..., Any] | None = None,
         template_path: Path | None = None,
+        extra_allowed_hosts: Sequence[str] = (),
     ) -> None:
+        if not isinstance(host, str):
+            raise ValueError(f"host must be a string; got {host!r}")
         if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
             raise ValueError(f"port must be an integer between 0 and 65535; got {port!r}")
         if token is not None and (not isinstance(token, str) or not token.strip()):
@@ -1063,6 +1654,7 @@ class WebStudioServer:
         if norm_lang not in SUPPORTED_REPORT_LOCALES:
             raise ValueError(f"Unsupported studio language {lang!r}")
 
+        self._bind_host = host.strip()
         self._config = config if config is not None else AppConfig()
         self._lang = norm_lang
         self._token = token if token is not None else secrets.token_urlsafe(32)
@@ -1085,7 +1677,12 @@ class WebStudioServer:
         self._stopped_by_client = False
 
         handler_cls = self._build_handler_class()
-        self._httpd = _LoopbackThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+        server_cls = (
+            _IPv6ThreadingHTTPServer
+            if ":" in self._bind_host
+            else _LoopbackThreadingHTTPServer
+        )
+        self._httpd = server_cls((self._bind_host, port), handler_cls)
         self._port = int(self._httpd.server_address[1])
         allowed = {
             f"127.0.0.1:{self._port}",
@@ -1094,6 +1691,22 @@ class WebStudioServer:
         }
         if self._port == 80:
             allowed.update({"127.0.0.1", "localhost", "[::1]"})
+
+        if self._bind_host not in _WILDCARD_HOSTS:
+            norm_bind = self._bind_host.lower()
+            if ":" in norm_bind and not norm_bind.startswith("["):
+                norm_bind = f"[{norm_bind}]"
+            allowed.add(f"{norm_bind}:{self._port}")
+            if self._port == 80:
+                allowed.add(norm_bind)
+
+        for entry in extra_allowed_hosts:
+            if isinstance(entry, str):
+                _add_allowed_host(allowed, entry, self._port)
+        env_hosts = os.environ.get("VIDEO_SCRIBE_UI_ALLOWED_HOSTS", "")
+        for entry in env_hosts.split(","):
+            _add_allowed_host(allowed, entry, self._port)
+
         self._allowed_hosts = frozenset(allowed)
 
     @property
@@ -1102,7 +1715,12 @@ class WebStudioServer:
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self._port}/"
+        display_host = (
+            "127.0.0.1" if self._bind_host in _WILDCARD_HOSTS else self._bind_host
+        )
+        if ":" in display_host and not display_host.startswith("["):
+            display_host = f"[{display_host}]"
+        return f"http://{display_host}:{self._port}/"
 
     @property
     def token(self) -> str:
@@ -1481,9 +2099,14 @@ class WebStudioServer:
                     return None
                 return content_length
 
-            def _read_json_body(self, *, allow_empty: bool = False) -> dict[str, Any] | None:
+            def _read_json_body(
+                self,
+                *,
+                allow_empty: bool = False,
+                max_bytes: int = MAX_JSON_BODY_BYTES,
+            ) -> dict[str, Any] | None:
                 content_length = self._validate_content_length(
-                    max_bytes=MAX_JSON_BODY_BYTES,
+                    max_bytes=max_bytes,
                     require_header=not allow_empty,
                 )
                 if content_length is None:
@@ -1633,6 +2256,60 @@ class WebStudioServer:
                     },
                 )
 
+            def _handle_save_review(self, job_id: str) -> None:
+                body = self._read_json_body(
+                    allow_empty=False, max_bytes=MAX_REVIEW_BYTES
+                )
+                if body is None:
+                    return
+                try:
+                    result = owner._job_manager.save_review_payload(job_id, body)
+                except PipelineError:
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "invalid_job_id"},
+                    )
+                    return
+                except FileNotFoundError:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": "job_not_found"},
+                    )
+                    return
+                except ValueError as exc:
+                    msg = str(exc)
+                    if msg == "unsafe_review_keys":
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "unsafe_review_keys"},
+                        )
+                    elif msg == "job_id_mismatch":
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "job_id_mismatch"},
+                        )
+                    elif msg.startswith("invalid_review_schema:"):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {
+                                "error": "invalid_review_schema",
+                                "detail": msg.split(":", 1)[1],
+                            },
+                        )
+                    else:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "invalid_review_payload", "detail": msg},
+                        )
+                    return
+                except OSError as exc:
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"error": f"write_failed: {exc}"},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, result)
+
             def _handle_get_or_head(self, *, head_only: bool) -> None:
                 if not self._check_host(head_only=head_only):
                     return
@@ -1703,6 +2380,39 @@ class WebStudioServer:
                             )
                             return
 
+                        if "/" in tail:
+                            job_part, _, sub_part = tail.partition("/")
+                            if job_part and sub_part in {"review", "report-status"}:
+                                job_id = unquote(job_part)
+                                try:
+                                    payload = (
+                                        owner._job_manager.read_review_payload(job_id)
+                                        if sub_part == "review"
+                                        else owner._job_manager.read_report_status_payload(
+                                            job_id
+                                        )
+                                    )
+                                except PipelineError:
+                                    self._send_json(
+                                        HTTPStatus.FORBIDDEN,
+                                        {"error": "invalid_job_id"},
+                                        head_only=head_only,
+                                    )
+                                    return
+                                except FileNotFoundError:
+                                    self._send_json(
+                                        HTTPStatus.NOT_FOUND,
+                                        {"error": "job_not_found"},
+                                        head_only=head_only,
+                                    )
+                                    return
+                                self._send_json(
+                                    HTTPStatus.OK,
+                                    payload,
+                                    head_only=head_only,
+                                )
+                                return
+
                         if "/" not in tail and tail:
                             job_id = unquote(tail)
                             try:
@@ -1772,8 +2482,9 @@ class WebStudioServer:
                             head_only=head_only,
                         )
                         return
+                    decoded_job = unquote(job_part)
                     status, asset_path = owner._job_manager.resolve_report_asset(
-                        unquote(job_part), rel_part
+                        decoded_job, rel_part
                     )
                     if status != HTTPStatus.OK or asset_path is None:
                         self._send_json(
@@ -1788,6 +2499,45 @@ class WebStudioServer:
                             head_only=head_only,
                         )
                         return
+                    if rel_part == "inspection_report.html":
+                        try:
+                            work_dir, _so, _eo = owner._job_manager.resolve_job_dirs(
+                                decoded_job
+                            )
+                        except PipelineError:
+                            work_dir = None
+                        if work_dir is not None and work_dir.is_dir():
+                            try:
+                                mtime_ns = asset_path.stat().st_mtime_ns
+                                html_text = asset_path.read_text(encoding="utf-8")
+                            except OSError:
+                                self._send_json(
+                                    HTTPStatus.NOT_FOUND,
+                                    {"error": "not_found"},
+                                    head_only=head_only,
+                                )
+                                return
+                            validated_id = work_dir.name
+                            encoded_job = quote(validated_id, safe="")
+                            live_config = {
+                                "job_id": validated_id,
+                                "token": owner._token,
+                                "poll_ms": DEFAULT_POLL_MS,
+                                "report_mtime_ns": mtime_ns,
+                                "review_url": f"/api/jobs/{encoded_job}/review",
+                                "status_url": f"/api/jobs/{encoded_job}/report-status",
+                                "shutdown_url": "",
+                            }
+                            data = _inject_live_config(html_text, live_config).encode(
+                                "utf-8"
+                            )
+                            self._send_bytes(
+                                HTTPStatus.OK,
+                                data,
+                                content_type="text/html; charset=utf-8",
+                                head_only=head_only,
+                            )
+                            return
                     try:
                         data = asset_path.read_bytes()
                     except OSError:
@@ -1897,6 +2647,88 @@ class WebStudioServer:
                     )
                     return
 
+                if raw_path.startswith("/api/jobs/"):
+                    tail = raw_path[len("/api/jobs/") :]
+                    if "/" in tail:
+                        job_part, _, sub_part = tail.partition("/")
+                        if job_part and sub_part == "review":
+                            self._handle_save_review(unquote(job_part))
+                            return
+                        if job_part and sub_part == "revise":
+                            if owner._job_manager.is_stopping:
+                                cl = self._validate_content_length(
+                                    max_bytes=MAX_REVIEW_BYTES, require_header=False
+                                )
+                                if cl is None:
+                                    return
+                                self._send_json(
+                                    HTTPStatus.SERVICE_UNAVAILABLE,
+                                    {"error": "server_shutting_down"},
+                                    close=True,
+                                )
+                                return
+                            job_id = unquote(job_part)
+                            try:
+                                _validate_studio_job_id(job_id)
+                            except PipelineError:
+                                self._send_json(
+                                    HTTPStatus.FORBIDDEN,
+                                    {"error": "invalid_job_id"},
+                                    close=True,
+                                )
+                                return
+                            body = self._read_json_body(
+                                allow_empty=True, max_bytes=MAX_REVIEW_BYTES
+                            )
+                            if body is None:
+                                return
+                            try:
+                                result = owner._job_manager.revise_job(job_id, body)
+                            except JobBusyError as exc:
+                                self._send_json(
+                                    HTTPStatus.CONFLICT,
+                                    {"error": "job_busy", "detail": str(exc)},
+                                )
+                                return
+                            except UnsupportedRevisionTargetError as exc:
+                                self._send_json(
+                                    HTTPStatus.BAD_REQUEST,
+                                    {
+                                        "error": "batch_collection_revision_unsupported",
+                                        "detail": str(exc),
+                                    },
+                                )
+                                return
+                            except RevisionNotFoundError as exc:
+                                self._send_json(
+                                    HTTPStatus.NOT_FOUND,
+                                    {"error": "job_not_found", "detail": str(exc)},
+                                )
+                                return
+                            except RuntimeError:
+                                self._send_json(
+                                    HTTPStatus.SERVICE_UNAVAILABLE,
+                                    {"error": "server_shutting_down"},
+                                    close=True,
+                                )
+                                return
+                            except (ValueError, PipelineError, RevisionError) as exc:
+                                self._send_json(
+                                    HTTPStatus.BAD_REQUEST,
+                                    {
+                                        "error": "invalid_revision_request",
+                                        "detail": str(exc),
+                                    },
+                                )
+                                return
+                            status_code = (
+                                HTTPStatus.OK
+                                if result.get("mode") == "plan_only"
+                                else HTTPStatus.ACCEPTED
+                            )
+                            self._send_json(status_code, result)
+                            return
+
                 if raw_path == "/api/shutdown":
                     cl = self._validate_content_length(
                         max_bytes=4096, require_header=False
@@ -1920,6 +2752,25 @@ class WebStudioServer:
                     close=True,
                 )
 
+            def do_PUT(self) -> None:
+                if not self._check_host():
+                    return
+                raw_path = urlsplit(self.path).path
+                if raw_path.startswith("/api/jobs/"):
+                    tail = raw_path[len("/api/jobs/") :]
+                    if "/" in tail:
+                        job_part, _, sub_part = tail.partition("/")
+                        if job_part and sub_part == "review":
+                            if not self._check_token():
+                                return
+                            self._handle_save_review(unquote(job_part))
+                            return
+                self._send_json(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    {"error": "method_not_allowed"},
+                    close=True,
+                )
+
             def _reject_method(self) -> None:
                 if not self._check_host():
                     return
@@ -1929,7 +2780,6 @@ class WebStudioServer:
                     close=True,
                 )
 
-            do_PUT = _reject_method
             do_DELETE = _reject_method
             do_PATCH = _reject_method
             do_OPTIONS = _reject_method

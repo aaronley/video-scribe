@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：Phase 11（零命令行轻量 Web Studio `video-scribe ui`、iPhone `.heic` 懒加载与 4K 分块 FFmpeg 批量抓帧、纯离线 OCR/版面 Sidecar `--provider sidecar`）已全部推进落地。
+> 最近更新：Phase 12（内置零依赖 MCP Server `video-scribe mcp`、开箱即用 Docker 全栈镜像、Web Studio v2 批量合集与审阅回修闭环、CI/Release Node 24 动作升级）已全部推进落地。
 
 ---
 
@@ -28,12 +28,13 @@
 - **Phase 9（已完成）**：复杂文档跨页算法、静态校验与扩展基准（[10-complex-document-contract.md](architecture/10-complex-document-contract.md)）— 跨页长表列规范化与重复表头保守模糊去重（支持批内与跨批无缝合并且保留同表 `EXACT_DEDUP`、`输入/输出` 与 `Step 1/Step 2` 语义防误并）、确定性单遍静态 LaTeX 语法校验器（`stitching/validators.py`，精确控制符号分词与非消费参数前瞻，异常自动写告警并在抽检报告高亮 `latex_syntax` + `.math-err`）、双栏/章节编号倒序与断句插队阅读序检测（支持 H1 附录重置与 `reading_order` 风险标签）、以及新增 `photo_sequence_moire` 与 `complex_doc_multipage` 合成对抗基准场景。
 - **Phase 10（已完成）**：多视频 / 多照片集合集批量处理与字幕/ASR 脚注对齐（[11-batch-collection-contract.md](architecture/11-batch-collection-contract.md)）— 新增 `video-scribe batch-extract <dir>` 混合目录自然排序发现（防递归自摄入、位置无关 `child_job_id` 抗插章重排）、`batch_manifest.json` 队列原子断点续传（零重复 VLM/FFmpeg/ASR 调用、`--continue-on-error` 单项容错）、无冲突跨来源合并（`s001_` 命名空间、图资产防覆写重映射、跨章脚注偏移、Markdown/Word 统一无重复目录、`collection_provenance.json` 全局溯源与统一离线抽检报告）、以及 `.srt`/`.vtt`/Whisper JSON 字幕解析与可选 OpenAI-Compatible 音轨 ASR 缓存对齐为讲师补充脚注。
 - **Phase 11（已完成）**：零命令行轻量 Web Studio、HEIC 与 4K 批量抓帧、纯离线 Sidecar 适配器（[12-phase11-evolution-contract.md](architecture/12-phase11-evolution-contract.md)）— 新增零外部依赖回环 Web UI（`video-scribe ui`，支持拖拽流式上传/本地路径选择、实时进度日志、Markdown 预览、请求头令牌下载与直达离线抽检报告）、完善 `video-scribe[heic]` 可选懒加载与 O(1) 内存分块 FFmpeg `select` 批量抓帧加速（全异常安全逐帧回退）、以及独立进程离线 OCR/版面 Sidecar 适配器（`--provider sidecar`、`config/local_sidecar.yaml`，原生 IR / MinerU / PaddleOCR-VL 三格式归一化与 `check-vlm` 探针）。
+- **Phase 12（已完成）**：MCP Server、Docker 全栈镜像、Web Studio v2 闭环与 CI 现代升级（[13-phase12-mcp-docker-studio-contract.md](architecture/13-phase12-mcp-docker-studio-contract.md)）— 新增零外部依赖内置 MCP Server（`video-scribe mcp`，JSON-RPC 2.0 双帧 stdio + 8 个核心工具 + `--allowed-root` 沙箱与 `stdout` 零污染）、开箱即用 `Dockerfile` / `docker-compose.yml`（预装 FFmpeg/Pandoc/Chromium/Noto CJK 字体与容器沙箱自动适配）、Web Studio v2（补齐 `batch_collection` 批量合集提交、`inspection_report.html` 内存注入实时写回 `review.json` 与一键 `plan_only`/`apply_patch`/`vlm` 回修闭环）、以及 GitHub Actions CI/Release 升级至原生 Node 24 精确版本标签。
 
 ---
 
 ## 下一阶段排期（Planned Roadmap）
 
-> 原定 Phase 1–11 核心里程碑与 P2 三大演进方向已全部完成，后续演进按社区真实使用反馈按需排期。
+> 原定 Phase 1–12 核心里程碑已全部完成，后续演进按社区真实使用反馈按需排期。
 
 ---
 

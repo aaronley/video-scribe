@@ -102,7 +102,8 @@ Full flags: `uv run video-scribe <command> --help`.
 
 | Scenario | Key command / flag | Notes |
 | :--- | :--- | :--- |
-| Zero-CLI Web Studio | `video-scribe ui` | Loopback `127.0.0.1` UI for drag-drop uploads, live logs, Word downloads, and report viewing |
+| Zero-CLI Web Studio | `video-scribe ui` (or `docker compose up`) | Loopback UI for drag-drop, batch folders, live review sync, one-click revise, and Word download |
+| Built-in MCP Server | `video-scribe mcp --allowed-root /path` | Zero-dependency JSON-RPC 2.0 stdio server exposing 8 tools to Claude Desktop / Cursor / agents |
 | Local GPU VLM / OCR Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar` (MinerU & PaddleOCR-VL); loopback needs no API key |
 | Two-stage offline (video) | `scan demo.mp4 --job-id id` → `import-batches <dir> id` | Decouples frame scanning from external VLM / agent recognition |
 | Screen-photo tuning | `--enhance auto\|on\|off`, `--dewarp auto\|on\|off`, `--dedup-burst` | Only affects derived figures and photo pages that pass safety gates |
@@ -136,6 +137,7 @@ uv run pytest tests/unit tests/adversarial tests/integration
   - Complex tables and equation validation: [docs/architecture/10-complex-document-contract.md](docs/architecture/10-complex-document-contract.md)
   - Multi-source batching and subtitles: [docs/architecture/11-batch-collection-contract.md](docs/architecture/11-batch-collection-contract.md)
   - Web Studio, HEIC/4K batch capture, and OCR sidecar: [docs/architecture/12-phase11-evolution-contract.md](docs/architecture/12-phase11-evolution-contract.md)
+  - MCP server, Docker stack, and Web Studio v2 revision loop: [docs/architecture/13-phase12-mcp-docker-studio-contract.md](docs/architecture/13-phase12-mcp-docker-studio-contract.md)
 - **Contributing and operations**:
   - Contributor guide: [CONTRIBUTING.md](CONTRIBUTING.md)
   - Security policy: [SECURITY.md](SECURITY.md)

@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -589,6 +590,18 @@ def _failure(
     }
 
 
+def _should_disable_browser_sandbox() -> bool:
+    """Return True when headless Chromium needs --no-sandbox (Linux containers or opt-in)."""
+    raw = os.environ.get("VIDEO_SCRIBE_BROWSER_NO_SANDBOX", "").strip().lower()
+    if raw in {"1", "true", "yes"}:
+        return True
+    if raw in {"0", "false", "no"}:
+        return False
+    return sys.platform.startswith("linux") and (
+        Path("/.dockerenv").exists() or bool(os.environ.get("container"))
+    )
+
+
 def render_mermaid_batch(
     items: Sequence[MermaidRenderItem],
     *,
@@ -646,8 +659,10 @@ def render_mermaid_batch(
                 f"--user-data-dir={profile}",
                 f"--virtual-time-budget={budget_ms}",
                 "--dump-dom",
-                harness_path.as_uri(),
             ]
+            if _should_disable_browser_sandbox():
+                command.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+            command.append(harness_path.as_uri())
             completed = subprocess.run(
                 command,
                 shell=False,
