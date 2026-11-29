@@ -175,6 +175,24 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .rail-collapse-row { display: none; justify-content: flex-end; margin-bottom: 8px; }
 .studio[data-stage="frame_picker"] .rail-collapse-row { display: flex; }
 
+.quit-hint {
+  font-size: 0.78rem; font-weight: 600; color: var(--warn-fg);
+  background: var(--warn-bg); border: 1px solid var(--warn-line);
+  padding: 4px 10px; border-radius: 999px; white-space: nowrap;
+}
+.quit-hint.is-stopped {
+  color: var(--ok-fg); background: var(--ok-bg); border-color: var(--ok-line);
+}
+.btn-quit {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 36px; padding: 0 13px; border-radius: var(--radius-s);
+  border: 1.5px solid var(--err-line); background: var(--err-bg); color: var(--err-fg);
+  font-weight: 700; font-size: 0.86rem; cursor: pointer; white-space: nowrap;
+  transition: background 0.14s, border-color 0.14s, filter 0.14s;
+}
+.btn-quit:hover:not(:disabled) { border-color: var(--rose); filter: brightness(0.97); }
+.btn-quit:disabled { opacity: 0.55; cursor: not-allowed; }
+
 .workspace {
   min-width: 0; position: relative;
   background: var(--paper); border: 1px solid var(--line);
@@ -713,6 +731,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   <symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a6 6 0 0 1-12 0V8h12z"/></symbol>
   <symbol id="i-doc" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></symbol>
   <symbol id="i-arrow-r" viewBox="0 0 24 24"><path d="M5 12h14M13 5l7 7-7 7"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10M18.36 6.64a9 9 0 1 1-12.73 0"/></symbol>
 </svg>
 <a class="skip-link" href="#main" data-i18n="a11y.skip"></a>
 
@@ -738,12 +757,16 @@ button, input, select, textarea { font: inherit; color: inherit; }
         <svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>
         <span data-i18n="hdr.settings"></span>
       </button>
-      <div class="menu">
+      <span id="quitHint" class="quit-hint hide-narrow" data-i18n="hdr.quit.hint"></span>
+      <button type="button" id="stopServerBtn" class="btn-quit" data-action="quit" data-i18n-attr="title:hdr.quit.tip">
+        <svg class="ic" aria-hidden="true"><use href="#i-power"/></svg>
+        <span data-i18n="hdr.quit"></span>
+      </button>
+      <div class="menu show-narrow">
         <button type="button" class="ghost icon" id="moreBtn" data-action="toggle-more" aria-haspopup="menu" aria-expanded="false" aria-controls="moreMenu" aria-label="More">⋯</button>
         <ul id="moreMenu" class="menu-list" role="menu" hidden>
-          <li role="none" class="show-narrow"><button type="button" role="menuitem" data-action="toggle-lang">中 | EN</button></li>
-          <li role="none" class="show-narrow"><button type="button" role="menuitem" data-action="toggle-theme" data-i18n="hdr.theme.dark"></button></li>
-          <li role="none"><button type="button" id="stopServerBtn" class="danger" role="menuitem" data-action="quit" data-i18n="hdr.quit"></button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="toggle-lang">中 | EN</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="toggle-theme" data-i18n="hdr.theme.dark"></button></li>
         </ul>
       </div>
     </nav>
@@ -1406,8 +1429,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
       "hdr.theme.light": "切换到浅色",
       "hdr.theme.dark": "切换到深色",
       "hdr.quit": "关闭 Studio",
+      "hdr.quit.hint": "用完请先点「关闭 Studio」再关网页",
+      "hdr.quit.tip": "用完请务必先点击这里安全停止本地服务，再关闭浏览器标签页",
+      "hdr.quit.stoppedHint": "已安全停止 · 现在可放心关闭网页",
       "hdr.quit.confirm": "还有任务在进行，关闭后可下次接着做。确定关闭吗？",
-      "hdr.quit.done": "Studio 已关闭，可以关掉这个页面了。",
+      "hdr.quit.done": "Studio 本地服务已安全关闭，现在可以放心关闭这个浏览器页面了。",
       "a11y.skip": "跳到主要内容",
 
       "s1.title": "放进素材",
@@ -1712,8 +1738,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
       "hdr.theme.light": "Switch to light",
       "hdr.theme.dark": "Switch to dark",
       "hdr.quit": "Close Studio",
+      "hdr.quit.hint": "Click Close Studio before closing tab",
+      "hdr.quit.tip": "Always click here to stop the local server cleanly before closing this browser tab",
+      "hdr.quit.stoppedHint": "Stopped safely · You can close this tab",
       "hdr.quit.confirm": "A job is still running. You can resume it next time. Close anyway?",
-      "hdr.quit.done": "Studio has stopped. You can close this tab.",
+      "hdr.quit.done": "Studio server has stopped safely. You can close this browser tab now.",
       "a11y.skip": "Skip to main content",
 
       "s1.title": "Add your material",
@@ -4004,11 +4033,22 @@ button, input, select, textarea { font: inherit; color: inherit; }
     stopPolling();
     try { await api("POST", "/api/shutdown", ""); } catch (e) {}
     state.stopped = true;
-    showGlobalAlert("warn", t("hdr.quit.done"));
+    showGlobalAlert("ok", t("hdr.quit.done"));
+    var qh = $("quitHint");
+    if (qh) {
+      qh.textContent = t("hdr.quit.stoppedHint");
+      qh.classList.add("is-stopped");
+    }
     $("stopServerBtn").disabled = true;
     $("ctaScan").setAttribute("aria-disabled", "true");
     $("ctaDirect").setAttribute("aria-disabled", "true");
   }
+
+  window.addEventListener("beforeunload", function (ev) {
+    if (state.stopped) return;
+    ev.preventDefault();
+    ev.returnValue = "";
+  });
 
   /* ── Delegated Actions & Keyboard Map ───────────────────────────────── */
   var ACTIONS = {
