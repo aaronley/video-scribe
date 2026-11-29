@@ -1488,3 +1488,34 @@ def test_phase13_p1_wiring_paths_controls_and_failed_artifacts(tmp_path: Path) -
     ).read_text(encoding="utf-8")
     assert "state.skipSet[frame.id]" in studio_src
     assert "setFrameKeep(idx, Boolean(state.skipSet[f.id]))" not in studio_src
+    # Dragged/selected files must satisfy hasComposeMaterial() before lazy upload runs
+    assert "if (state.files.length) return true;" in studio_src
+    assert "if (state.uploadId && state.files.length) return true;" not in studio_src
+    # Explicit color-scheme prevents dark-OS unchecked checkboxes in light theme
+    assert "color-scheme: light;" in studio_src
+
+    # Cloud presets must cover major Chinese & global vision providers with official URLs
+    from video_scribe.web.settings_store import PRESETS_BY_ID, STUDIO_PRESETS
+
+    cloud_ids = {p["id"] for p in STUDIO_PRESETS if p["group"] == "cloud"}
+    assert {
+        "qwen",
+        "zhipu",
+        "volcengine",
+        "siliconflow",
+        "moonshot",
+        "stepfun",
+        "hunyuan",
+        "gemini",
+        "openai",
+        "openrouter",
+        "xai",
+        "groq",
+        "together",
+        "deepseek",
+        "custom",
+    }.issubset(cloud_ids)
+    for pid in ("qwen", "zhipu", "volcengine", "siliconflow", "gemini", "openai", "openrouter"):
+        assert PRESETS_BY_ID[pid]["base_url"].startswith("https://")
+        assert PRESETS_BY_ID[pid]["models"]
+        assert PRESETS_BY_ID[pid].get("key_url", "").startswith("https://")

@@ -24,6 +24,7 @@
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f3efe7;
   --paper: #fdfbf7;
   --panel: #f7f4ec;
@@ -60,6 +61,7 @@
   --focus: 0 0 0 2px var(--paper), 0 0 0 4px var(--primary);
 }
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #141311;
   --paper: #1c1a17;
   --panel: #181714;
@@ -2405,7 +2407,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
     if (state.mode === "batch") {
       return Boolean(($("batchPathInput").value || "").trim());
     }
-    if (state.uploadId && state.files.length) return true;
+    if (state.files.length) return true;
     if (($("pathInput").value || "").trim()) return true;
     return false;
   }
@@ -3517,8 +3519,19 @@ button, input, select, textarea { font: inherit; color: inherit; }
     state.aiGroup = vlm.group || "cloud";
     setAiGroup(state.aiGroup);
     if (vlm.preset) $("aiPreset").value = vlm.preset;
-    $("aiBase").value = vlm.base_url || "";
-    $("aiModel").value = vlm.model || "";
+    var activePreset = state.presetMap[$("aiPreset").value];
+    if (activePreset) {
+      var dl = $("aiModelList");
+      clearNode(dl);
+      var models = Array.isArray(activePreset.models) ? activePreset.models : [];
+      for (var i = 0; i < models.length; i += 1) {
+        var opt = document.createElement("option");
+        opt.value = models[i];
+        dl.appendChild(opt);
+      }
+    }
+    $("aiBase").value = vlm.base_url || (activePreset ? activePreset.base_url || "" : "");
+    $("aiModel").value = vlm.model || (activePreset && activePreset.models && activePreset.models[0] ? activePreset.models[0] : "");
     $("aiKey").value = "";
     state.clearKeyPending = false;
     state.aiDirty = false;
