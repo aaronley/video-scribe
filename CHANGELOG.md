@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+First official PyPI release, adding the zero-CLI loopback Web Studio, HEIC / 4K batch capture acceleration, and pure-offline OCR/layout Sidecar support.
+
+### Added
+
+- **Zero-CLI Lightweight Web Studio (`video-scribe ui`)**: zero-dependency loopback `127.0.0.1` web UI with bilingual (`zh` / `en`) live toggle, light/dark theme, O(1) streaming drag-and-drop uploads (CJK percent-encoded filenames + duplicate disambiguation), local path mode, live progress logs, Markdown preview, header-authenticated `Blob` artifact downloads, direct `inspection_report.html` viewing, and graceful browser shutdown.
+- **iPhone `.heic` / `.heif` Optional Extra & 4K Batched FFmpeg Capture**: optional `video-scribe[heic]` (`pillow-heif>=0.18`) lazy opener with thread-safe module-identity caching, plus chunked VFR FFmpeg `select` batch full-resolution frame capture (`capture_full_res_frames_batch`) with atomic replacement and automatic lossless per-frame fallback.
+- **Pure-Offline OCR / Layout Sidecar Adapter (`--provider sidecar`)**: zero-CUDA/PyTorch HTTP sidecar client (`config/local_sidecar.yaml`) normalizing native IR, MinerU (`lxml.html` `colspan`/`rowspan` table parsing), and PaddleOCR-VL responses with encoded-frame `bbox_unit` alignment, `OPENAI_API_KEY` isolation, and `check-vlm --provider sidecar` health probe.
+- **PyPI Trusted Publishing & Walkthrough Showcase**: OIDC `.github/workflows/release.yml` workflow for automated PyPI + GitHub Releases, plus a 32-second synthetic end-to-end walkthrough GIF in both READMEs.
+
+### Fixed
+
+- Added `pythonpath = ["."]` to `[tool.pytest.ini_options]` so bare `uv run pytest` collects test fixtures reliably on clean Linux and Windows runners.
+- Stripped Rich ANSI escape sequences in CLI `--help` assertions and aligned Linux CI headless Chrome flags (`--no-sandbox`) for Ubuntu 24.04 AppArmor compatibility.
+- Eliminated a module import-order cycle between `video_scribe.recognition` and `video_scribe.ingest.subtitles`.
+
 ## [0.1.0] - 2026-11-29
 
 Initial public open-source release.
@@ -44,5 +61,6 @@ Initial public open-source release.
 - Sidecar subtitle (`.srt` / `.vtt` / Whisper JSON) and cached ASR lecturer footnotes.
 - Zero-API synthetic `video-scribe benchmark` regression suite.
 
-[Unreleased]: https://github.com/aaronley/video-scribe/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/aaronley/video-scribe/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/aaronley/video-scribe/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/aaronley/video-scribe/releases/tag/v0.1.0
