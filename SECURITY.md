@@ -10,7 +10,7 @@
 
 Please report security issues **privately** through GitHub Security Advisories:
 
-<https://github.com/945882813/video-scribe/security/advisories/new>
+<https://github.com/aaronley/video-scribe/security/advisories/new>
 
 Do not open a public issue, discussion, or pull request for a suspected vulnerability. Please include the affected version, a description of the impact, and reproduction steps or a proof of concept where possible. You will receive an acknowledgement and updates through the advisory thread.
 

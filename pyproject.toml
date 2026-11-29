@@ -65,10 +65,10 @@ dev = [
 video-scribe = "video_scribe.cli:app"
 
 [project.urls]
-Homepage = "https://github.com/945882813/video-scribe"
-Repository = "https://github.com/945882813/video-scribe"
-Issues = "https://github.com/945882813/video-scribe/issues"
-Changelog = "https://github.com/945882813/video-scribe/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/aaronley/video-scribe"
+Repository = "https://github.com/aaronley/video-scribe"
+Issues = "https://github.com/aaronley/video-scribe/issues"
+Changelog = "https://github.com/aaronley/video-scribe/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/video_scribe"]

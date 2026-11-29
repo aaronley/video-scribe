@@ -2,7 +2,7 @@
 
 > **从任意时长录屏与文档拍照中提取高保真结构化文档**
 
-[![CI](https://github.com/945882813/video-scribe/actions/workflows/ci.yml/badge.svg)](https://github.com/945882813/video-scribe/actions/workflows/ci.yml)
+[![CI](https://github.com/aaronley/video-scribe/actions/workflows/ci.yml/badge.svg)](https://github.com/aaronley/video-scribe/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](#安装与环境准备)
 
@@ -135,4 +135,4 @@ uv run pytest tests/unit tests/adversarial tests/integration
 
 ## 许可证与作者
 
-基于 [Apache-2.0 许可证](LICENSE) 发布 —— 由 **Aaron**（[github.com/945882813](https://github.com/945882813)）创建并维护。
+基于 [Apache-2.0 许可证](LICENSE) 发布 —— 由 **Aaron**（[github.com/aaronley](https://github.com/aaronley)）创建并维护。

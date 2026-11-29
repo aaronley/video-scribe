@@ -2,7 +2,7 @@
 
 > **High-Fidelity Structured Document Extraction from Arbitrary-Duration Screen Recordings & Document Photos**
 
-[![CI](https://github.com/945882813/video-scribe/actions/workflows/ci.yml/badge.svg)](https://github.com/945882813/video-scribe/actions/workflows/ci.yml)
+[![CI](https://github.com/aaronley/video-scribe/actions/workflows/ci.yml/badge.svg)](https://github.com/aaronley/video-scribe/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](#requirements--installation)
 
@@ -135,4 +135,4 @@ uv run pytest tests/unit tests/adversarial tests/integration
 
 ## License & Author
 
-Released under the [Apache-2.0 License](LICENSE) — created and maintained by **Aaron** ([github.com/945882813](https://github.com/945882813)).
+Released under the [Apache-2.0 License](LICENSE) — created and maintained by **Aaron** ([github.com/aaronley](https://github.com/aaronley)).

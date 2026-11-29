@@ -44,5 +44,5 @@ Initial public open-source release.
 - Sidecar subtitle (`.srt` / `.vtt` / Whisper JSON) and cached ASR lecturer footnotes.
 - Zero-API synthetic `video-scribe benchmark` regression suite.
 
-[Unreleased]: https://github.com/945882813/video-scribe/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/945882813/video-scribe/releases/tag/v0.1.0
+[Unreleased]: https://github.com/aaronley/video-scribe/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/aaronley/video-scribe/releases/tag/v0.1.0
