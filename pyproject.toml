@@ -54,6 +54,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+heic = [
+    "pillow-heif>=0.18",
+]
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
@@ -76,6 +79,7 @@ artifacts = [
     "src/video_scribe/export/templates/inspection_report.html",
     "src/video_scribe/export/templates/vendor/mermaid.min.js",
     "src/video_scribe/export/templates/vendor/LICENSE-mermaid.txt",
+    "src/video_scribe/web/templates/studio.html",
 ]
 
 [tool.pytest.ini_options]

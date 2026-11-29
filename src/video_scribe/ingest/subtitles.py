@@ -18,7 +18,6 @@ from typing import Any
 import httpx
 
 from video_scribe.ingest.probe import compute_partial_sha256
-from video_scribe.recognition.openai_vlm import is_local_endpoint
 from video_scribe.schemas.document_ir import (
     BlockType,
     DocumentBlock,
@@ -428,6 +427,8 @@ def transcribe_video_audio(
     cleaned_key = api_key.strip()
     if not cleaned_url:
         raise RuntimeError("ASR base_url is not configured")
+    from video_scribe.recognition.openai_vlm import is_local_endpoint
+
     if not cleaned_key and not is_local_endpoint(cleaned_url):
         raise RuntimeError(
             "ASR endpoint requires an API key (non-local base_url); "

@@ -16,6 +16,7 @@ from video_scribe.config import AppConfig, IngestConfig, RecognitionConfig
 from video_scribe.ingest.probe import probe_video
 from video_scribe.ingest.stream import (
     capture_full_res_frame,
+    capture_full_res_frames_batch,
     sample_gray_frames,
     scan_frame_size,
     stream_gray_frames,
@@ -236,19 +237,42 @@ def extract_keyframes(
         if plan.index == plans[-1].index:
             candidates.extend(detector.flush())
 
-        segment_records: list[KeyframeRecord] = []
+        pending_captures: list[tuple[int, str, Path, Any]] = []
         for candidate in candidates:
             sequence = next_seq
             next_seq += 1
             frame_id = f"kf_{sequence:05d}"
             image_path = store.keyframes_dir / f"{frame_id}.{extension}"
-            width, height = capture_full_res_frame(
+            pending_captures.append((sequence, frame_id, image_path, candidate))
+
+        roi_crop = roi if config.crop_keyframes_to_roi else None
+        if len(pending_captures) >= config.batch_capture_min_frames:
+            captured_sizes = capture_full_res_frames_batch(
                 path,
-                float(candidate.timestamp_sec),
-                image_path,
-                roi_crop=roi if config.crop_keyframes_to_roi else None,
+                [
+                    (float(candidate.timestamp_sec), image_path)
+                    for _sequence, _frame_id, image_path, candidate in pending_captures
+                ],
+                roi_crop=roi_crop,
                 image_format=extension,
+                chunk_size=config.batch_capture_chunk_size,
             )
+        else:
+            captured_sizes = [
+                capture_full_res_frame(
+                    path,
+                    float(candidate.timestamp_sec),
+                    image_path,
+                    roi_crop=roi_crop,
+                    image_format=extension,
+                )
+                for _sequence, _frame_id, image_path, candidate in pending_captures
+            ]
+
+        segment_records: list[KeyframeRecord] = []
+        for (sequence, frame_id, image_path, candidate), (width, height) in zip(
+            pending_captures, captured_sizes, strict=True
+        ):
             segment_records.append(
                 KeyframeRecord(
                     frame_id=frame_id,

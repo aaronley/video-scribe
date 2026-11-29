@@ -19,7 +19,7 @@
 - **High-fidelity IR** — multi-level headings, cross-page tables stitched and healed into one block, syntax-tagged code, LaTeX equations, and figure crops with normalized bounding boxes; Word export uses Pandoc for native editable OMML equations and embeds Mermaid diagrams as high-resolution PNGs.
 - **Offline inspection report** — a zero-VLM `inspection_report.html` with bilingual UI, seam and risk filters, offline Mermaid comparison, and in-place comments; `report --serve` syncs review results live, and `revise` applies targeted per-block fixes with cascading re-export.
 - **Batch collections and lecturer notes** — `batch-extract` merges mixed video and photo sub-folders into one book with a unified table of contents, and attaches subtitles (`.srt` / `.vtt` / Whisper JSON) or ASR transcripts as timestamped lecturer footnotes.
-- **Cloud and local VLMs** — any OpenAI-compatible endpoint plus built-in `openai_compatible`, `ollama`, `lmstudio`, `vllm`, and `llama_cpp` presets, with a `check-vlm` connectivity probe.
+- **Cloud, local VLM, and offline OCR sidecars** — any OpenAI-compatible endpoint plus built-in `openai_compatible`, `ollama`, `lmstudio`, `vllm`, `llama_cpp`, and `sidecar` (PaddleOCR-VL / MinerU HTTP adapter) presets, with a `check-vlm` probe and a zero-CLI loopback Web Studio (`video-scribe ui`).
 
 ![Video-Scribe Pipeline Before/After](docs/assets/showcase_pipeline_comparison.png)
 
@@ -101,7 +101,8 @@ Full flags: `uv run video-scribe <command> --help`.
 
 | Scenario | Key command / flag | Notes |
 | :--- | :--- | :--- |
-| Local GPU VLM | `check-vlm --provider ollama` / `extract -c config/local_ollama.yaml` | `ollama` / `lmstudio` / `vllm` / `llama_cpp`; loopback hosts need no API key |
+| Zero-CLI Web Studio | `video-scribe ui` | Loopback `127.0.0.1` UI for drag-drop uploads, live logs, Word downloads, and report viewing |
+| Local GPU VLM / OCR Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar` (MinerU & PaddleOCR-VL); loopback needs no API key |
 | Two-stage offline (video) | `scan demo.mp4 --job-id id` → `import-batches <dir> id` | Decouples frame scanning from external VLM / agent recognition |
 | Screen-photo tuning | `--enhance auto\|on\|off`, `--dewarp auto\|on\|off`, `--dedup-burst` | Only affects derived figures and photo pages that pass safety gates |
 | Diagram export | `--diagram-mode hybrid\|crop\|mermaid`, `--no-render-mermaid`, `--mermaid-svg` | Native Mermaid PNG in Word, sanitized SVG alongside Markdown |
@@ -133,6 +134,7 @@ uv run pytest tests/unit tests/adversarial tests/integration
   - Burst de-duplication and guarded dewarp: [docs/architecture/09-photo-quality-contract.md](docs/architecture/09-photo-quality-contract.md)
   - Complex tables and equation validation: [docs/architecture/10-complex-document-contract.md](docs/architecture/10-complex-document-contract.md)
   - Multi-source batching and subtitles: [docs/architecture/11-batch-collection-contract.md](docs/architecture/11-batch-collection-contract.md)
+  - Web Studio, HEIC/4K batch capture, and OCR sidecar: [docs/architecture/12-phase11-evolution-contract.md](docs/architecture/12-phase11-evolution-contract.md)
 - **Contributing and operations**:
   - Contributor guide: [CONTRIBUTING.md](CONTRIBUTING.md)
   - Security policy: [SECURITY.md](SECURITY.md)

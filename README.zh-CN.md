@@ -19,7 +19,7 @@
 - **复杂排版高保真还原**：多级标题、跨页长表缝合为单块、带语法标注的代码块、LaTeX 公式与归一化 bbox 图表裁剪；Word 导出经 Pandoc 生成原生可编辑 OMML 公式，并将 Mermaid 图表以高清 PNG 嵌入。
 - **离线抽检报告**：零 VLM 生成 `inspection_report.html`，中英双语界面、接缝与风险筛选、离线 Mermaid 对照与就地批注；`report --serve` 实时写回审阅结果，`revise` 按块定向修订并级联重导出。
 - **批量合集与讲师旁注**：`batch-extract` 将混合视频与照片子目录合并为一本带统一目录的文档，并把字幕（`.srt` / `.vtt` / Whisper JSON）或 ASR 转写按时间戳挂载为讲师脚注。
-- **云端与本地 VLM 通用**：兼容任意 OpenAI 协议端点，内置 `openai_compatible`、`ollama`、`lmstudio`、`vllm`、`llama_cpp` 预设，并提供 `check-vlm` 连通性探针。
+- **云端、本地 VLM 与纯离线 Sidecar 通用**：兼容任意 OpenAI 协议端点，内置 `openai_compatible`、`ollama`、`lmstudio`、`vllm`、`llama_cpp` 与 `sidecar`（PaddleOCR-VL / MinerU 离线 HTTP 适配）预设，并提供 `check-vlm` 探针与零命令行本地 Web Studio（`video-scribe ui`）。
 
 ![Video-Scribe 流水线前后对比](docs/assets/showcase_pipeline_comparison.png)
 
@@ -101,7 +101,8 @@ uv run video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<j
 
 | 场景 | 关键命令 / 参数 | 说明 |
 | :--- | :--- | :--- |
-| 本地 GPU VLM | `check-vlm --provider ollama` / `extract -c config/local_ollama.yaml` | 支持 `ollama` / `lmstudio` / `vllm` / `llama_cpp`，本机回环地址免填 API Key |
+| 零命令行 Web Studio | `video-scribe ui` | 本机 `127.0.0.1` 拖拽上传、实时进度、Word 下载与离线抽检报告直达 |
+| 本地 GPU VLM / 离线 Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | 支持 `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar`（MinerU & PaddleOCR-VL），本机回环免填 Key |
 | 离线两段式（视频） | `scan demo.mp4 --job-id id` → `import-batches <dir> id` | 将关键帧扫描与外部 VLM / Agent 识别解耦 |
 | 屏摄优化与纠偏 | `--enhance auto\|on\|off`、`--dewarp auto\|on\|off`、`--dedup-burst` | 仅对派生图表与通过安全门禁的翻拍页生效 |
 | 图表导出控制 | `--diagram-mode hybrid\|crop\|mermaid`、`--no-render-mermaid`、`--mermaid-svg` | Word 内嵌原生 Mermaid PNG，Markdown 附带净化 SVG |
@@ -133,6 +134,7 @@ uv run pytest tests/unit tests/adversarial tests/integration
   - 连拍去重与防误裁纠偏：[docs/architecture/09-photo-quality-contract.md](docs/architecture/09-photo-quality-contract.md)
   - 复杂长表与公式校验：[docs/architecture/10-complex-document-contract.md](docs/architecture/10-complex-document-contract.md)
   - 多源批处理与字幕对齐：[docs/architecture/11-batch-collection-contract.md](docs/architecture/11-batch-collection-contract.md)
+  - 轻量 Web Studio、HEIC/4K 批量抓帧与离线 Sidecar：[docs/architecture/12-phase11-evolution-contract.md](docs/architecture/12-phase11-evolution-contract.md)
 - **协作与工程规范**：
   - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
   - 安全策略：[SECURITY.md](SECURITY.md)

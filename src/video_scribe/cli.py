@@ -1635,6 +1635,82 @@ def batch_extract_command(
     _print_batch_result(result)
 
 
+@app.command("ui")
+def ui_command(
+    work_root: Annotated[
+        Path,
+        typer.Option("--work-root", help="Root directory for job state and uploads"),
+    ] = Path("work"),
+    output_root: Annotated[
+        Path,
+        typer.Option("--output-root", help="Root directory for exported documents and reports"),
+    ] = Path("output"),
+    config: Annotated[
+        Path | None, typer.Option("--config", "-c", help="YAML configuration file")
+    ] = None,
+    port: Annotated[
+        int, typer.Option("--port", help="Loopback port (0 = auto-pick free port)")
+    ] = 0,
+    no_open: Annotated[
+        bool, typer.Option("--no-open", help="Do not automatically open the browser")
+    ] = False,
+    lang: Annotated[
+        str, typer.Option("--lang", "-l", help="Initial Web Studio UI language: zh or en")
+    ] = "zh",
+) -> None:
+    """Launch the zero-CLI loopback Web Studio over 127.0.0.1."""
+    if not (0 <= port <= 65535):
+        stderr_console.print(
+            f"[red]Error:[/red] Invalid --port {port!r}; expected an integer in 0..65535"
+        )
+        raise typer.Exit(code=2)
+    locale_norm = lang.strip().lower().replace("_", "-").split("-", 1)[0]
+    if locale_norm not in SUPPORTED_REPORT_LOCALES:
+        stderr_console.print(
+            f"[red]Error:[/red] Unsupported Web Studio language {lang!r}; "
+            f"supported: {', '.join(SUPPORTED_REPORT_LOCALES)}"
+        )
+        raise typer.Exit(code=2)
+    app_config = _load_config(config)
+
+    from video_scribe.web.server import WebStudioServer
+
+    try:
+        server = WebStudioServer(
+            config=app_config,
+            work_root=work_root,
+            output_root=output_root,
+            port=port,
+            lang=locale_norm,
+        )
+    except Exception as exc:
+        _fail(exc)
+        return
+
+    table = Table(title="Video-Scribe Web Studio", show_header=False)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("URL", server.url)
+    table.add_row("Work root", str(server.work_root))
+    table.add_row("Output root", str(server.output_root))
+    table.add_row("Language", locale_norm)
+    console.print(table)
+    console.print("Press Ctrl+C or click Stop Server in the browser to exit.")
+
+    if not no_open:
+        try:
+            webbrowser.open(server.url)
+        except Exception as exc:
+            stderr_console.print(f"[yellow]Could not open browser automatically:[/yellow] {exc}")
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+
+
 @app.command()
 def version() -> None:
     """Print the installed version."""

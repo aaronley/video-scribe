@@ -12,7 +12,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from video_scribe.schemas.export import ExportOptions
 
-ProviderName = Literal["openai_compatible", "ollama", "lmstudio", "vllm", "llama_cpp"]
+ProviderName = Literal[
+    "openai_compatible", "ollama", "lmstudio", "vllm", "llama_cpp", "sidecar"
+]
 
 PROVIDER_NAMES: tuple[str, ...] = (
     "openai_compatible",
@@ -20,6 +22,7 @@ PROVIDER_NAMES: tuple[str, ...] = (
     "lmstudio",
     "vllm",
     "llama_cpp",
+    "sidecar",
 )
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
@@ -66,6 +69,16 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "llama_cpp": {
         "base_url": "http://127.0.0.1:8080/v1",
         "model": "local-vlm",
+        "batch_size_scroll": 1,
+        "batch_size_page": 2,
+        "concurrency": 1,
+        "use_sequential_anchor": True,
+        "request_timeout_sec": 300.0,
+        "image_detail": "omit",
+    },
+    "sidecar": {
+        "base_url": "http://127.0.0.1:8100",
+        "model": "sidecar-ocr",
         "batch_size_scroll": 1,
         "batch_size_page": 2,
         "concurrency": 1,
@@ -124,6 +137,8 @@ class IngestConfig(BaseModel):
     photo_dedup_burst: bool = False
     photo_burst_dhash_threshold: int = Field(default=10, ge=0, le=24)
     photo_burst_ssim_threshold: float = Field(default=0.80, ge=0.50, le=0.99)
+    batch_capture_min_frames: int = Field(default=6, ge=2, le=500)
+    batch_capture_chunk_size: int = Field(default=24, ge=2, le=64)
 
     @field_validator("photo_enhance", "photo_dewarp", mode="before")
     @classmethod

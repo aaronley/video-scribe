@@ -52,6 +52,7 @@ from video_scribe.recognition.openai_vlm import (
     is_local_endpoint,
     recognition_is_configured,
 )
+from video_scribe.recognition.sidecar import SidecarRecognizer
 from video_scribe.revision import (
     REVISION_PATCH_SCHEMA,
     BlockPatch,
@@ -1316,6 +1317,12 @@ class VideoScribePipeline:
         owned = reviser is None
         if active is None:
             effective = self._effective_recognition_config()
+            if effective.provider == "sidecar":
+                raise RevisionError(
+                    "provider='sidecar' is a pure-offline OCR/layout backend and does not "
+                    "support --vlm chat revision; use --apply-patch or switch to an "
+                    "OpenAI-compatible / Ollama VLM provider."
+                )
             if not recognition_is_configured(effective):
                 raise RecognitionNotConfiguredError(
                     "No VLM API key configured for --vlm; set "
@@ -1801,24 +1808,30 @@ class VideoScribePipeline:
         api_key = (
             config.api_key or os.environ.get("VIDEO_SCRIBE_VLM_API_KEY", "")
         ).strip()
-        if not api_key and not is_local_endpoint(base_url):
+        if (
+            not api_key
+            and config.provider != "sidecar"
+            and not is_local_endpoint(base_url)
+        ):
             api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         return config.model_copy(update={"api_key": api_key, "base_url": base_url})
 
-    def _build_recognizer(self) -> OpenAIVLMRecognizer:
+    def _build_recognizer(self) -> RecognizerBackend:
         effective = self._effective_recognition_config()
         if not recognition_is_configured(effective):
             raise RecognitionNotConfiguredError(
                 "No VLM API key configured; set VIDEO_SCRIBE_VLM_API_KEY in the environment "
                 "or recognition.api_key in YAML"
             )
+        if effective.provider == "sidecar":
+            return SidecarRecognizer(effective)
         return OpenAIVLMRecognizer(effective)
 
     def _build_stitcher(self, *, allow_llm_arbiter: bool = True) -> Any:
         arbiter = None
         if allow_llm_arbiter and self.config.stitching.enable_llm_arbiter:
             effective = self._effective_recognition_config()
-            if recognition_is_configured(effective):
+            if effective.provider != "sidecar" and recognition_is_configured(effective):
                 arbiter = SyncOpenAIBoundaryArbiter(effective)
                 self._active_arbiter = arbiter
         if self.stitcher_factory is not None:

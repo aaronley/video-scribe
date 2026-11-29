@@ -1,0 +1,1182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Video-Scribe Studio</title>
+<script>
+(function () {
+  var theme = null;
+  try { theme = localStorage.getItem("vs_studio_theme"); } catch (e) {}
+  document.documentElement.setAttribute("data-theme", theme === "dark" ? "dark" : "light");
+})();
+</script>
+<style>
+:root {
+  --sans: "Inter", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Liberation Mono", Menlo, "Microsoft YaHei", monospace;
+  --r-sm: 6px;
+  --r: 10px;
+  --r-lg: 14px;
+}
+[data-theme="light"] {
+  --bg: #f3efe7;
+  --paper: #fdfbf7;
+  --panel: #f7f4ec;
+  --sunk: #ede7db;
+  --ink: #1f1c18;
+  --ink-2: #57514a;
+  --ink-3: #857e73;
+  --line: #e2dcd0;
+  --line-2: #d0c8b9;
+  --primary: #4450a6;
+  --primary-ink: #ffffff;
+  --primary-soft: #e9ecf9;
+  --primary-line: #c1c8eb;
+  --emerald: #26734d;
+  --emerald-soft: #e2f2e9;
+  --amber: #a36416;
+  --amber-soft: #fbf0da;
+  --rose: #ba3755;
+  --rose-soft: #fbe5ea;
+  --code-bg: #1b1916;
+  --code-ink: #ebe6dc;
+  --shadow: 0 1px 3px rgba(45, 34, 16, 0.06), 0 10px 26px -14px rgba(45, 34, 16, 0.16);
+}
+[data-theme="dark"] {
+  --bg: #141311;
+  --paper: #1c1a17;
+  --panel: #181714;
+  --sunk: #12110e;
+  --ink: #ece7de;
+  --ink-2: #b8b0a3;
+  --ink-3: #878075;
+  --line: #2d2a25;
+  --line-2: #3b3731;
+  --primary: #949ff2;
+  --primary-ink: #131521;
+  --primary-soft: rgba(148, 159, 242, 0.14);
+  --primary-line: rgba(148, 159, 242, 0.34);
+  --emerald: #5fc48f;
+  --emerald-soft: rgba(95, 196, 143, 0.14);
+  --amber: #e2a650;
+  --amber-soft: rgba(226, 166, 80, 0.14);
+  --rose: #f07a93;
+  --rose-soft: rgba(240, 122, 147, 0.14);
+  --code-bg: #100f0d;
+  --code-ink: #e5dfd5;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 12px 28px -12px rgba(0, 0, 0, 0.65);
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font: 13.5px/1.5 var(--sans);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 100vh;
+}
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+}
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.logo {
+  width: 30px; height: 30px; border-radius: 8px;
+  background: var(--ink); color: var(--paper);
+  display: grid; place-items: center; flex: none;
+}
+.logo svg { width: 17px; height: 17px; }
+.brand-title { margin: 0; font: 700 15px/1.2 var(--sans); letter-spacing: -0.01em; }
+.brand-sub { font: 11.5px/1.3 var(--mono); color: var(--ink-3); }
+.top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 32px; padding: 0 12px; border-radius: var(--r-sm);
+  border: 1px solid var(--line-2); background: var(--paper);
+  cursor: pointer; font-weight: 600; font-size: 12.5px; text-decoration: none;
+  transition: background 0.14s, border-color 0.14s, filter 0.14s;
+}
+.btn:hover:not(:disabled) { background: var(--panel); border-color: var(--ink-3); }
+.btn:disabled { opacity: 0.52; cursor: not-allowed; }
+.btn.primary { background: var(--primary); color: var(--primary-ink); border-color: transparent; }
+.btn.primary:hover:not(:disabled) { filter: brightness(1.07); background: var(--primary); }
+.btn.danger { color: var(--rose); border-color: color-mix(in srgb, var(--rose) 38%, transparent); }
+.btn.danger:hover:not(:disabled) { background: var(--rose-soft); border-color: var(--rose); }
+.btn.sm { height: 26px; padding: 0 9px; font-size: 11.5px; }
+.btn.cta { width: 100%; height: 38px; font-size: 13.5px; border-radius: var(--r); }
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(340px, 460px) minmax(0, 1fr);
+  gap: 16px;
+  padding: 16px 18px 22px;
+  max-width: 1480px;
+  width: 100%;
+  margin: 0 auto;
+  min-height: 0;
+}
+@media (max-width: 960px) {
+  .workspace { grid-template-columns: 1fr; }
+}
+.col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.card {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.card-title { margin: 0; font: 700 13.5px/1.3 var(--sans); }
+.muted { color: var(--ink-3); font-size: 12px; }
+
+.tabs {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+  padding: 3px; border-radius: var(--r); background: var(--sunk); border: 1px solid var(--line);
+}
+.tab {
+  height: 30px; border: 0; border-radius: 7px; background: transparent;
+  cursor: pointer; font-weight: 600; font-size: 12.5px; color: var(--ink-2);
+}
+.tab[aria-selected="true"] {
+  background: var(--paper); color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.dropzone {
+  border: 1.5px dashed var(--line-2);
+  border-radius: var(--r);
+  background: var(--panel);
+  padding: 18px 14px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.dropzone:hover, .dropzone.is-drag {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.dropzone-title { font-weight: 650; margin-bottom: 4px; }
+.file-list {
+  display: flex; flex-direction: column; gap: 6px;
+  max-height: 170px; overflow-y: auto;
+}
+.file-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px; border-radius: var(--r-sm);
+  background: var(--panel); border: 1px solid var(--line);
+  font-size: 12px;
+}
+.file-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11.5px; }
+.file-size { color: var(--ink-3); font-family: var(--mono); font-size: 11px; flex: none; }
+
+.progress-wrap { display: flex; flex-direction: column; gap: 5px; }
+.progress-track { height: 7px; border-radius: 99px; background: var(--sunk); overflow: hidden; border: 1px solid var(--line); }
+.progress-bar { height: 100%; width: 0%; background: var(--primary); transition: width 0.12s linear; }
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.field label { font-size: 11.5px; font-weight: 600; color: var(--ink-2); }
+.input, .select {
+  height: 32px; padding: 0 9px; border-radius: var(--r-sm);
+  border: 1px solid var(--line-2); background: var(--panel);
+  font-size: 12.5px; width: 100%; min-width: 0;
+}
+.input:focus, .select:focus { outline: none; border-color: var(--primary); background: var(--paper); }
+
+.checks { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border-radius: 999px; font: 650 11px/1.2 var(--mono);
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink-2);
+}
+.pill.queued { color: var(--amber); background: var(--amber-soft); border-color: color-mix(in srgb, var(--amber) 35%, transparent); }
+.pill.running { color: var(--primary); background: var(--primary-soft); border-color: var(--primary-line); }
+.pill.completed { color: var(--emerald); background: var(--emerald-soft); border-color: color-mix(in srgb, var(--emerald) 35%, transparent); }
+.pill.failed, .pill.cancelled { color: var(--rose); background: var(--rose-soft); border-color: color-mix(in srgb, var(--rose) 35%, transparent); }
+
+.alert {
+  padding: 8px 10px; border-radius: var(--r-sm); font-size: 12px;
+  border: 1px solid var(--line); background: var(--panel);
+}
+.alert.error { color: var(--rose); background: var(--rose-soft); border-color: color-mix(in srgb, var(--rose) 35%, transparent); }
+.alert.ok { color: var(--emerald); background: var(--emerald-soft); border-color: color-mix(in srgb, var(--emerald) 35%, transparent); }
+
+.log-box {
+  margin: 0; padding: 10px 12px; border-radius: var(--r);
+  background: var(--code-bg); color: var(--code-ink);
+  font: 11.5px/1.5 var(--mono);
+  min-height: 130px; max-height: 220px; overflow: auto;
+  white-space: pre-wrap; word-break: break-word;
+}
+.preview-box {
+  margin: 0; padding: 12px 14px; border-radius: var(--r);
+  background: var(--panel); border: 1px solid var(--line);
+  font: 12.5px/1.55 var(--mono);
+  min-height: 140px; max-height: 340px; overflow: auto;
+  white-space: pre-wrap; word-break: break-word;
+}
+.artifact-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+.history-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+.history-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; border-radius: var(--r-sm);
+  border: 1px solid var(--line); background: var(--panel);
+  cursor: pointer; text-align: left; width: 100%;
+}
+.history-item:hover { border-color: var(--primary); }
+.history-item.is-active { border-color: var(--primary); background: var(--primary-soft); }
+.history-meta { display: flex; flex-direction: column; min-width: 0; }
+.history-id { font: 650 12px/1.3 var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-sub { font-size: 11.5px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <rect x="3" y="4" width="18" height="14" rx="2"></rect>
+        <path d="M8 20h8M10 9l5 2.5L10 14V9z"></path>
+      </svg>
+    </div>
+    <div>
+      <h1 class="brand-title" data-i18n="appTitle">Video-Scribe Studio</h1>
+      <div class="brand-sub" id="brandSub">127.0.0.1 · Zero-CLI</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span class="pill" id="serverStatePill" data-i18n="serverReady">Ready</span>
+    <button type="button" class="btn sm" id="langToggleBtn">EN</button>
+    <button type="button" class="btn sm" id="themeToggleBtn" data-i18n="themeBtn">Theme</button>
+    <button type="button" class="btn sm danger" id="stopServerBtn" data-i18n="stopServer">Stop Server</button>
+  </div>
+</header>
+
+<main class="workspace" id="studioApp">
+  <section class="col">
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title" data-i18n="sourceHeading">Source Input</h2>
+        <span class="muted" id="uploadKindHint"></span>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab" id="tabUpload" role="tab" aria-selected="true" data-i18n="tabUpload">Upload Files</button>
+        <button type="button" class="tab" id="tabLocal" role="tab" aria-selected="false" data-i18n="tabLocal">Local Path</button>
+      </div>
+
+      <div id="panelUpload">
+        <div class="dropzone" id="dropzone" tabindex="0">
+          <div class="dropzone-title" data-i18n="dropTitle">Drop screen recording or document photos here</div>
+          <div class="muted" data-i18n="dropHint">Click to browse · Supports MP4/MKV/MOV or multi-photo JPG/PNG/HEIC</div>
+          <input type="file" id="fileInput" multiple hidden accept=".mp4,.mkv,.mov,.webm,.avi,.m4v,.ts,.flv,.wmv,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff,.heic,.heif">
+        </div>
+        <div class="file-list" id="fileList"></div>
+        <div class="progress-wrap" id="uploadProgressWrap" hidden>
+          <div class="muted" id="uploadProgressText"></div>
+          <div class="progress-track"><div class="progress-bar" id="uploadProgressBar"></div></div>
+        </div>
+      </div>
+
+      <div id="panelLocal" hidden>
+        <div class="field">
+          <label for="sourcePathInput" data-i18n="localPathLabel">Local video file or photo directory path</label>
+          <input type="text" class="input" id="sourcePathInput" data-i18n-placeholder="localPathPlaceholder" placeholder="E:\recordings\lecture.mp4 or E:\photos\">
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 class="card-title" data-i18n="extractHeading">Extraction Options</h2>
+      <div class="grid-2">
+        <div class="field">
+          <label for="modeSelect" data-i18n="modeLabel">Motion / Layout Mode</label>
+          <select class="select" id="modeSelect">
+            <option value="auto" data-i18n="modeAuto">Auto</option>
+            <option value="page" data-i18n="modePage">Page Flip</option>
+            <option value="scroll" data-i18n="modeScroll">Scroll</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="enhanceSelect" data-i18n="enhanceLabel">Photo / Figure Enhance</label>
+          <select class="select" id="enhanceSelect">
+            <option value="auto">auto</option>
+            <option value="on">on</option>
+            <option value="off">off</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label for="dewarpSelect" data-i18n="dewarpLabel">Photo Dewarp</label>
+          <select class="select" id="dewarpSelect">
+            <option value="auto">auto</option>
+            <option value="on">on</option>
+            <option value="off">off</option>
+          </select>
+        </div>
+        <div class="field" style="justify-content: flex-end;">
+          <label class="chk">
+            <input type="checkbox" id="dedupBurstChk">
+            <span data-i18n="dedupBurstLabel">Burst Photo Dedup</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="field">
+        <label data-i18n="formatsLabel">Output Formats</label>
+        <div class="checks">
+          <label class="chk"><input type="checkbox" id="fmtMd" value="md" checked><span>Markdown (.md)</span></label>
+          <label class="chk"><input type="checkbox" id="fmtDocx" value="docx"><span>Word (.docx)</span></label>
+          <label class="chk"><input type="checkbox" id="fmtJson" value="json"><span>JSON IR</span></label>
+        </div>
+      </div>
+
+      <label class="chk">
+        <input type="checkbox" id="generateReportChk" checked>
+        <span data-i18n="reportChkLabel">Generate interactive inspection report</span>
+      </label>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title" data-i18n="vlmHeading">VLM / OCR Provider</h2>
+        <button type="button" class="btn sm" id="testVlmBtn" data-i18n="testVlm">Test Connection</button>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="providerSelect" data-i18n="providerLabel">Provider</label>
+          <select class="select" id="providerSelect"></select>
+        </div>
+        <div class="field">
+          <label for="modelInput" data-i18n="modelLabel">Model</label>
+          <input type="text" class="input" id="modelInput">
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="baseUrlInput" data-i18n="baseUrlLabel">Base URL</label>
+          <input type="text" class="input" id="baseUrlInput">
+        </div>
+        <div class="field">
+          <label for="apiKeyInput" data-i18n="apiKeyLabel">API Key (optional if configured)</label>
+          <input type="password" class="input" id="apiKeyInput" autocomplete="off">
+        </div>
+      </div>
+      <div class="muted" id="serverKeyHint"></div>
+      <div class="alert" id="vlmStatusBox" hidden></div>
+    </div>
+
+    <div class="alert error" id="submitErrorBox" hidden></div>
+    <button type="button" class="btn primary cta" id="startBtn" data-i18n="startExtract">Start Extraction</button>
+  </section>
+
+  <section class="col">
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title" data-i18n="activeJobHeading">Active Job &amp; Progress</h2>
+        <span class="pill" id="jobStatusPill">-</span>
+      </div>
+      <div class="grid-2">
+        <div class="muted"><span data-i18n="jobIdLabel">Job ID:</span> <code id="activeJobId">-</code></div>
+        <div class="muted"><span data-i18n="stageLabel">Stage:</span> <code id="activeJobStage">-</code></div>
+      </div>
+      <div class="alert error" id="jobErrorBox" hidden></div>
+      <pre class="log-box" id="jobLogs"></pre>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title" data-i18n="outputsHeading">Outputs &amp; Markdown Preview</h2>
+        <a class="btn sm primary" id="openReportLink" target="_blank" rel="noopener" hidden data-i18n="openReport">Open Inspection Report</a>
+      </div>
+      <div class="artifact-bar" id="artifactBar"></div>
+      <pre class="preview-box" id="markdownPreview"></pre>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title" data-i18n="historyHeading">Recent Jobs</h2>
+        <button type="button" class="btn sm" id="refreshJobsBtn" data-i18n="refreshJobs">Refresh</button>
+      </div>
+      <div class="history-list" id="historyList"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var jsErrors = [];
+  window.addEventListener("error", function (ev) {
+    jsErrors.push(String(ev.message || "Script error"));
+    document.documentElement.setAttribute("data-js-errors", String(jsErrors.length));
+  });
+  window.addEventListener("unhandledrejection", function (ev) {
+    jsErrors.push(String((ev.reason && ev.reason.message) || ev.reason || "Promise rejection"));
+    document.documentElement.setAttribute("data-js-errors", String(jsErrors.length));
+  });
+
+  var TOKEN = "";
+  var lang = "zh";
+  var VERSION = "";
+
+  function loadStudioConfig() {
+    var cfgNode = document.getElementById("vs-studio-config");
+    var studioConfig = {};
+    try {
+      studioConfig = JSON.parse((cfgNode && cfgNode.textContent) || "{}");
+    } catch (e) {
+      studioConfig = {};
+    }
+    TOKEN = String(studioConfig.token || "");
+    lang = studioConfig.lang === "en" ? "en" : "zh";
+    VERSION = String(studioConfig.version || "");
+  }
+
+  var I18N = {
+    zh: {
+      appTitle: "Video-Scribe Studio",
+      serverReady: "就绪",
+      serverStopped: "已停止",
+      themeBtn: "明暗",
+      stopServer: "停止服务",
+      sourceHeading: "输入源",
+      tabUpload: "拖拽 / 选择文件",
+      tabLocal: "本地路径",
+      dropTitle: "将录屏视频或文档照片拖放到此处",
+      dropHint: "点击选择文件 · 支持 MP4/MKV/MOV 或多张 JPG/PNG/HEIC 照片",
+      localPathLabel: "本地视频文件或照片文件夹路径",
+      localPathPlaceholder: "例如 E:\\recordings\\lecture.mp4 或 E:\\photos\\",
+      extractHeading: "提取参数",
+      modeLabel: "运动 / 版面模式",
+      modeAuto: "自动检测 (auto)",
+      modePage: "翻页 / 照片 (page)",
+      modeScroll: "滚动录屏 (scroll)",
+      enhanceLabel: "图像增强 (enhance)",
+      dewarpLabel: "照片透视矫正 (dewarp)",
+      dedupBurstLabel: "连拍照片去重",
+      formatsLabel: "导出格式",
+      reportChkLabel: "生成离线交互式抽检报告 (inspection_report.html)",
+      vlmHeading: "VLM / OCR 模型服务",
+      testVlm: "测试连通性",
+      providerLabel: "服务提供商",
+      modelLabel: "模型名称",
+      baseUrlLabel: "接口地址 (Base URL)",
+      apiKeyLabel: "API Key（已配置可留空）",
+      startExtract: "开始提取",
+      uploading: "正在上传文件…",
+      submitting: "正在提交任务…",
+      activeJobHeading: "当前任务与实时日志",
+      jobIdLabel: "任务 ID：",
+      stageLabel: "阶段：",
+      outputsHeading: "导出产物与 Markdown 预览",
+      openReport: "打开抽检报告",
+      historyHeading: "近期任务（含历史 CLI 任务）",
+      refreshJobs: "刷新",
+      noLogsYet: "等待任务开始…",
+      noPreviewYet: "任务完成后将在此展示 Markdown 预览。",
+      noArtifactsYet: "暂无可下载产物",
+      noJobsYet: "暂无任务记录",
+      serverKeyPresent: "服务端已配置环境变量或配置文件 API Key",
+      serverKeyMissing: "若使用云端模型，请填写 API Key 或设置 VIDEO_SCRIBE_VLM_API_KEY",
+      errNoSource: "请先选择要上传的文件，或切换到“本地路径”填写有效路径。",
+      errNoFormat: "请至少选择一种导出格式。",
+      errStopped: "服务已停止，请重新运行 video-scribe ui。",
+      removeFile: "移除",
+      upFile: "上移",
+      downFile: "下移",
+      testing: "正在探测接口…",
+      vlmOk: "连通成功",
+      vlmFail: "连通异常"
+    },
+    en: {
+      appTitle: "Video-Scribe Studio",
+      serverReady: "Ready",
+      serverStopped: "Stopped",
+      themeBtn: "Theme",
+      stopServer: "Stop Server",
+      sourceHeading: "Source Input",
+      tabUpload: "Upload Files",
+      tabLocal: "Local Path",
+      dropTitle: "Drop screen recording or document photos here",
+      dropHint: "Click to browse · Supports MP4/MKV/MOV or multi-photo JPG/PNG/HEIC",
+      localPathLabel: "Local video file or photo directory path",
+      localPathPlaceholder: "e.g. E:\\recordings\\lecture.mp4 or E:\\photos\\",
+      extractHeading: "Extraction Options",
+      modeLabel: "Motion / Layout Mode",
+      modeAuto: "Auto Detect (auto)",
+      modePage: "Page Flip / Photos (page)",
+      modeScroll: "Scrolling Recording (scroll)",
+      enhanceLabel: "Photo / Figure Enhance",
+      dewarpLabel: "Photo Perspective Dewarp",
+      dedupBurstLabel: "Burst Photo Dedup",
+      formatsLabel: "Output Formats",
+      reportChkLabel: "Generate interactive inspection report",
+      vlmHeading: "VLM / OCR Provider",
+      testVlm: "Test Connection",
+      providerLabel: "Provider",
+      modelLabel: "Model",
+      baseUrlLabel: "Base URL",
+      apiKeyLabel: "API Key (optional if configured)",
+      startExtract: "Start Extraction",
+      uploading: "Uploading files...",
+      submitting: "Submitting job...",
+      activeJobHeading: "Active Job & Progress",
+      jobIdLabel: "Job ID:",
+      stageLabel: "Stage:",
+      outputsHeading: "Outputs & Markdown Preview",
+      openReport: "Open Inspection Report",
+      historyHeading: "Recent Jobs",
+      refreshJobs: "Refresh",
+      noLogsYet: "Waiting for job output...",
+      noPreviewYet: "Markdown preview will appear here once completed.",
+      noArtifactsYet: "No downloadable artifacts yet",
+      noJobsYet: "No jobs recorded yet",
+      serverKeyPresent: "Server already has an API key configured in YAML/env.",
+      serverKeyMissing: "Enter an API key for cloud providers or configure VIDEO_SCRIBE_VLM_API_KEY.",
+      errNoSource: "Select files to upload or enter a local file/folder path.",
+      errNoFormat: "Select at least one output format.",
+      errStopped: "Server has stopped. Restart with video-scribe ui.",
+      removeFile: "Remove",
+      upFile: "Up",
+      downFile: "Down",
+      testing: "Probing endpoint...",
+      vlmOk: "Connected",
+      vlmFail: "Check failed"
+    }
+  };
+
+  function t(key) {
+    var dict = I18N[lang] || I18N.en;
+    return dict[key] || I18N.en[key] || key;
+  }
+
+  var state = {
+    sourceTab: "upload",
+    files: [],
+    providers: [],
+    providerMap: {},
+    hasServerKey: false,
+    activeJobId: null,
+    pollTimer: null,
+    stopped: false,
+    busy: false
+  };
+
+  var el = {
+    brandSub: document.getElementById("brandSub"),
+    serverStatePill: document.getElementById("serverStatePill"),
+    langToggleBtn: document.getElementById("langToggleBtn"),
+    themeToggleBtn: document.getElementById("themeToggleBtn"),
+    stopServerBtn: document.getElementById("stopServerBtn"),
+    tabUpload: document.getElementById("tabUpload"),
+    tabLocal: document.getElementById("tabLocal"),
+    panelUpload: document.getElementById("panelUpload"),
+    panelLocal: document.getElementById("panelLocal"),
+    dropzone: document.getElementById("dropzone"),
+    fileInput: document.getElementById("fileInput"),
+    fileList: document.getElementById("fileList"),
+    uploadKindHint: document.getElementById("uploadKindHint"),
+    uploadProgressWrap: document.getElementById("uploadProgressWrap"),
+    uploadProgressText: document.getElementById("uploadProgressText"),
+    uploadProgressBar: document.getElementById("uploadProgressBar"),
+    sourcePathInput: document.getElementById("sourcePathInput"),
+    modeSelect: document.getElementById("modeSelect"),
+    enhanceSelect: document.getElementById("enhanceSelect"),
+    dewarpSelect: document.getElementById("dewarpSelect"),
+    dedupBurstChk: document.getElementById("dedupBurstChk"),
+    fmtMd: document.getElementById("fmtMd"),
+    fmtDocx: document.getElementById("fmtDocx"),
+    fmtJson: document.getElementById("fmtJson"),
+    generateReportChk: document.getElementById("generateReportChk"),
+    providerSelect: document.getElementById("providerSelect"),
+    modelInput: document.getElementById("modelInput"),
+    baseUrlInput: document.getElementById("baseUrlInput"),
+    apiKeyInput: document.getElementById("apiKeyInput"),
+    serverKeyHint: document.getElementById("serverKeyHint"),
+    testVlmBtn: document.getElementById("testVlmBtn"),
+    vlmStatusBox: document.getElementById("vlmStatusBox"),
+    submitErrorBox: document.getElementById("submitErrorBox"),
+    startBtn: document.getElementById("startBtn"),
+    jobStatusPill: document.getElementById("jobStatusPill"),
+    activeJobId: document.getElementById("activeJobId"),
+    activeJobStage: document.getElementById("activeJobStage"),
+    jobErrorBox: document.getElementById("jobErrorBox"),
+    jobLogs: document.getElementById("jobLogs"),
+    artifactBar: document.getElementById("artifactBar"),
+    openReportLink: document.getElementById("openReportLink"),
+    markdownPreview: document.getElementById("markdownPreview"),
+    historyList: document.getElementById("historyList"),
+    refreshJobsBtn: document.getElementById("refreshJobsBtn")
+  };
+
+  function clearNode(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+  }
+
+  function apiFetch(url, options) {
+    var opts = options ? Object.assign({}, options) : {};
+    var headers = Object.assign({}, opts.headers || {}, { "X-VS-Token": TOKEN });
+    opts.headers = headers;
+    return fetch(url, opts);
+  }
+
+  function applyLocale() {
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    el.langToggleBtn.textContent = lang === "zh" ? "EN" : "中";
+    var nodes = document.querySelectorAll("[data-i18n]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      var key = nodes[i].getAttribute("data-i18n");
+      nodes[i].textContent = t(key);
+    }
+    var phNodes = document.querySelectorAll("[data-i18n-placeholder]");
+    for (var j = 0; j < phNodes.length; j += 1) {
+      var phKey = phNodes[j].getAttribute("data-i18n-placeholder");
+      phNodes[j].setAttribute("placeholder", t(phKey));
+    }
+    el.serverKeyHint.textContent = state.hasServerKey ? t("serverKeyPresent") : t("serverKeyMissing");
+    if (!state.activeJobId) {
+      el.jobLogs.textContent = t("noLogsYet");
+      el.markdownPreview.textContent = t("noPreviewYet");
+    }
+    renderFileList();
+  }
+
+  function switchSourceTab(tabName) {
+    state.sourceTab = tabName;
+    var isUpload = tabName === "upload";
+    el.tabUpload.setAttribute("aria-selected", isUpload ? "true" : "false");
+    el.tabLocal.setAttribute("aria-selected", isUpload ? "false" : "true");
+    el.panelUpload.hidden = !isUpload;
+    el.panelLocal.hidden = isUpload;
+  }
+
+  function renderFileList() {
+    clearNode(el.fileList);
+    if (!state.files.length) {
+      el.uploadKindHint.textContent = "";
+      return;
+    }
+    el.uploadKindHint.textContent = state.files.length + (lang === "zh" ? " 个文件" : " file(s)");
+    for (var i = 0; i < state.files.length; i += 1) {
+      (function (idx) {
+        var file = state.files[idx];
+        var row = document.createElement("div");
+        row.className = "file-row";
+
+        var nameSpan = document.createElement("span");
+        nameSpan.className = "file-name";
+        nameSpan.textContent = (idx + 1) + ". " + file.name;
+        row.appendChild(nameSpan);
+
+        var sizeSpan = document.createElement("span");
+        sizeSpan.className = "file-size";
+        sizeSpan.textContent = formatBytes(file.size);
+        row.appendChild(sizeSpan);
+
+        if (state.files.length > 1) {
+          var upBtn = document.createElement("button");
+          upBtn.type = "button";
+          upBtn.className = "btn sm";
+          upBtn.textContent = t("upFile");
+          upBtn.disabled = idx === 0;
+          upBtn.addEventListener("click", function () {
+            var tmp = state.files[idx - 1];
+            state.files[idx - 1] = state.files[idx];
+            state.files[idx] = tmp;
+            renderFileList();
+          });
+          row.appendChild(upBtn);
+
+          var dnBtn = document.createElement("button");
+          dnBtn.type = "button";
+          dnBtn.className = "btn sm";
+          dnBtn.textContent = t("downFile");
+          dnBtn.disabled = idx === state.files.length - 1;
+          dnBtn.addEventListener("click", function () {
+            var tmp = state.files[idx + 1];
+            state.files[idx + 1] = state.files[idx];
+            state.files[idx] = tmp;
+            renderFileList();
+          });
+          row.appendChild(dnBtn);
+        }
+
+        var rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "btn sm";
+        rmBtn.textContent = t("removeFile");
+        rmBtn.addEventListener("click", function () {
+          state.files.splice(idx, 1);
+          renderFileList();
+        });
+        row.appendChild(rmBtn);
+
+        el.fileList.appendChild(row);
+      })(i);
+    }
+  }
+
+  function addFiles(fileListObj) {
+    if (!fileListObj || !fileListObj.length) return;
+    for (var i = 0; i < fileListObj.length; i += 1) {
+      state.files.push(fileListObj[i]);
+    }
+    renderFileList();
+  }
+
+  function uploadSingleFile(file, uploadId, onProgress) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/uploads", true);
+      xhr.setRequestHeader("X-VS-Token", TOKEN);
+      xhr.setRequestHeader("X-VS-Upload-Id", uploadId);
+      xhr.setRequestHeader("X-VS-Filename", encodeURIComponent(file.name));
+      xhr.upload.onprogress = function (ev) {
+        if (ev.lengthComputable && typeof onProgress === "function") {
+          onProgress(ev.loaded, ev.total);
+        }
+      };
+      xhr.onload = function () {
+        var parsed = {};
+        try { parsed = JSON.parse(xhr.responseText || "{}"); } catch (e) {}
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(parsed);
+        } else {
+          reject(new Error(parsed.detail || parsed.error || ("HTTP " + xhr.status)));
+        }
+      };
+      xhr.onerror = function () {
+        reject(new Error("Network error while uploading " + file.name));
+      };
+      xhr.send(file);
+    });
+  }
+
+  function generateUploadId() {
+    var rnd = Math.random().toString(36).slice(2, 10);
+    return "up_" + Date.now().toString(36) + "_" + rnd;
+  }
+
+  async function uploadAllFiles() {
+    var uploadId = generateUploadId();
+    var totalBytes = 0;
+    for (var i = 0; i < state.files.length; i += 1) {
+      totalBytes += state.files[i].size;
+    }
+    var uploadedBefore = 0;
+    el.uploadProgressWrap.hidden = false;
+    el.uploadProgressBar.style.width = "0%";
+
+    for (var idx = 0; idx < state.files.length; idx += 1) {
+      var f = state.files[idx];
+      el.uploadProgressText.textContent = t("uploading") + " (" + (idx + 1) + "/" + state.files.length + ") " + f.name;
+      await uploadSingleFile(f, uploadId, function (loaded) {
+        var pct = totalBytes > 0 ? Math.min(100, Math.round(((uploadedBefore + loaded) / totalBytes) * 100)) : 100;
+        el.uploadProgressBar.style.width = pct + "%";
+      });
+      uploadedBefore += f.size;
+      var donePct = totalBytes > 0 ? Math.min(100, Math.round((uploadedBefore / totalBytes) * 100)) : 100;
+      el.uploadProgressBar.style.width = donePct + "%";
+    }
+    return uploadId;
+  }
+
+  async function downloadArtifact(artifact) {
+    var resp = await apiFetch(artifact.download_url);
+    if (!resp.ok) {
+      throw new Error("Download failed: HTTP " + resp.status);
+    }
+    var blob = await resp.blob();
+    var objUrl = URL.createObjectURL(blob);
+    var anchor = document.createElement("a");
+    anchor.href = objUrl;
+    anchor.download = artifact.name;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(function () { URL.revokeObjectURL(objUrl); }, 1500);
+  }
+
+  function renderJobDetail(detail) {
+    state.activeJobId = detail.job_id;
+    el.activeJobId.textContent = detail.job_id || "-";
+    el.activeJobStage.textContent = detail.stage || "-";
+    el.jobStatusPill.textContent = detail.status || "-";
+    el.jobStatusPill.className = "pill " + (detail.status || "");
+
+    if (detail.error) {
+      el.jobErrorBox.hidden = false;
+      el.jobErrorBox.textContent = detail.error;
+    } else {
+      el.jobErrorBox.hidden = true;
+      el.jobErrorBox.textContent = "";
+    }
+
+    var logs = Array.isArray(detail.logs) ? detail.logs : [];
+    el.jobLogs.textContent = logs.length ? logs.join("\n") : t("noLogsYet");
+    el.jobLogs.scrollTop = el.jobLogs.scrollHeight;
+
+    if (detail.report_url) {
+      el.openReportLink.hidden = false;
+      el.openReportLink.setAttribute("href", detail.report_url);
+    } else {
+      el.openReportLink.hidden = true;
+      el.openReportLink.removeAttribute("href");
+    }
+
+    clearNode(el.artifactBar);
+    var artifacts = Array.isArray(detail.artifacts) ? detail.artifacts : [];
+    if (!artifacts.length) {
+      var emptySpan = document.createElement("span");
+      emptySpan.className = "muted";
+      emptySpan.textContent = t("noArtifactsYet");
+      el.artifactBar.appendChild(emptySpan);
+    } else {
+      for (var i = 0; i < artifacts.length; i += 1) {
+        (function (art) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn sm";
+          btn.textContent = art.name + " (" + formatBytes(art.size_bytes || 0) + ")";
+          btn.addEventListener("click", function () {
+            downloadArtifact(art).catch(function (err) {
+              el.jobErrorBox.hidden = false;
+              el.jobErrorBox.textContent = String(err.message || err);
+            });
+          });
+          el.artifactBar.appendChild(btn);
+        })(artifacts[i]);
+      }
+    }
+
+    el.markdownPreview.textContent = detail.markdown_preview ? detail.markdown_preview : t("noPreviewYet");
+  }
+
+  function renderJobList(jobs) {
+    clearNode(el.historyList);
+    if (!jobs || !jobs.length) {
+      var empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = t("noJobsYet");
+      el.historyList.appendChild(empty);
+      return;
+    }
+    for (var i = 0; i < jobs.length; i += 1) {
+      (function (job) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "history-item" + (job.job_id === state.activeJobId ? " is-active" : "");
+
+        var meta = document.createElement("div");
+        meta.className = "history-meta";
+        var idSpan = document.createElement("span");
+        idSpan.className = "history-id";
+        idSpan.textContent = job.job_id;
+        meta.appendChild(idSpan);
+
+        var subSpan = document.createElement("span");
+        subSpan.className = "history-sub";
+        subSpan.textContent = (job.source_display || "") + (job.updated_at ? " · " + job.updated_at : "");
+        meta.appendChild(subSpan);
+        btn.appendChild(meta);
+
+        var pill = document.createElement("span");
+        pill.className = "pill " + (job.status || "");
+        pill.textContent = job.status || "unknown";
+        btn.appendChild(pill);
+
+        btn.addEventListener("click", function () {
+          loadJobDetail(job.job_id);
+        });
+        el.historyList.appendChild(btn);
+      })(jobs[i]);
+    }
+  }
+
+  async function refreshJobs() {
+    var resp = await apiFetch("/api/jobs");
+    if (!resp.ok) return;
+    var data = await resp.json();
+    renderJobList(data.jobs || []);
+  }
+
+  function stopPolling() {
+    if (state.pollTimer !== null) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  async function loadJobDetail(jobId) {
+    stopPolling();
+    var resp = await apiFetch("/api/jobs/" + encodeURIComponent(jobId));
+    if (!resp.ok) return;
+    var detail = await resp.json();
+    renderJobDetail(detail);
+    refreshJobs();
+    if (!state.stopped && (detail.status === "queued" || detail.status === "running")) {
+      state.pollTimer = setTimeout(function () {
+        loadJobDetail(jobId);
+      }, 1500);
+    }
+  }
+
+  async function startExtraction() {
+    if (state.stopped || state.busy) return;
+    el.submitErrorBox.hidden = true;
+    el.submitErrorBox.textContent = "";
+
+    var formats = [];
+    if (el.fmtMd.checked) formats.push("md");
+    if (el.fmtDocx.checked) formats.push("docx");
+    if (el.fmtJson.checked) formats.push("json");
+    if (!formats.length) {
+      el.submitErrorBox.hidden = false;
+      el.submitErrorBox.textContent = t("errNoFormat");
+      return;
+    }
+
+    var payload = {
+      mode: el.modeSelect.value,
+      enhance: el.enhanceSelect.value,
+      dewarp: el.dewarpSelect.value,
+      dedup_burst: el.dedupBurstChk.checked,
+      formats: formats,
+      generate_report: el.generateReportChk.checked,
+      lang: lang,
+      provider: el.providerSelect.value,
+      base_url: el.baseUrlInput.value.trim(),
+      model: el.modelInput.value.trim(),
+      api_key: el.apiKeyInput.value.trim()
+    };
+
+    state.busy = true;
+    el.startBtn.disabled = true;
+    try {
+      if (state.sourceTab === "upload") {
+        if (!state.files.length) {
+          throw new Error(t("errNoSource"));
+        }
+        payload.upload_id = await uploadAllFiles();
+      } else {
+        var sp = el.sourcePathInput.value.trim();
+        if (!sp) {
+          throw new Error(t("errNoSource"));
+        }
+        payload.source_path = sp;
+      }
+
+      var resp = await apiFetch("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      var data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.detail || data.error || ("HTTP " + resp.status));
+      }
+      await loadJobDetail(data.job_id);
+    } catch (err) {
+      el.submitErrorBox.hidden = false;
+      el.submitErrorBox.textContent = String(err.message || err);
+    } finally {
+      state.busy = false;
+      el.startBtn.disabled = state.stopped;
+    }
+  }
+
+  async function testVlmConnection() {
+    el.vlmStatusBox.hidden = false;
+    el.vlmStatusBox.className = "alert";
+    el.vlmStatusBox.textContent = t("testing");
+    try {
+      var resp = await apiFetch("/api/check-vlm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: el.providerSelect.value,
+          base_url: el.baseUrlInput.value.trim(),
+          model: el.modelInput.value.trim(),
+          api_key: el.apiKeyInput.value.trim()
+        })
+      });
+      var data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.detail || data.error || ("HTTP " + resp.status));
+      }
+      var summary = (data.ok ? t("vlmOk") : t("vlmFail")) +
+        " · " + (data.provider || "") +
+        (typeof data.latency_ms === "number" ? " (" + data.latency_ms + " ms)" : "");
+      if (data.error) summary += " — " + data.error;
+      if (data.hint) summary += " · " + data.hint;
+      el.vlmStatusBox.className = "alert " + (data.ok ? "ok" : "error");
+      el.vlmStatusBox.textContent = summary;
+    } catch (err) {
+      el.vlmStatusBox.className = "alert error";
+      el.vlmStatusBox.textContent = String(err.message || err);
+    }
+  }
+
+  async function stopServer() {
+    if (state.stopped) return;
+    stopPolling();
+    try {
+      await apiFetch("/api/shutdown", { method: "POST", body: "" });
+    } catch (e) {}
+    state.stopped = true;
+    el.startBtn.disabled = true;
+    el.stopServerBtn.disabled = true;
+    el.testVlmBtn.disabled = true;
+    el.serverStatePill.textContent = t("serverStopped");
+    el.serverStatePill.className = "pill failed";
+    el.submitErrorBox.hidden = false;
+    el.submitErrorBox.textContent = t("errStopped");
+  }
+
+  function populateProviders(providers, defaults) {
+    clearNode(el.providerSelect);
+    state.providers = providers || [];
+    state.providerMap = {};
+    for (var i = 0; i < state.providers.length; i += 1) {
+      var p = state.providers[i];
+      state.providerMap[p.name] = p;
+      var opt = document.createElement("option");
+      opt.value = p.name;
+      opt.textContent = p.name;
+      el.providerSelect.appendChild(opt);
+    }
+    if (defaults) {
+      if (defaults.provider) el.providerSelect.value = defaults.provider;
+      if (defaults.base_url) el.baseUrlInput.value = defaults.base_url;
+      if (defaults.model) el.modelInput.value = defaults.model;
+      state.hasServerKey = Boolean(defaults.has_api_key);
+      el.enhanceSelect.value = defaults.enhance || "auto";
+      el.dewarpSelect.value = defaults.dewarp || "auto";
+      el.dedupBurstChk.checked = Boolean(defaults.dedup_burst);
+      el.generateReportChk.checked = defaults.generate_report !== false;
+      var fmts = Array.isArray(defaults.formats) ? defaults.formats : ["md"];
+      el.fmtMd.checked = fmts.indexOf("md") !== -1;
+      el.fmtDocx.checked = fmts.indexOf("docx") !== -1;
+      el.fmtJson.checked = fmts.indexOf("json") !== -1;
+    }
+    el.serverKeyHint.textContent = state.hasServerKey ? t("serverKeyPresent") : t("serverKeyMissing");
+  }
+
+  async function boot() {
+    loadStudioConfig();
+    el.brandSub.textContent = "127.0.0.1 · v" + (VERSION || "dev");
+    applyLocale();
+
+    el.langToggleBtn.addEventListener("click", function () {
+      lang = lang === "zh" ? "en" : "zh";
+      applyLocale();
+    });
+    el.themeToggleBtn.addEventListener("click", function () {
+      var cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+      var next = cur === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      try { localStorage.setItem("vs_studio_theme", next); } catch (e) {}
+    });
+    el.stopServerBtn.addEventListener("click", stopServer);
+    el.tabUpload.addEventListener("click", function () { switchSourceTab("upload"); });
+    el.tabLocal.addEventListener("click", function () { switchSourceTab("local"); });
+
+    el.dropzone.addEventListener("click", function () { el.fileInput.click(); });
+    el.dropzone.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        el.fileInput.click();
+      }
+    });
+    el.fileInput.addEventListener("change", function () {
+      addFiles(el.fileInput.files);
+      el.fileInput.value = "";
+    });
+    el.dropzone.addEventListener("dragover", function (ev) {
+      ev.preventDefault();
+      el.dropzone.classList.add("is-drag");
+    });
+    el.dropzone.addEventListener("dragleave", function () {
+      el.dropzone.classList.remove("is-drag");
+    });
+    el.dropzone.addEventListener("drop", function (ev) {
+      ev.preventDefault();
+      el.dropzone.classList.remove("is-drag");
+      if (ev.dataTransfer && ev.dataTransfer.files) {
+        addFiles(ev.dataTransfer.files);
+      }
+    });
+
+    el.providerSelect.addEventListener("change", function () {
+      var preset = state.providerMap[el.providerSelect.value];
+      if (preset) {
+        el.baseUrlInput.value = preset.base_url || "";
+        el.modelInput.value = preset.model || "";
+      }
+    });
+    el.testVlmBtn.addEventListener("click", testVlmConnection);
+    el.startBtn.addEventListener("click", startExtraction);
+    el.refreshJobsBtn.addEventListener("click", refreshJobs);
+
+    try {
+      var resp = await apiFetch("/api/config");
+      if (resp.ok) {
+        var cfg = await resp.json();
+        populateProviders(cfg.providers || [], cfg.defaults || {});
+        renderJobList(cfg.recent_jobs || []);
+      } else {
+        jsErrors.push("Config load failed: HTTP " + resp.status);
+      }
+    } catch (e) {
+      jsErrors.push(String((e && e.message) || e || "Config fetch failed"));
+    }
+
+    document.documentElement.setAttribute("data-booted", "true");
+    document.documentElement.setAttribute("data-js-errors", String(jsErrors.length));
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function () { boot(); });
+  } else {
+    boot();
+  }
+})();
+</script>
+</body>
+</html>

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -142,7 +143,12 @@ def _has_hidden_segment(relative_parts: Sequence[str]) -> bool:
     return any(part.startswith(".") for part in relative_parts)
 
 
+_HEIF_REGISTER_LOCK = threading.Lock()
+_REGISTERED_HEIF_MODULE: Any = None
+
+
 def _register_heif_if_needed(paths: Sequence[Path]) -> None:
+    global _REGISTERED_HEIF_MODULE
     if not any(path.suffix.lower() in HEIF_EXTENSIONS for path in paths):
         return
     try:
@@ -150,9 +156,13 @@ def _register_heif_if_needed(paths: Sequence[Path]) -> None:
     except ImportError as exc:
         raise RuntimeError(
             "HEIC/HEIF photos require the optional 'pillow-heif' package. "
-            "Install it (`pip install pillow-heif`) or convert the photos to JPG/PNG and retry."
+            'Install it (`pip install "video-scribe[heic]"` or `pip install pillow-heif`) '
+            "or convert the photos to JPG/PNG and retry."
         ) from exc
-    pillow_heif.register_heif_opener()
+    with _HEIF_REGISTER_LOCK:
+        if _REGISTERED_HEIF_MODULE is not pillow_heif:
+            pillow_heif.register_heif_opener()
+            _REGISTERED_HEIF_MODULE = pillow_heif
 
 
 def _clean_exif_string(raw: Any) -> str | None:

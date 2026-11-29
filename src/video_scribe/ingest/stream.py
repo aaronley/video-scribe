@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import math
+import os
 import shutil
 import subprocess
+import tempfile
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from video_scribe.ingest.probe import probe_video
 from video_scribe.schemas.video import ROIBox, VideoMeta
@@ -347,3 +351,217 @@ def capture_full_res_frame(
         f"FFmpeg frame capture failed at {timestamp_sec:.3f}s for {path.name} "
         f"after {len(attempted)} attempts (last at {attempted[-1]:.3f}s): {detail}"
     )
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    for attempt in range(3):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(0.05)
+
+
+def _capture_chunk_single_fallback(
+    video_path: Path,
+    chunk: Sequence[tuple[int, float, Path]],
+    *,
+    roi_crop: ROIBox | None,
+    image_format: str,
+    results: list[tuple[int, int] | None],
+) -> None:
+    for idx, ts_val, target in chunk:
+        results[idx] = capture_full_res_frame(
+            video_path,
+            ts_val,
+            target,
+            roi_crop=roi_crop,
+            image_format=image_format,
+        )
+
+
+def capture_full_res_frames_batch(
+    video_path: Path,
+    items: Sequence[tuple[float, Path]],
+    *,
+    roi_crop: ROIBox | None = None,
+    image_format: str = "png",
+    chunk_size: int = 24,
+    max_chunk_span_sec: float = 120.0,
+    max_avg_gap_sec: float = 15.0,
+    max_step_gap_sec: float = 30.0,
+) -> list[tuple[int, int]]:
+    """Capture multiple full-resolution frames using chunked VFR ``select`` batches.
+
+    Falls back per-item to :func:`capture_full_res_frame` on isolated chunks or
+    any FFmpeg/decode failure so no frame is ever lost or corrupted.
+    """
+    fmt = image_format.lower().lstrip(".")
+    codec_args = _IMAGE_CODECS.get(fmt)
+    if codec_args is None:
+        raise ValueError(f"Unsupported image_format: {image_format!r}")
+    if chunk_size < 2:
+        raise ValueError("chunk_size must be at least 2")
+    if max_chunk_span_sec <= 0.0:
+        raise ValueError("max_chunk_span_sec must be strictly positive")
+    if max_avg_gap_sec <= 0.0:
+        raise ValueError("max_avg_gap_sec must be strictly positive")
+    if max_step_gap_sec <= 0.0:
+        raise ValueError("max_step_gap_sec must be strictly positive")
+
+    normalized_items: list[tuple[int, float, Path]] = []
+    for idx, (ts, output_path) in enumerate(items):
+        ts_val = float(ts)
+        if not math.isfinite(ts_val) or ts_val < 0.0:
+            raise ValueError("timestamp_sec must be finite and non-negative")
+        normalized_items.append((idx, ts_val, Path(output_path)))
+
+    if not normalized_items:
+        return []
+
+    path = Path(video_path)
+    chunks: list[list[tuple[int, float, Path]]] = []
+    current: list[tuple[int, float, Path]] = []
+    for entry in normalized_items:
+        _idx, ts_val, _target = entry
+        if not current:
+            current.append(entry)
+            continue
+        chunk_start_ts = current[0][1]
+        prev_ts = current[-1][1]
+        step_gap = ts_val - prev_ts
+        span = ts_val - chunk_start_ts
+        avg_gap = span / len(current)
+        if (
+            len(current) >= chunk_size
+            or step_gap <= 1e-4
+            or step_gap > max_step_gap_sec
+            or span > max_chunk_span_sec
+            or avg_gap > max_avg_gap_sec
+        ):
+            chunks.append(current)
+            current = [entry]
+        else:
+            current.append(entry)
+    if current:
+        chunks.append(current)
+
+    results: list[tuple[int, int] | None] = [None] * len(normalized_items)
+
+    for chunk in chunks:
+        if len(chunk) == 1:
+            _capture_chunk_single_fallback(
+                path,
+                chunk,
+                roi_crop=roi_crop,
+                image_format=fmt,
+                results=results,
+            )
+            continue
+
+        t_0 = chunk[0][1]
+        t_last = chunk[-1][1]
+        seek_start = max(0.0, t_0 - 0.5)
+        clip_dur = (t_last - seek_start) + 1.0
+        rel_targets = [max(0.0, ts_val - seek_start) for _idx, ts_val, _target in chunk]
+
+        select_terms: list[str] = []
+        for i, r_i in enumerate(rel_targets):
+            if i == 0:
+                select_terms.append(
+                    f"(isnan(prev_t)*gte(t,{r_i:.6f})+lt(prev_t,{r_i:.6f})*gte(t,{r_i:.6f}))"
+                )
+            else:
+                select_terms.append(f"(lt(prev_t,{r_i:.6f})*gte(t,{r_i:.6f}))")
+        select_expr = "+".join(select_terms)
+        vf = f"select='{select_expr}'"
+        if roi_crop is not None:
+            vf += f",crop={roi_crop.width}:{roi_crop.height}:{roi_crop.x}:{roi_crop.y}"
+
+        first_parent = chunk[0][2].parent
+        tmp_dir: Path | None = None
+        batch_ok = False
+        ffmpeg_exe = _ffmpeg_executable()
+        try:
+            first_parent.mkdir(parents=True, exist_ok=True)
+            tmp_dir = Path(tempfile.mkdtemp(prefix=".batch_grab_", dir=str(first_parent)))
+            output_pattern = str(tmp_dir / f"%05d.{fmt}")
+            command = [
+                ffmpeg_exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-ss",
+                f"{seek_start:.6f}",
+                "-i",
+                str(path),
+                "-t",
+                f"{clip_dur:.6f}",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf",
+                vf,
+                "-fps_mode",
+                "vfr",
+                *codec_args,
+                output_pattern,
+            ]
+            completed = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                shell=False,
+                timeout=_SUBPROCESS_TIMEOUT_SEC,
+            )
+            if completed.returncode == 0:
+                written = sorted(tmp_dir.glob(f"*.{fmt}"))
+                if len(written) == len(chunk):
+                    verified: list[tuple[Path, tuple[int, int]]] = []
+                    for written_path in written:
+                        with Image.open(written_path) as im:
+                            im.load()
+                            size = (int(im.width), int(im.height))
+                        if size[0] <= 0 or size[1] <= 0:
+                            raise ValueError("Invalid captured image dimensions")
+                        verified.append((written_path, size))
+                    for (idx, _ts_val, dest_path), (written_path, size) in zip(
+                        chunk, verified, strict=True
+                    ):
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        _replace_with_retry(written_path, dest_path)
+                        results[idx] = size
+                    batch_ok = True
+        except (
+            subprocess.TimeoutExpired,
+            OSError,
+            UnidentifiedImageError,
+            Image.DecompressionBombError,
+            ValueError,
+            SyntaxError,
+            EOFError,
+        ):
+            batch_ok = False
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        if not batch_ok:
+            _capture_chunk_single_fallback(
+                path,
+                chunk,
+                roi_crop=roi_crop,
+                image_format=fmt,
+                results=results,
+            )
+
+    final_sizes: list[tuple[int, int]] = []
+    for size in results:
+        if size is None:  # pragma: no cover - defensive invariant
+            raise FFmpegStreamError("Missing captured frame result in batch capture")
+        final_sizes.append(size)
+    return final_sizes

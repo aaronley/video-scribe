@@ -1,0 +1,37 @@
+# Pure-offline OCR / layout HTTP sidecar backend (PaddleOCR-VL, MinerU, or custom IR).
+#
+# Run your OCR/layout sidecar service in its own isolated environment (Python/CUDA/
+# PaddlePaddle/PyTorch stay outside Video-Scribe) and expose:
+#   - GET  http://127.0.0.1:8100/health               -> {"status": "ok"}
+#   - POST http://127.0.0.1:8100/v1/recognize-batch   -> Native IR / MinerU / PaddleOCR-VL JSON
+# (If /health returns 404, Video-Scribe falls back to GET /v1/models.)
+#
+# Verify with: video-scribe check-vlm -c config/local_sidecar.yaml
+# Extract with: video-scribe extract <video> -c config/local_sidecar.yaml
+#
+# Note: Pure-offline OCR sidecars do not expose a chat-completions endpoint, so the
+# LLM boundary arbiter is bypassed and `revise --vlm` is disabled (use `--apply-patch`).
+
+recognition:
+  provider: sidecar
+  base_url: http://127.0.0.1:8100
+  model: sidecar-ocr
+  batch_size_scroll: 1
+  batch_size_page: 2
+  max_image_long_edge: 2048
+  concurrency: 1
+  use_sequential_anchor: true
+  request_timeout_sec: 300.0
+  image_detail: omit
+  # No API key is needed for loopback http://127.0.0.1:8100.
+  # For non-loopback sidecar URLs, set recognition.api_key or VIDEO_SCRIBE_VLM_API_KEY.
+
+# Screen-photo enhancement runs on the CPU before frames are encoded and sent.
+ingest:
+  photo_enhance: auto
+
+stitching:
+  enable_llm_arbiter: false
+
+export:
+  photo_enhance: auto

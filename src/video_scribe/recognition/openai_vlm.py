@@ -1023,6 +1023,11 @@ def check_vlm_endpoint(
 
     An unconfigured remote backend performs zero network I/O.
     """
+    if config.provider == "sidecar":
+        from video_scribe.recognition.sidecar import check_sidecar_endpoint
+
+        return check_sidecar_endpoint(config, timeout_sec=timeout_sec, transport=transport)
+
     is_local = is_local_endpoint(config.base_url)
     if not recognition_is_configured(config):
         return VLMHealthCheck(

@@ -96,6 +96,7 @@ jobs:
               "video_scribe/export/templates/inspection_report.html",
               "video_scribe/export/templates/vendor/mermaid.min.js",
               "video_scribe/export/templates/vendor/LICENSE-mermaid.txt",
+              "video_scribe/web/templates/studio.html",
               "LICENSE",
           ]
           hits = {
