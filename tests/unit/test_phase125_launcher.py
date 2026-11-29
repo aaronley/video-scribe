@@ -29,14 +29,69 @@ COMMAND_PATH = REPO_ROOT / "scripts" / "launch-studio.command"
 
 
 def _read_win_shortcut(lnk_path: Path) -> dict[str, str]:
-    """Read back a real Windows .lnk shortcut using WScript.Shell."""
+    """Read back a real Windows .lnk shortcut using pure-Unicode IShellLinkW."""
     ps_script = (
-        "$ws = New-Object -ComObject WScript.Shell; "
-        "$sc = $ws.CreateShortcut($env:VS_LNK_PATH); "
-        "Write-Output ('TARGET=' + $sc.TargetPath); "
-        "Write-Output ('ARGS=' + $sc.Arguments); "
-        "Write-Output ('WORKDIR=' + $sc.WorkingDirectory); "
-        "Write-Output ('DESC=' + $sc.Description)"
+        "$ErrorActionPreference = 'Stop'; "
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$cs = @'\n"
+        "using System;\n"
+        "using System.Runtime.InteropServices;\n"
+        "using System.Runtime.InteropServices.ComTypes;\n"
+        "using System.Text;\n"
+        '[ComImport, Guid("00021401-0000-0000-C000-000000000046")]\n'
+        "public class VsShellLinkTest {}\n"
+        "[ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), "
+        'Guid("000214F9-0000-0000-C000-000000000046")]\n'
+        "public interface IVsShellLinkWTest {\n"
+        "    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, "
+        "int cchMaxPath, IntPtr pfd, int fFlags);\n"
+        "    void GetIDList(out IntPtr ppidl);\n"
+        "    void SetIDList(IntPtr pidl);\n"
+        "    void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, "
+        "int cchMaxName);\n"
+        "    void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);\n"
+        "    void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, "
+        "int cchMaxPath);\n"
+        "    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);\n"
+        "    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, "
+        "int cchMaxPath);\n"
+        "    void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);\n"
+        "    void GetHotkey(out short pwHotkey);\n"
+        "    void SetHotkey(short wHotkey);\n"
+        "    void GetShowCmd(out int piShowCmd);\n"
+        "    void SetShowCmd(int iShowCmd);\n"
+        "    void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder p, "
+        "int cch, out int piIcon);\n"
+        "    void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string p, int iIcon);\n"
+        "    void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, "
+        "int dwReserved);\n"
+        "    void Resolve(IntPtr hwnd, int fFlags);\n"
+        "    void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);\n"
+        "}\n"
+        "public static class VsLnkReader {\n"
+        "    public static string[] Read(string lnkPath) {\n"
+        "        var link = (IVsShellLinkWTest)new VsShellLinkTest();\n"
+        "        ((IPersistFile)link).Load(lnkPath, 0);\n"
+        "        var target = new StringBuilder(1024);\n"
+        "        var args = new StringBuilder(4096);\n"
+        "        var workdir = new StringBuilder(1024);\n"
+        "        var desc = new StringBuilder(1024);\n"
+        "        link.GetPath(target, target.Capacity, IntPtr.Zero, 0);\n"
+        "        link.GetArguments(args, args.Capacity);\n"
+        "        link.GetWorkingDirectory(workdir, workdir.Capacity);\n"
+        "        link.GetDescription(desc, desc.Capacity);\n"
+        "        return new string[] {\n"
+        "            target.ToString(), args.ToString(), workdir.ToString(), desc.ToString()\n"
+        "        };\n"
+        "    }\n"
+        "}\n"
+        "'@\n"
+        "Add-Type -TypeDefinition $cs; "
+        "$vals = [VsLnkReader]::Read($env:VS_LNK_PATH); "
+        "Write-Output ('TARGET=' + $vals[0]); "
+        "Write-Output ('ARGS=' + $vals[1]); "
+        "Write-Output ('WORKDIR=' + $vals[2]); "
+        "Write-Output ('DESC=' + $vals[3])"
     )
     env = os.environ.copy()
     env["VS_LNK_PATH"] = str(lnk_path)
@@ -222,10 +277,11 @@ def test_install_and_remove_desktop_shortcut_windows_real_lnk(tmp_path: Path) ->
     if sys.platform != "win32":
         pytest.skip("Real .lnk COM creation only runs on Windows")
 
-    # Include spaces, single quote, $, and CJK characters to verify injection safety
-    special_dir = tmp_path / "桌面 测试's $Studio"
-    work_dir = tmp_path / "工作 目录's $data" / "work"
-    output_dir = tmp_path / "输出 目录" / "output"
+    # Include spaces, single quote, $, CJK, Hangul, and accented Latin to verify
+    # locale-independent Unicode safety across both CP936 and CP1252 Windows systems.
+    special_dir = tmp_path / "桌面 测试's $Studio 한국어 café"
+    work_dir = tmp_path / "工作 目录's $data 한국어" / "work"
+    output_dir = tmp_path / "输出 目录 café" / "output"
 
     result = install_desktop_shortcut(
         target_dir=special_dir,
