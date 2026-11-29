@@ -1,0 +1,34 @@
+name: Feature Request
+description: Suggest an improvement or a new capability for Video-Scribe.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Please describe the problem you are trying to solve before proposing an implementation.
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case
+      description: What are you trying to accomplish, and why is the current behavior insufficient?
+      placeholder: Describe the recording, photo set, or document workflow that motivates this request.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed CLI or UX
+      description: How would you like this to work? Include example commands, flags, or output if you have them.
+      placeholder: |
+        uv run video-scribe extract input.mp4 --new-option auto
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you have tried or considered.
+    validations:
+      required: false

@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a reproducible problem with Video-Scribe.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please search existing issues first, and never include API keys or other secrets in this form.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What went wrong, in one or two sentences?
+      placeholder: A clear and concise description of the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Reproduction command
+      description: The exact CLI command (or minimal steps) that triggers the issue.
+      placeholder: |
+        uv run video-scribe extract demo.mp4 -o output/demo --dewarp auto
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS and Python version
+      description: Your operating system and the output of `python --version`.
+      placeholder: Windows 11, Python 3.12.4
+    validations:
+      required: true
+  - type: input
+    id: vlm-provider
+    attributes:
+      label: VLM provider
+      description: Which recognition backend were you using? Cloud OpenAI-compatible, or a local preset?
+      placeholder: openai_compatible / ollama / lmstudio / vllm / llama_cpp
+    validations:
+      required: false
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead? Include error messages where relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and output
+      description: Paste relevant logs, stack traces, or benchmark output. Redact paths, tokens, and document content as needed.
+      render: shell
+    validations:
+      required: false
