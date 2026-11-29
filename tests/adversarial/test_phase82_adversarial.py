@@ -591,6 +591,7 @@ window.addEventListener("DOMContentLoaded", () => {
             [
                 str(browser),
                 "--headless",
+                "--no-sandbox",
                 "--disable-gpu",
                 "--disable-extensions",
                 "--no-first-run",
@@ -730,6 +731,7 @@ def test_browser_toc_navigation_and_toggle(tmp_path: Path) -> None:
         [
             str(browser),
             "--headless",
+            "--no-sandbox",
             "--disable-gpu",
             "--disable-extensions",
             "--no-first-run",

@@ -755,6 +755,7 @@ def _run_headless(page_html: Path, script: str, tmp_path: Path) -> list[dict[str
         [
             str(browser),
             "--headless",
+            "--no-sandbox",
             "--disable-gpu",
             "--disable-extensions",
             "--no-first-run",

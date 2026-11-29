@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from collections.abc import Sequence
@@ -578,9 +579,10 @@ class TestEndToEndBatchExtractAndCLI:
             env={"COLUMNS": "160", "NO_COLOR": "1"},
         )
         assert res_help.exit_code == 0
-        assert "--subtitles" in res_help.output
-        assert "--asr-model" in res_help.output
-        assert "--continue-on-error" in res_help.output
+        plain_help = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res_help.output)
+        assert "--subtitles" in plain_help
+        assert "--asr-model" in plain_help
+        assert "--continue-on-error" in plain_help
 
         dummy_dir = tmp_path / "d"
         dummy_dir.mkdir()

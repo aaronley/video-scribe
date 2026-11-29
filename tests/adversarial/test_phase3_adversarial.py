@@ -945,6 +945,7 @@ def test_svg_sanitizer_and_lightbox_clone_in_real_dom(tmp_path: Path) -> None:
         [
             str(browser),
             "--headless",
+            "--no-sandbox",
             "--disable-gpu",
             "--disable-extensions",
             "--no-first-run",
@@ -1222,6 +1223,7 @@ def test_per_block_revision_notes_in_real_dom(tmp_path: Path) -> None:
         [
             str(browser),
             "--headless",
+            "--no-sandbox",
             "--disable-gpu",
             "--disable-extensions",
             "--no-first-run",
