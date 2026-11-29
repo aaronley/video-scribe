@@ -10,7 +10,7 @@
 
 **Video-Scribe** 面向任意时长的文档录屏（MP4 / MKV / MOV / WebM）、有序照片/截图合集以及混合素材目录，导出高保真 **Markdown**、**Word (`.docx`)**、结构化 **JSON IR** 与可交互的离线抽检报告。两阶段流式流水线保持内存恒定，任意中断均可续跑且不重复消耗 VLM 额度，并自动缝合跨页断裂的结构。
 
-![Video-Scribe 流水线对比](docs/assets/showcase_pipeline_comparison.png)
+![Video-Scribe 端到端演示](docs/assets/demo_walkthrough.gif)
 
 ## 核心能力
 
@@ -21,6 +21,8 @@
 - **批量合集与讲师旁注**：`batch-extract` 将混合视频与照片子目录合并为一本带统一目录的文档，并把字幕（`.srt` / `.vtt` / Whisper JSON）或 ASR 转写按时间戳挂载为讲师脚注。
 - **云端与本地 VLM 通用**：兼容任意 OpenAI 协议端点，内置 `openai_compatible`、`ollama`、`lmstudio`、`vllm`、`llama_cpp` 预设，并提供 `check-vlm` 连通性探针。
 
+![Video-Scribe 流水线前后对比](docs/assets/showcase_pipeline_comparison.png)
+
 ## 交互式离线抽检报告
 
 ![离线抽检报告](docs/assets/showcase_inspection_report.png)
@@ -29,13 +31,19 @@
 
 ## 安装与环境准备
 
-- **必需**：Python 3.11–3.12 与 [`uv`](https://docs.astral.sh/uv/)
+- **必需**：Python 3.11–3.12（`pip` 或 [`uv`](https://docs.astral.sh/uv/)）
 - **按需可选**：
   - `ffmpeg` / `ffprobe` — 处理视频录屏与音频提取时必需
   - `pandoc` — 导出带原生可编辑 OMML 公式的 `.docx` 时推荐（缺失时回退 `python-docx`）
   - 本机 Chromium / Edge / Chrome — 将 Mermaid 图表渲染进 `.docx`（缺失时回退原图裁剪或源码）
 
 ```bash
+# 从 PyPI 安装（或通过 uvx 直接免安装运行）
+pip install video-scribe
+# 或: uv tool install video-scribe   |   uvx video-scribe --help
+
+# 或从源码安装（开发模式）
+git clone https://github.com/aaronley/video-scribe.git && cd video-scribe
 uv sync --extra dev
 cp .env.example .env   # Windows PowerShell 可用: copy .env.example .env
 # 随后填写 VIDEO_SCRIBE_VLM_BASE_URL / VIDEO_SCRIBE_VLM_API_KEY / VIDEO_SCRIBE_VLM_MODEL

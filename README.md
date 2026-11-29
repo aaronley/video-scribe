@@ -10,7 +10,7 @@
 
 **Video-Scribe** turns screen recordings of any length (MP4 / MKV / MOV / WebM), ordered photo or screenshot sets, and mixed material folders into faithful **Markdown**, **Word (`.docx`)**, structured **JSON IR**, and an interactive offline review report. A two-stage streaming pipeline keeps memory flat, resumes after any interruption without re-spending VLM credits, and heals structure that was split across pages.
 
-![Video-Scribe Pipeline Showcase](docs/assets/showcase_pipeline_comparison.png)
+![Video-Scribe End-to-End Walkthrough](docs/assets/demo_walkthrough.gif)
 
 ## Key Capabilities
 
@@ -21,6 +21,8 @@
 - **Batch collections and lecturer notes** — `batch-extract` merges mixed video and photo sub-folders into one book with a unified table of contents, and attaches subtitles (`.srt` / `.vtt` / Whisper JSON) or ASR transcripts as timestamped lecturer footnotes.
 - **Cloud and local VLMs** — any OpenAI-compatible endpoint plus built-in `openai_compatible`, `ollama`, `lmstudio`, `vllm`, and `llama_cpp` presets, with a `check-vlm` connectivity probe.
 
+![Video-Scribe Pipeline Before/After](docs/assets/showcase_pipeline_comparison.png)
+
 ## Interactive Offline Inspection Report
 
 ![Offline Inspection Report](docs/assets/showcase_inspection_report.png)
@@ -29,13 +31,19 @@ One self-contained HTML file — keyframe film strip on the left, block-by-block
 
 ## Requirements & Installation
 
-- **Required**: Python 3.11–3.12 and [`uv`](https://docs.astral.sh/uv/)
+- **Required**: Python 3.11–3.12 (`pip` or [`uv`](https://docs.astral.sh/uv/))
 - **Optional**:
   - `ffmpeg` / `ffprobe` — required for video recordings and audio extraction
   - `pandoc` — recommended for `.docx` export with native editable OMML equations (falls back to `python-docx`)
   - A local Chromium / Edge / Chrome — renders Mermaid diagrams into `.docx` (falls back to the original crop or source)
 
 ```bash
+# Install from PyPI (or run directly with uvx)
+pip install video-scribe
+# or: uv tool install video-scribe   |   uvx video-scribe --help
+
+# Or install from source for development
+git clone https://github.com/aaronley/video-scribe.git && cd video-scribe
 uv sync --extra dev
 cp .env.example .env   # Windows PowerShell: copy .env.example .env
 # then set VIDEO_SCRIBE_VLM_BASE_URL / VIDEO_SCRIBE_VLM_API_KEY / VIDEO_SCRIBE_VLM_MODEL

@@ -88,3 +88,19 @@ Please do not report security vulnerabilities in a public issue. Follow [SECURIT
 ## Release History
 
 See [CHANGELOG.md](CHANGELOG.md) for what has shipped.
+
+## Releasing to PyPI (Maintainers)
+
+Releases are published via PyPI Trusted Publishing (OIDC) by [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+1. **One-time PyPI Trusted Publisher setup** on `https://pypi.org/manage/account/publishing/`:
+   - **PyPI Project Name:** `video-scribe`
+   - **Owner:** `aaronley`
+   - **Repository name:** `video-scribe`
+   - **Workflow name:** `release.yml`
+   - **Environment name:** `pypi` (configure a matching `pypi` environment in GitHub repository settings)
+2. **Release steps:**
+   1. Bump `version` in `pyproject.toml` and update `CHANGELOG.md`.
+   2. Commit the changes on `main`.
+   3. Tag the release: `git tag -a vX.Y.Z -m "Video-Scribe vX.Y.Z"`.
+   4. Push `main` and the tag: `git push origin main vX.Y.Z`.

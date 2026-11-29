@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Verify tag matches pyproject.toml version
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          uv run --no-project python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG_NAME"]
+          tag_version = tag.removeprefix("v")
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_version = pyproject["project"]["version"]
+          if tag_version != pkg_version:
+              raise SystemExit(
+                  f"Tag {tag!r} (version {tag_version!r}) does not match pyproject.toml version {pkg_version!r}"
+              )
+          print(f"Verified tag {tag} matches pyproject.toml version {pkg_version}")
+          PY
+
+      - name: Build sdist and wheel
+        shell: bash
+        run: |
+          rm -rf dist
+          uv build
+
+      - name: Verify wheel contains bundled templates and licenses
+        shell: bash
+        run: |
+          uv run --no-project python - <<'PY'
+          import glob
+          import sys
+          import zipfile
+
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(wheels) == 1, f"Expected 1 wheel, found: {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, found: {sdists}"
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+
+          required = [
+              "video_scribe/export/templates/inspection_report.html",
+              "video_scribe/export/templates/vendor/mermaid.min.js",
+              "video_scribe/export/templates/vendor/LICENSE-mermaid.txt",
+              "LICENSE",
+          ]
+          hits = {
+              req: [n for n in names if n == req or n.endswith("/" + req)]
+              for req in required
+          }
+          for req, found in hits.items():
+              print(f"{req}: {found}")
+          print(f"sdist: {sdists[0]}")
+          sys.exit(0 if all(hits.values()) else 1)
+          PY
+
+      - name: Upload release distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/*
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/video-scribe
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download release distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish package to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  github-release:
+    name: Create GitHub Release
+    needs: [build, publish-pypi]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download release distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Video-Scribe $TAG" --generate-notes
+          fi
