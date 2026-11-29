@@ -1509,13 +1509,25 @@ def test_phase13_p1_wiring_paths_controls_and_failed_artifacts(tmp_path: Path) -
         "gemini",
         "openai",
         "openrouter",
+        "opencode_zen",
+        "opencode_go",
         "xai",
         "groq",
         "together",
         "deepseek",
         "custom",
     }.issubset(cloud_ids)
-    for pid in ("qwen", "zhipu", "volcengine", "siliconflow", "gemini", "openai", "openrouter"):
+    for pid in (
+        "qwen",
+        "zhipu",
+        "volcengine",
+        "siliconflow",
+        "gemini",
+        "openai",
+        "openrouter",
+        "opencode_zen",
+        "opencode_go",
+    ):
         assert PRESETS_BY_ID[pid]["base_url"].startswith("https://")
         assert PRESETS_BY_ID[pid]["models"]
         assert PRESETS_BY_ID[pid].get("key_url", "").startswith("https://")
