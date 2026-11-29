@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-29
+
+Patch release fixing Windows `.lnk` desktop shortcut creation on non-CJK system locales.
+
+### Fixed
+
+- Replaced `WScript.Shell.CreateShortcut` (which marshals `.lnk` paths through the legacy Windows ANSI code page `CP_ACP`) with the native pure-Unicode `IShellLinkW` + `IPersistFile` COM interface in `video-scribe install-shortcut`, ensuring CJK, Hangul, and accented Unicode paths work reliably on English (`en-US` / CP1252) and international Windows installations.
+
 ## [0.3.0] - 2026-11-29
 
 Adds the built-in zero-dependency MCP server, Docker full-stack deployment, Web Studio v2 batch collection & live review-to-revision loop, one-click Web Studio launcher & desktop shortcuts, and automated portable Windows ZIP releases.
@@ -77,7 +85,8 @@ Initial public open-source release.
 - Sidecar subtitle (`.srt` / `.vtt` / Whisper JSON) and cached ASR lecturer footnotes.
 - Zero-API synthetic `video-scribe benchmark` regression suite.
 
-[Unreleased]: https://github.com/aaronley/video-scribe/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/aaronley/video-scribe/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/aaronley/video-scribe/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/aaronley/video-scribe/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/aaronley/video-scribe/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/aaronley/video-scribe/releases/tag/v0.1.0
