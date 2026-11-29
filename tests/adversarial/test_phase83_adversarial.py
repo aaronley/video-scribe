@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 from video_scribe.config import AppConfig
 from video_scribe.ingest.dewarp import (
@@ -59,6 +59,124 @@ def _tilt_canvas(img: np.ndarray, angle_deg: float = 3.5) -> np.ndarray:
     h, w = img.shape[:2]
     mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
     return cv2.warpAffine(img, mat, (w, h), borderMode=cv2.BORDER_REPLICATE)
+
+
+def _make_vignetted_full_frame_page(
+    w: int = 960,
+    h: int = 720,
+    *,
+    center_l: float = 220.0,
+    falloff: float = 45.0,
+    inner: float = 0.74,
+    seed: int = 3,
+) -> np.ndarray:
+    """Tilted full-frame screen photo: bright center (~220) with strong radial-ish
+    vignetting (ΔL ≈ 45) and dense readable text (bold headings + body lines)
+    spanning BOTH the bright interior and the vignetted outer margins."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    d = np.maximum(np.abs(xx - w / 2.0) / (w / 2.0), np.abs(yy - h / 2.0) / (h / 2.0))
+    ramp = np.clip((d - inner) / (1.0 - inner), 0.0, 1.0) ** 0.4
+    luma = center_l - falloff * ramp
+    canvas = np.repeat(luma[:, :, None], 3, axis=2) + rng.normal(0.0, 2.0, (h, w, 3))
+    img = np.clip(canvas, 0, 255).astype(np.uint8)
+    for y in range(14, h - 14, 34):
+        cv2.rectangle(img, (14, y), (w - 14, y + 6), (30, 30, 30), -1)
+    for k in range(4):
+        y_top = 14 + k * 28
+        cv2.rectangle(img, (14, y_top), (w - 14, y_top + 14), (20, 20, 20), -1)
+        y_bot = h - 14 - (k + 1) * 28
+        cv2.rectangle(img, (14, y_bot), (w - 14, y_bot + 14), (20, 20, 20), -1)
+    return _tilt_canvas(img, 3.5)
+
+
+def _work_res_lab_l(img: np.ndarray) -> np.ndarray:
+    """Replicate the implementation's ``max_side <= 640`` working-resolution Lab L*."""
+    oh, ow = img.shape[:2]
+    scale = min(1.0, 640.0 / float(max(oh, ow)))
+    work = img
+    if scale < 1.0:
+        work = cv2.resize(
+            img,
+            (max(64, int(round(ow * scale))), max(64, int(round(oh * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return cv2.cvtColor(work, cv2.COLOR_BGR2LAB)[:, :, 0]
+
+
+def _make_shadowed_sheet_on_medium_desk(
+    w: int = 640,
+    h: int = 480,
+    *,
+    desk_l: float = 135.0,
+    shadow_px: int = 6,
+    seed: int = 21,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Tilted light sheet (~48% area) on a medium-tone desk with a 5-6px dark drop-shadow."""
+    rng = np.random.default_rng(seed)
+    desk = np.clip(desk_l + rng.normal(0.0, 2.5, (h, w, 3)), 0, 255).astype(np.uint8)
+    ph, pw = int(h * 0.74), int(w * 0.74)
+    page = np.clip(248.0 + rng.normal(0.0, 2.0, (ph, pw, 3)), 0, 255).astype(np.uint8)
+    for y in range(30, ph - 20, 30):
+        cv2.rectangle(page, (25, y), (pw - 30, y + 9), (30, 30, 30), -1)
+    src = np.array([[0, 0], [pw - 1, 0], [pw - 1, ph - 1], [0, ph - 1]], dtype=np.float32)
+    dst = np.array(
+        [
+            [w * 0.22, h * 0.06],
+            [w * 0.74, h * 0.13],
+            [w * 0.80, h * 0.88],
+            [w * 0.16, h * 0.83],
+        ],
+        dtype=np.float32,
+    )
+    mat = cv2.getPerspectiveTransform(src, dst)
+    warped = cv2.warpPerspective(page, mat, (w, h))
+    mask = cv2.warpPerspective(np.full((ph, pw), 255, dtype=np.uint8), mat, (w, h))
+    core = mask > 128
+    ring = cv2.dilate(core.astype(np.uint8), np.ones((shadow_px * 2 + 1,) * 2, np.uint8)) > 0
+    desk[ring & (~core)] = 62
+    desk[core] = warped[core]
+    return desk, core
+
+
+def _make_cluttered_desk_far_corner_note(
+    w: int = 800,
+    h: int = 600,
+    *,
+    desk_l: float = 45.0,
+    note_px: int = 80,
+    seed: int = 31,
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int, int]]:
+    """Tilted ~45% light sheet on a dark desk plus a dense-text sticky note in a far corner."""
+    rng = np.random.default_rng(seed)
+    desk = np.clip(desk_l + rng.normal(0.0, 3.0, (h, w, 3)), 0, 255).astype(np.uint8)
+    cv2.ellipse(desk, (int(w * 0.88), int(h * 0.86)), (70, 52), 0, 0, 360, (70, 70, 70), 6)
+    ph, pw = int(h * 0.72), int(w * 0.72)
+    page = np.clip(247.0 + rng.normal(0.0, 2.0, (ph, pw, 3)), 0, 255).astype(np.uint8)
+    for y in range(55, ph - 55, 30):
+        cv2.rectangle(page, (48, y), (pw - 52, y + 9), (30, 30, 30), -1)
+    cv2.rectangle(page, (48, 30), (pw - 70, 62), (22, 22, 22), -1)
+    src = np.array([[0, 0], [pw - 1, 0], [pw - 1, ph - 1], [0, ph - 1]], dtype=np.float32)
+    dst = np.array(
+        [
+            [w * 0.24, h * 0.10],
+            [w * 0.76, h * 0.06],
+            [w * 0.80, h * 0.86],
+            [w * 0.20, h * 0.90],
+        ],
+        dtype=np.float32,
+    )
+    mat = cv2.getPerspectiveTransform(src, dst)
+    warped = cv2.warpPerspective(page, mat, (w, h))
+    mask = cv2.warpPerspective(np.full((ph, pw), 255, dtype=np.uint8), mat, (w, h))
+    core = mask > 128
+    desk[core] = warped[core]
+
+    note_box = (8, 8, 8 + note_px, 8 + note_px)
+    cv2.rectangle(desk, note_box[:2], note_box[2:], (238, 238, 226), -1)
+    for y in range(13, 8 + note_px - 5, 9):
+        cv2.rectangle(desk, (13, y), (8 + note_px - 7, y + 4), (18, 18, 18), -1)
+    return desk, core, note_box
 
 
 def test_dewarp_never_crops_bordered_table_on_full_frame_page() -> None:
@@ -165,6 +283,123 @@ def test_dewarp_rejects_already_flat_and_degenerate_inputs() -> None:
     assert dewarp_document_image(tiny, mode="on").reason == "too_small"
     empty = np.empty((0, 0), dtype=np.uint8)
     assert dewarp_document_image(empty, mode="auto").reason == "empty_or_invalid"
+
+
+def test_dewarp_rejects_vignetted_full_frame_page_with_readable_margin_text() -> None:
+    # Contract v1.2 §3.2 Gate 5: strong lens/screen vignetting with readable text
+    # spanning the outer margins must NOT be cropped to the bright inner quad.
+    img = _make_vignetted_full_frame_page()
+
+    # Construction sanity: Otsu must see a 55%-70%-area bright inner quad here.
+    l_work = _work_res_lab_l(img)
+    _thr, otsu_mask = cv2.threshold(
+        cv2.GaussianBlur(l_work, (5, 5), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+    assert 0.55 <= float(np.mean(otsu_mask > 0)) <= 0.70
+    assert float(l_work.max()) - float(np.percentile(l_work, 2)) >= 35.0
+
+    # Readable dark ink really does reach the vignetted outer margins.
+    h, w = img.shape[:2]
+    border = np.zeros((h, w), dtype=bool)
+    band = int(round(min(h, w) * 0.10))
+    border[:band, :] = True
+    border[-band:, :] = True
+    border[:, :band] = True
+    border[:, -band:] = True
+    ink = np.mean(cv2.cvtColor(img, cv2.COLOR_BGR2LAB)[:, :, 0][border] < 90.0)
+    assert ink >= 0.05
+
+    for mode in ("auto", "on"):
+        res = dewarp_document_image(img, mode=mode)
+        assert res.applied is False, (mode, res.reason, res.area_ratio)
+        assert res.reason == "exterior_contains_text", (mode, res.reason)
+        assert res.image.shape == img.shape
+        assert np.array_equal(res.image, img)
+
+
+def test_dewarp_keeps_tilted_light_sheet_with_drop_shadow_on_medium_desk() -> None:
+    # Contract v1.2: the 11x11 inner text guard (5px clearance) must not mistake a
+    # 5-6px drop-shadow hugging the sheet edge for document text.
+    img, sheet_mask = _make_shadowed_sheet_on_medium_desk()
+
+    desk_vals = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)[:, :, 0][sheet_mask == 0]
+    assert 125.0 <= float(np.median(desk_vals)) <= 145.0
+    shadow = (
+        cv2.dilate(sheet_mask.astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
+    ) & (~sheet_mask)
+    assert float(np.median(cv2.cvtColor(img, cv2.COLOR_BGR2LAB)[:, :, 0][shadow])) < 90.0
+
+    res = dewarp_document_image(img, mode="auto")
+    assert res.applied is True, (res.reason, res.area_ratio)
+    assert res.reason == "light_sheet_on_dark"
+    assert 0.40 <= res.area_ratio <= 0.60
+
+
+def test_dewarp_ignores_far_corner_sticky_note_clutter_around_mid_area_sheet() -> None:
+    # Contract v1.2: the exterior text guard is BOUNDED (local ring + band), so a
+    # dense-text sticky note far from a 40%-50%-area sheet must not block rectification.
+    img, sheet_mask, note_box = _make_cluttered_desk_far_corner_note()
+
+    xs = np.nonzero(sheet_mask)[1]
+    sheet_left = int(xs.min())
+    note_right = note_box[2]
+    assert sheet_left - note_right >= 40
+    # The note sits in the top-left corner while the tilted sheet's top-right corner
+    # reaches y=36, so require a Euclidean clearance instead of an axis-aligned gap.
+    assert not np.any(sheet_mask[note_box[1] : note_box[3], note_box[0] : note_box[2]])
+    dist_to_sheet = cv2.distanceTransform(
+        (sheet_mask == 0).astype(np.uint8), cv2.DIST_L2, 5
+    )
+    note_center = ((note_box[0] + note_box[2]) // 2, (note_box[1] + note_box[3]) // 2)
+    assert float(dist_to_sheet[note_center[1], note_center[0]]) >= 60.0
+    note_ink = np.mean(
+        cv2.cvtColor(img, cv2.COLOR_BGR2LAB)[:, :, 0][
+            note_box[1] : note_box[3], note_box[0] : note_box[2]
+        ]
+        < 90.0
+    )
+    assert note_ink >= 0.25
+
+    res = dewarp_document_image(img, mode="auto")
+    assert res.applied is True, (res.reason, res.area_ratio)
+    assert res.reason == "light_sheet_on_dark"
+    assert 0.40 <= res.area_ratio <= 0.55
+
+
+def test_dewarp_real_vignetted_lsc_photo_zero_text_crop_and_full_dataset_sweep() -> None:
+    lsc_dir = Path("runs/input/lsc模块")
+    target = lsc_dir / "IMG_20261128_213130.jpg"
+    if not target.is_file():
+        pytest.skip("Real lsc photo IMG_20261128_213130.jpg not present in workspace")
+
+    with Image.open(target) as im:
+        bgr = cv2.cvtColor(
+            np.asarray(ImageOps.exif_transpose(im).convert("RGB")), cv2.COLOR_RGB2BGR
+        )
+
+    # EXIF-transposed real frame is 4068x3072; a vignetted full-frame page with
+    # readable margin text must survive byte-for-byte (zero cropped text).
+    res = dewarp_document_image(bgr, mode="auto")
+    assert res.applied is False, (res.reason, res.area_ratio)
+    assert res.reason == "exterior_contains_text", res.reason
+    assert res.image.shape == bgr.shape
+    assert np.array_equal(res.image, bgr)
+
+    # Dataset-wide guard: no real photo may shrink below 85% of either dimension
+    # under dewarp="auto" (catches any future IMG_20261128_213130.jpg-style false crop).
+    photos = sorted(lsc_dir.glob("*.jpg"))
+    if len(photos) < 5:
+        pytest.skip("Too few real lsc photos for the full-dataset sweep")
+    for path in photos:
+        with Image.open(path) as im:
+            photo = cv2.cvtColor(
+                np.asarray(ImageOps.exif_transpose(im).convert("RGB")), cv2.COLOR_RGB2BGR
+            )
+        out = dewarp_document_image(photo, mode="auto")
+        in_h, in_w = photo.shape[:2]
+        out_h, out_w = out.image.shape[:2]
+        assert out_w >= 0.85 * in_w, (path.name, out.reason, (in_w, in_h), (out_w, out_h))
+        assert out_h >= 0.85 * in_h, (path.name, out.reason, (in_w, in_h), (out_w, out_h))
 
 
 def test_burst_dedup_phase_correlate_sign_and_constant_black_frames(tmp_path: Path) -> None:

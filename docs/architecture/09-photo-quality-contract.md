@@ -1,6 +1,6 @@
 # 09. Photo Burst Deduplication, Perspective Dewarp & Prompt Enhancement Contract (Phase 8.3)
 
-> Status: Locked v1.1 (Neon -> Hydrogen Round-2 red-team contract review: APPROVE 0 P0, 0 P1, 0 P2)
+> Status: Locked v1.2 (Neon -> Hydrogen Round-2 red-team contract review: APPROVE 0 P0, 0 P1)
 > Scope: Phase 8.3 — Upgrade the native document-photo pipeline (`extract-images`, `scan-images`) with O(1)-memory burst-duplicate/blurry-retake best-frame selection (`--dedup-burst`), safe 6-gate 4-point perspective rectification (`--dewarp auto|on|off`), and functional-spec document VLM prompt refinements.
 
 ---
@@ -112,11 +112,16 @@ def dewarp_pil_image(
      - Compute `int_med`, `int_p25`, `int_p75` over `L[interior]`, and `ext_med`, `ext_p15`, `ext_p85`, `ext_std` over `L[exterior]`.
      - Must satisfy one of two strictly separated polarities:
        - **Light document on darker desk/bezel**:
-         - `int_p75 >= 145.0` AND `(int_p75 - ext_med >= 25.0)` AND `(int_p75 - ext_p85 >= 12.0)` (proves exterior is NOT bright white paper surrounding a bordered table!).
+         - `int_p75 >= 145.0` AND `(int_p75 - ext_med >= 25.0)` AND `(int_p75 - ext_p85 >= 12.0)` (proves exterior is NOT uniform bright white paper surrounding a bordered table).
+         - **Anti-vignette / anti-exterior-text guard (v1.2)**: compute illumination-invariant dark-stroke response ONCE per `detect_document_quad` call on working-resolution Lab `L*` via `l_smoothed = cv2.GaussianBlur(l_work, (5, 5), 1.5)` (averages out Floyd-Steinberg dither and bright salt speckles such as mode-`"1"` scans on dark desks while preserving multi-pixel text-stroke valleys) followed by `blackhat = cv2.morphologyEx(l_smoothed, cv2.MORPH_BLACKHAT, 15x15 rect)` (15×15 captures both normal body text and thick bold headings at 640px scale). Step the inner exclusion buffer out to `11x11` (`inner_text_guard = dilate(M, 11x11) > 0`, 5px border clearance so 3–7px drop-shadows or thin bezel valleys along a sheet sitting on a medium-tone desk never false-trigger). Evaluate two **bounded** local exterior regions (never unbounded `~dilate(M)` so distant cluttered desk corners/keyboards on 35%–50%-area sheets are ignored):
+           - `exterior_text_ring = (dilate(M, text_ring_k) > 0) & (~inner_text_guard)` where `text_ring_k = max(21, (min(wh, ww) // 10) | 1)`
+           - `exterior_text_band = (dilate(M, text_band_k) > 0) & (~inner_text_guard)` where `text_band_k = max(35, (min(wh, ww) // 4) | 1)`
+           - For each region with `count_nonzero >= 64`, compute `float(np.mean(blackhat[region] >= 28))`. Reject with `reason="exterior_contains_text"` if EITHER `ext_ring_text_frac >= 0.015` OR `ext_band_text_frac >= 0.015`. (Quantitative validation post-smoothing: `IMG_20261128_213130.jpg` gives `r28=0.1115, b28=0.1047` -> rejected; synthetic 6px drop-shadow on medium desk `L=135` gives `0.0000/0.0000` -> allowed; cluttered far-corner sticky note on 45%–46%-area desk gives `0.0001/0.0000` -> allowed; mode-`"1"` dithered scan -> allowed; `photo_sequence_moire` gives `0.0000/0.0000` -> allowed.)
        - **Dark-theme screen/sheet on brighter desk/wall**:
          - Interior MUST genuinely be dark-themed (`int_med <= 115.0` AND `int_p75 <= 145.0`, matching `enhance.py`'s `_DARK_PAPER_L_THRESH = 115.0` so gray-shaded tables/callout cards inside light pages are rejected!).
          - Strong bright exterior contrast: `(ext_med - int_p25 >= 25.0)` AND `(ext_p15 - int_p25 >= 12.0)`.
-         - Anti-embedded-dark-code-block guard: exterior surround MUST NOT contain dense dark document text strokes (`float(np.mean(L[exterior] < 105.0)) < 0.025` AND `ext_std < 35.0`).
+         - Anti-embedded-dark-code-block guard: exterior surround MUST NOT contain dense dark document text strokes (`float(np.mean(L[exterior] < 105.0)) < 0.025` AND `ext_std < 35.0`), rejecting with `reason="exterior_contains_text"` otherwise.
+     - When no candidate quad passes all 6 gates: `detect_document_quad` tracks `saw_exterior_text` across **both** the Light-Paper and Dark-Theme branches; if `saw_flat`, report `reason="already_flat"`; else if `saw_exterior_text`, report `reason="exterior_contains_text"`; else report `reason="no_valid_quad"`.
    - **Gate 6 — Coordinate Mapping & Clamped Rectification**:
      - Map winning candidate (largest `area_ratio` among quads passing Gates 1–5) back to original full-res coordinates (`x * scale_x`, `y * scale_y`), clamped to `[0, orig_w - 1]` and `[0, orig_h - 1]`.
      - Destination size: `dst_w = clamp(round(max(top_full, bot_full)), 64, max(orig_w, orig_h))`, `dst_h = clamp(round(max(left_full, right_full)), 64, max(orig_w, orig_h))`.
@@ -272,7 +277,7 @@ Implementation may touch ONLY:
 
 1. **Perspective Dewarp**:
    - Rectifies synthetic tilted paper/screen photos (10–25° trapezoidal perspective on dark desk, including well-lit paper without LCD moire and >30° rotated trapezoids) to clean rectangular sheets (`applied=True`, collision-free `[TL, TR, BR, BL]` corners).
-   - Returns `applied=False` (byte-identical copy) on clean digital screenshots under `dewarp="auto"`, on full-frame document photos containing prominent bordered tables, gray-shaded callout boxes, or dark code blocks (anti-table & anti-dark-card guards!), and on already-flat photos.
+   - Returns `applied=False` (byte-identical copy) on clean digital screenshots under `dewarp="auto"`, on full-frame document photos containing prominent bordered tables, gray-shaded callout boxes, dark code blocks, or strong lens/screen vignetting with readable margin text (including real `runs/input/lsc模块/IMG_20261128_213130.jpg` when present, plus full 45-photo `lsc模块` zero-text-crop verification), and on already-flat photos; still rectifies tilted light sheets with a 5–6px drop-shadow on medium-tone desks and 40%–50%-area sheets on cluttered far-corner desks (`applied=True`).
    - Preserves `RGB`, `RGBA`, `L`, `P` (with/without transparency), `LA`, and `1` PIL modes cleanly without crashes on tiny/degenerate inputs.
 2. **Burst-Duplicate Selection**:
    - Clusters consecutive identical, hand-shake shifted (sign-corrected zero-mean `phaseCorrelate`), blurry-first + sharp-second (blur-equalized SSIM fallback), and sharp-first + blurry-second retakes; selects the sharpest frame (`max sharpness`, deterministic earlier tie-break), recording full `dropped_duplicates` provenance in `image_sources.json`.

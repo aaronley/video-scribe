@@ -46,6 +46,10 @@ _CONTRAST_TAIL_MIN = 12.0
 _DARK_EXT_INK_L_THRESH = 105.0
 _DARK_EXT_INK_FRAC_MAX = 0.025
 _DARK_EXT_STD_MAX = 35.0
+_LIGHT_EXT_BLACKHAT_KERNEL = 15
+_LIGHT_EXT_BLACKHAT_THRESH = 28
+_LIGHT_EXT_TEXT_FRAC_MAX = 0.015
+_TEXT_GUARD_INNER_KERNEL = 11
 _DEGENERATE_ASSESSMENT_REASONS = frozenset(
     {"digital_discrete_background", "empty_or_invalid", "too_small", "constant_image"}
 )
@@ -232,8 +236,12 @@ def _collect_quad_candidates(bgr_work: np.ndarray) -> list[np.ndarray]:
     return candidates
 
 
-def _check_gate5_contrast(quad: np.ndarray, l_work: np.ndarray) -> tuple[bool, str]:
-    """Gate 5: verify interior-vs-exterior Lab L* contrast & anti-table/code-card guards."""
+def _check_gate5_contrast(
+    quad: np.ndarray,
+    l_work: np.ndarray,
+    blackhat_work: np.ndarray,
+) -> tuple[bool, str]:
+    """Gate 5: verify interior-vs-exterior Lab L* contrast & anti-table/code-card/text guards."""
     wh, ww = l_work.shape
     mask = np.zeros((wh, ww), dtype=np.uint8)
     cv2.fillConvexPoly(mask, np.round(quad).astype(np.int32), 255)
@@ -269,6 +277,26 @@ def _check_gate5_contrast(quad: np.ndarray, l_work: np.ndarray) -> tuple[bool, s
         and (int_p75 - ext_med) >= _CONTRAST_MED_MIN
         and (int_p75 - ext_p85) >= _CONTRAST_TAIL_MIN
     ):
+        # Anti-vignette / anti-exterior-text guard (Contract v1.2):
+        # 11x11 (5px) border clearance avoids drop-shadows/bezel valleys while bounded
+        # local ring + outer band detect readable text strokes in vignetted page margins.
+        k_inner_text = np.ones(
+            (_TEXT_GUARD_INNER_KERNEL, _TEXT_GUARD_INNER_KERNEL), dtype=np.uint8
+        )
+        inner_text_guard = cv2.dilate(mask, k_inner_text) > 0
+        text_ring_k = max(21, (min(wh, ww) // 10) | 1)
+        text_band_k = max(35, (min(wh, ww) // 4) | 1)
+        ext_text_ring = (
+            cv2.dilate(mask, np.ones((text_ring_k, text_ring_k), dtype=np.uint8)) > 0
+        ) & (~inner_text_guard)
+        ext_text_band = (
+            cv2.dilate(mask, np.ones((text_band_k, text_band_k), dtype=np.uint8)) > 0
+        ) & (~inner_text_guard)
+        for region in (ext_text_ring, ext_text_band):
+            if int(np.count_nonzero(region)) >= _MIN_RING_PIXELS:
+                text_frac = float(np.mean(blackhat_work[region] >= _LIGHT_EXT_BLACKHAT_THRESH))
+                if text_frac >= _LIGHT_EXT_TEXT_FRAC_MAX:
+                    return False, "exterior_contains_text"
         return True, "light_sheet_on_dark"
 
     # Polarity 2: Dark-theme screen/sheet on brighter uniform desk/wall
@@ -325,6 +353,14 @@ def detect_document_quad(
     scale_y = float(orig_h) / float(work_h)
     work_area = float(work_w * work_h)
     l_work = cv2.cvtColor(bgr_work, cv2.COLOR_BGR2LAB)[:, :, 0]
+    # Light Gaussian smoothing averages out Floyd-Steinberg dither / sensor speckle
+    # on dark desks (e.g. mode-'1' scans) while preserving real text stroke valleys.
+    l_smoothed = cv2.GaussianBlur(l_work, (5, 5), 1.5)
+    bh_kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (_LIGHT_EXT_BLACKHAT_KERNEL, _LIGHT_EXT_BLACKHAT_KERNEL),
+    )
+    blackhat_work = cv2.morphologyEx(l_smoothed, cv2.MORPH_BLACKHAT, bh_kernel)
 
     candidates = _collect_quad_candidates(bgr_work)
     if not candidates:
@@ -334,6 +370,7 @@ def detect_document_quad(
     best_info: dict[str, Any] = {**empty_info, "reason": "no_valid_quad"}
     best_area_ratio = -1.0
     saw_flat = False
+    saw_exterior_text = False
 
     for raw_pts in candidates:
         # Gate 2a: Convexity
@@ -385,9 +422,11 @@ def detect_document_quad(
             saw_flat = True
             continue
 
-        # Gate 5: Exterior-vs-interior contrast & anti-table/code-card guard
-        ok_contrast, contrast_reason = _check_gate5_contrast(quad, l_work)
+        # Gate 5: Exterior-vs-interior contrast & anti-table/code-card/text guard
+        ok_contrast, contrast_reason = _check_gate5_contrast(quad, l_work, blackhat_work)
         if not ok_contrast:
+            if contrast_reason == "exterior_contains_text":
+                saw_exterior_text = True
             continue
 
         if area_ratio > best_area_ratio:
@@ -401,9 +440,15 @@ def detect_document_quad(
             }
 
     if best_quad is None:
+        if saw_flat:
+            fail_reason = "already_flat"
+        elif saw_exterior_text:
+            fail_reason = "exterior_contains_text"
+        else:
+            fail_reason = "no_valid_quad"
         return None, {
             **empty_info,
-            "reason": "already_flat" if saw_flat else "no_valid_quad",
+            "reason": fail_reason,
         }
 
     # Gate 6a: Map back to full-res coordinates clamped to image bounds
