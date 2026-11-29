@@ -102,6 +102,7 @@ uv run video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<j
 
 | 场景 | 关键命令 / 参数 | 说明 |
 | :--- | :--- | :--- |
+| 一键双击开启 Studio | `Video-Scribe-Studio-win64.zip` / `launch-studio.bat` / `install-shortcut` | Releases 免安装 Windows 便携包（内置 FFmpeg+Pandoc）、双击脚本或桌面快捷方式图标 |
 | 零命令行 Web Studio | `video-scribe ui`（或 `docker compose up`） | 本机回环界面：拖拽上传、批量合集、报告实时写回审阅、一键回修与 Word 下载 |
 | 内置 MCP Server | `video-scribe mcp --allowed-root /path` | 零新增依赖 JSON-RPC 2.0 stdio 服务，向 Claude Desktop / Cursor / Agent 暴露 8 个核心工具 |
 | 本地 GPU VLM / 离线 Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | 支持 `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar`（MinerU & PaddleOCR-VL），本机回环免填 Key |

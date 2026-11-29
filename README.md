@@ -102,6 +102,7 @@ Full flags: `uv run video-scribe <command> --help`.
 
 | Scenario | Key command / flag | Notes |
 | :--- | :--- | :--- |
+| One-Click Web Studio | `Video-Scribe-Studio-win64.zip` / `launch-studio.bat` / `install-shortcut` | Portable Windows ZIP (bundled FFmpeg + Pandoc), double-click scripts, or desktop icon |
 | Zero-CLI Web Studio | `video-scribe ui` (or `docker compose up`) | Loopback UI for drag-drop, batch folders, live review sync, one-click revise, and Word download |
 | Built-in MCP Server | `video-scribe mcp --allowed-root /path` | Zero-dependency JSON-RPC 2.0 stdio server exposing 8 tools to Claude Desktop / Cursor / agents |
 | Local GPU VLM / OCR Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar` (MinerU & PaddleOCR-VL); loopback needs no API key |

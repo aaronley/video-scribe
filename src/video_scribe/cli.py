@@ -1719,6 +1719,75 @@ def ui_command(
         server.stop()
 
 
+@app.command("install-shortcut")
+def install_shortcut_command(
+    target_dir: Annotated[
+        Path | None,
+        typer.Option("--target-dir", help="Custom folder to place the shortcut (default: Desktop)"),
+    ] = None,
+    start_menu: Annotated[
+        bool,
+        typer.Option("--start-menu", help="Also create an application / Start Menu shortcut"),
+    ] = False,
+    work_root: Annotated[
+        Path | None,
+        typer.Option("--work-root", help="Default work root passed to Web Studio"),
+    ] = None,
+    output_root: Annotated[
+        Path | None,
+        typer.Option("--output-root", help="Default output root passed to Web Studio"),
+    ] = None,
+    lang: Annotated[
+        str,
+        typer.Option("--lang", "-l", help="Initial Web Studio UI language: zh or en"),
+    ] = "zh",
+    remove: Annotated[
+        bool,
+        typer.Option("--remove", help="Remove previously installed Video-Scribe Studio shortcuts"),
+    ] = False,
+) -> None:
+    """Create (or remove) a one-click desktop shortcut for Video-Scribe Web Studio."""
+    locale_norm = lang.strip().lower().replace("_", "-").split("-", 1)[0]
+    if locale_norm not in SUPPORTED_REPORT_LOCALES:
+        stderr_console.print(
+            f"[red]Error:[/red] Unsupported Web Studio language {lang!r}; "
+            f"supported: {', '.join(SUPPORTED_REPORT_LOCALES)}"
+        )
+        raise typer.Exit(code=2)
+
+    from video_scribe.web.launcher import install_desktop_shortcut, remove_desktop_shortcut
+
+    try:
+        if remove:
+            removed = remove_desktop_shortcut(target_dir=target_dir, start_menu=start_menu)
+            if not removed:
+                console.print("No Video-Scribe Studio shortcuts found to remove.")
+            else:
+                for path in removed:
+                    console.print(f"[green]Removed shortcut:[/green] {path}")
+            return
+
+        result = install_desktop_shortcut(
+            target_dir=target_dir,
+            start_menu=start_menu,
+            work_root=work_root,
+            output_root=output_root,
+            lang=locale_norm,
+        )
+    except Exception as exc:
+        _fail(exc)
+        return
+
+    table = Table(title="Desktop Shortcut Installed", show_header=False)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Platform", result.platform)
+    table.add_row("Target", result.target_executable)
+    for created_path in result.created:
+        table.add_row("Shortcut", str(created_path))
+    console.print(table)
+
+
 @app.command("mcp")
 def mcp_command(
     config: Annotated[

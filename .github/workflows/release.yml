@@ -121,9 +121,133 @@ jobs:
         with:
           packages-dir: dist/
 
+  build-portable-windows:
+    name: Build portable Windows bundle
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install ffmpeg and pandoc (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $missing = @()
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { $missing += 'ffmpeg' }
+          if (-not (Get-Command pandoc -ErrorAction SilentlyContinue)) { $missing += 'pandoc' }
+          if ($missing.Count -gt 0) {
+            Write-Host "Installing via Chocolatey: $($missing -join ', ')"
+            choco install $missing --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $regDirs = @(
+              [Environment]::GetEnvironmentVariable('Path', 'Machine'),
+              [Environment]::GetEnvironmentVariable('Path', 'User')
+            ) -join ';' -split ';' | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+            foreach ($dir in $regDirs) {
+              $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+            $env:Path = ($regDirs + ($env:Path -split ';') | Where-Object { $_ } | Select-Object -Unique) -join ';'
+          }
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pandoc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies
+        shell: pwsh
+        run: uv sync --frozen --extra heic
+
+      - name: Build portable Windows bundle with PyInstaller
+        shell: pwsh
+        run: uv run --extra heic --with pyinstaller pyinstaller --noconfirm packaging/video_scribe_studio.spec
+
+      - name: Bundle ffmpeg, ffprobe, and pandoc into portable bin/
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = Join-Path (Resolve-Path 'dist/Video-Scribe-Studio') 'bin'
+          New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+
+          function Resolve-RealExe {
+            param([string]$Name, [string]$ChocoPkg)
+            $cmd = Get-Command $Name -ErrorAction Stop
+            $src = $cmd.Source
+            $chocoRoot = if ($env:ChocolateyInstall) { $env:ChocolateyInstall } else { 'C:\ProgramData\chocolatey' }
+            $chocoBin = Join-Path $chocoRoot 'bin'
+            if ($src.StartsWith($chocoBin, [System.StringComparison]::OrdinalIgnoreCase)) {
+              $pkgDir = Join-Path $chocoRoot "lib\$ChocoPkg"
+              if (Test-Path $pkgDir) {
+                $real = Get-ChildItem -Path $pkgDir -Filter $Name -Recurse -File | Select-Object -First 1
+                if ($real) { return $real.FullName }
+              }
+            }
+            return $src
+          }
+
+          $ffmpegExe = Resolve-RealExe -Name 'ffmpeg.exe' -ChocoPkg 'ffmpeg'
+          $ffprobeExe = Resolve-RealExe -Name 'ffprobe.exe' -ChocoPkg 'ffmpeg'
+          $pandocExe = Resolve-RealExe -Name 'pandoc.exe' -ChocoPkg 'pandoc'
+
+          $ffmpegDir = Split-Path -Parent $ffmpegExe
+          Copy-Item -Path $ffmpegExe -Destination $binDir -Force
+          Copy-Item -Path $ffprobeExe -Destination $binDir -Force
+          Get-ChildItem -Path $ffmpegDir -Filter '*.dll' -File | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination $binDir -Force
+          }
+          Copy-Item -Path $pandocExe -Destination $binDir -Force
+
+          foreach ($exeName in @('ffmpeg.exe', 'ffprobe.exe', 'pandoc.exe')) {
+            $bundled = Join-Path $binDir $exeName
+            if (-not (Test-Path $bundled)) {
+              throw "Missing bundled executable: $bundled"
+            }
+          }
+          & (Join-Path $binDir 'ffmpeg.exe') -version | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $binDir 'ffprobe.exe') -version | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $binDir 'pandoc.exe') --version | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke-test portable executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\dist\Video-Scribe-Studio\Video-Scribe-Studio.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\Video-Scribe-Studio\Video-Scribe-Studio.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path 'dist-portable' -Force | Out-Null
+          Compress-Archive `
+            -Path 'dist/Video-Scribe-Studio' `
+            -DestinationPath 'dist-portable/Video-Scribe-Studio-win64.zip' `
+            -Force
+          Copy-Item -Path 'scripts/launch-studio.bat' -Destination 'dist-portable/' -Force
+          Copy-Item -Path 'scripts/launch-studio.command' -Destination 'dist-portable/' -Force
+
+      - name: Upload portable Windows artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-portable-windows
+          path: dist-portable/*
+
   github-release:
     name: Create GitHub Release
-    needs: [build, publish-pypi]
+    needs: [build, publish-pypi, build-portable-windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -137,6 +261,12 @@ jobs:
         uses: actions/download-artifact@v8.0.2
         with:
           name: release-dists
+          path: dist/
+
+      - name: Download portable Windows artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-portable-windows
           path: dist/
 
       - name: Create or update GitHub Release

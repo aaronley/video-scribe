@@ -66,6 +66,7 @@ dev = [
 
 [project.scripts]
 video-scribe = "video_scribe.cli:app"
+video-scribe-studio = "video_scribe.web.launcher:launch_studio_gui"
 
 [project.urls]
 Homepage = "https://github.com/aaronley/video-scribe"

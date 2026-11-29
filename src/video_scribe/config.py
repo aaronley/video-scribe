@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -273,6 +274,20 @@ def _env_recognition_overrides(env: EnvOverrides) -> dict[str, Any]:
     return overrides
 
 
+def _default_yaml_path() -> Path:
+    """Resolve bundled ``config/default.yaml`` across source installs and PyInstaller bundles."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "config" / "default.yaml"
+        if candidate.is_file():
+            return candidate
+    if getattr(sys, "frozen", False):
+        exe_candidate = Path(sys.executable).resolve().parent / "config" / "default.yaml"
+        if exe_candidate.is_file():
+            return exe_candidate
+    return Path(__file__).resolve().parents[2] / "config" / "default.yaml"
+
+
 def load_config(
     config_path: Path | None = None,
     *,
@@ -284,7 +299,7 @@ def load_config(
     local preset never inherits the default cloud base URL or model.
     """
     default_data: dict[str, Any] = {}
-    default_yaml = Path(__file__).resolve().parents[2] / "config" / "default.yaml"
+    default_yaml = _default_yaml_path()
     if default_yaml.exists():
         loaded = yaml.safe_load(default_yaml.read_text(encoding="utf-8")) or {}
         if isinstance(loaded, dict):

@@ -30,6 +30,35 @@ def test_cli_ui_and_mcp_help() -> None:
     assert "--output-root" in plain_mcp
     assert "--allowed-root" in plain_mcp
 
+    res_sc = runner.invoke(
+        app, ["install-shortcut", "--help"], env={"COLUMNS": "160", "NO_COLOR": "1"}
+    )
+    assert res_sc.exit_code == 0
+    plain_sc = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res_sc.output)
+    assert "--target-dir" in plain_sc
+    assert "--start-menu" in plain_sc
+    assert "--remove" in plain_sc
+
+
+def test_cli_install_and_remove_shortcut_roundtrip(tmp_path: Path) -> None:
+    runner = CliRunner()
+    res_add = runner.invoke(
+        app,
+        ["install-shortcut", "--target-dir", str(tmp_path), "--lang", "en"],
+        env={"COLUMNS": "160", "NO_COLOR": "1"},
+    )
+    assert res_add.exit_code == 0, res_add.output
+    created = list(tmp_path.iterdir())
+    assert len(created) == 1
+
+    res_rm = runner.invoke(
+        app,
+        ["install-shortcut", "--target-dir", str(tmp_path), "--remove"],
+        env={"COLUMNS": "160", "NO_COLOR": "1"},
+    )
+    assert res_rm.exit_code == 0, res_rm.output
+    assert list(tmp_path.iterdir()) == []
+
 
 def test_cli_mcp_real_stdio_roundtrip_zero_stdout_pollution(tmp_path: Path) -> None:
     work_root = tmp_path / "work"
