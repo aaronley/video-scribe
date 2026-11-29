@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+Adds the built-in zero-dependency MCP server, Docker full-stack deployment, Web Studio v2 batch collection & live review-to-revision loop, one-click Web Studio launcher & desktop shortcuts, and automated portable Windows ZIP releases.
+
+### Added
+
+- **Built-In MCP Server (`video-scribe mcp`)**: zero-dependency JSON-RPC 2.0 binary stdio MCP server with dual `ndjson` / `Content-Length` framing, 16 MiB frame ceiling, `allowed_roots` path confinement, strict job directory validation, stdout isolation, secret redaction, and 8 pipeline-aligned tools (`check_environment`, `check_vlm`, `scan_video`, `extract_video`, `extract_images`, `batch_extract`, `get_job_status`, `revise_job`).
+- **Docker Full-Stack Deployment**: multi-stage `Dockerfile`, `docker-compose.yml`, and `.dockerignore` packaging FFmpeg, Pandoc, and Chromium (with container sandbox detection) alongside `video-scribe ui --host 0.0.0.0`.
+- **Web Studio v2 Batch Collections & Live Review-Revision Loop**: added multi-chapter `batch_collection` job submission and historical job discovery, in-memory live review config injection into `inspection_report.html`, `GET`/`POST`/`PUT` review sync endpoints, and one-click `plan` / `apply-patch` / `vlm` revision actions directly inside Web Studio.
+- **One-Click Web Studio Launcher & Desktop Shortcuts**: added `video-scribe-studio` GUI entry point, `video-scribe install-shortcut` (`--start-menu`, `--remove`, Windows `.lnk` / macOS `.command` / Linux `.desktop`), cross-platform double-click scripts (`scripts/launch-studio.bat` & `scripts/launch-studio.command`), and `.gitattributes` line-ending locks.
+- **Portable Windows ZIP Release Pipeline**: added PyInstaller 6 `onedir` bundle (`packaging/studio_entry.py`, `packaging/video_scribe_studio.spec`), frozen `sys._MEIPASS` default config resolution, and the `build-portable-windows` GitHub Actions job producing `Video-Scribe-Studio-win64.zip` with bundled `ffmpeg`, `ffprobe`, and `pandoc`.
+
+### Changed
+
+- Upgraded all GitHub Actions workflow actions (`ci.yml` and `release.yml`) to pinned Node 24-compatible tags (`actions/checkout@v7.0.1`, `actions/upload-artifact@v7.0.2`, `actions/download-artifact@v8.0.2`, `astral-sh/setup-uv@v10.4.0`).
+
 ## [0.2.0] - 2026-11-29
 
 First official PyPI release, adding the zero-CLI loopback Web Studio, HEIC / 4K batch capture acceleration, and pure-offline OCR/layout Sidecar support.
@@ -61,6 +77,7 @@ Initial public open-source release.
 - Sidecar subtitle (`.srt` / `.vtt` / Whisper JSON) and cached ASR lecturer footnotes.
 - Zero-API synthetic `video-scribe benchmark` regression suite.
 
-[Unreleased]: https://github.com/aaronley/video-scribe/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/aaronley/video-scribe/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/aaronley/video-scribe/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/aaronley/video-scribe/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/aaronley/video-scribe/releases/tag/v0.1.0
