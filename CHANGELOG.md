@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
+Major usability, export, and ecosystem release introducing the zero-tutorial Web Studio v3 (co-designed with Opus 5.5 High), user-controlled storage with C-drive protection, scan-first visual frame picker & ROI cropper, offline PDF / Obsidian / Notion exporters, and one-click MCP client installation.
+
+### Added
+
+- **Zero-Tutorial Web Studio v3 (`video-scribe ui` / `video-scribe-studio`)**:
+  - 5-stage visual workflow (`compose`, `scanning`, `frame_picker`, `extracting`, `done`) with a calm 3-step default flow, collapsible advanced options, live preview sample, prominent top-bar **Close Studio** button with exit reminder & `beforeunload` protection, light/dark warm-paper themes (`color-scheme` matched), and 1:1 `zh`/`en` i18n parity.
+  - **In-Browser Visual AI Setup & 15s Diagnostics**: 17 built-in cloud presets (Qwen, Zhipu GLM, Volcengine Ark, SiliconFlow, Moonshot Kimi, StepFun, Hunyuan, Gemini, OpenAI, OpenRouter, OpenCode Zen, OpenCode Go, xAI Grok, Groq, Together AI, DeepSeek, Custom OpenAI-compatible) plus local GPU (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`) and offline OCR Sidecar presets, with official key-console links, secret-isolated local `.env` storage (raw API keys never returned to browser), and a 15-second `follow_redirects=False` connectivity + 32×32 PNG vision probe returning 14 plain-language diagnoses.
+  - **C-Drive Protection & User-Chosen Storage Roots**: live multi-drive free-space meters, gentle non-C drive suggestion, persistent `work_root` / `output_root` configuration, `--data-root` & `VIDEO_SCRIBE_DATA_ROOT` support across CLI/launcher/double-click scripts, symbolic OS folder opening, and safe reclaimable cache cleanup that never touches output documents or active jobs.
+  - **Scan-First Visual Frame Picker & ROI Cropper**: zero-cost `scan` into `awaiting_pick`, lazy disk-cached thumbnail grid, bulk selection & live token-savings estimator, interactive `<dialog>` ROI drag-crop with 3 novice presets, `Idempotency-Key` protected `confirm-extract`, ROI-change SQLite cache invalidation & coordinate alignment, `rescan` / `pause` / `resume`, and zero-VLM re-export into additional formats.
+- **High-Fidelity PDF, Obsidian, and Notion Exporters (`--format pdf|obsidian|notion`)**:
+  - Offline Chromium/Edge print-ready PDF exporter (`video_scribe.export.pdf`) with zero extra binary bloat, strict HTML escaping, and asset path confinement.
+  - Obsidian Vault ZIP exporter (YAML frontmatter + local relative assets) and Notion Import ZIP exporter (standard GFM + flat `assets/`), plus per-format error isolation.
+- **One-Click MCP Client Installer & MCP Resources / Progress (`video-scribe mcp install` / `clients`)**:
+  - Detects and safely configures Claude Desktop, Cursor, Windsurf, and OpenCode with `--data-root` storage choice, `--dry-run` preview, malformed-JSON abort protection, atomic timestamped backup & merge, `--uninstall`, and zero embedded API keys.
+  - Added `resources/list`, `resources/read` (`videoscribe://jobs`, `document`, `provenance`, `manifest` with secret redaction & 2 MiB ceiling), dynamic `ExportFormat` schemas, and `notifications/progress` framing in `VideoScribeMCPServer`.
+
 ## [0.3.1] - 2026-11-29
 
 Patch release fixing Windows `.lnk` desktop shortcut creation on non-CJK system locales.
@@ -85,7 +103,8 @@ Initial public open-source release.
 - Sidecar subtitle (`.srt` / `.vtt` / Whisper JSON) and cached ASR lecturer footnotes.
 - Zero-API synthetic `video-scribe benchmark` regression suite.
 
-[Unreleased]: https://github.com/aaronley/video-scribe/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/aaronley/video-scribe/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/aaronley/video-scribe/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/aaronley/video-scribe/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/aaronley/video-scribe/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/aaronley/video-scribe/compare/v0.1.0...v0.2.0
