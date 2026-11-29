@@ -945,7 +945,7 @@ def _match_drive_for_path(path: Path, drives: Sequence[dict[str, Any]]) -> dict[
     best_len = -1
     for d in drives:
         root_cf = str(d["root"]).casefold()
-        if os.name == "nt":
+        if os.name == "nt" or "\\" in root_cf or ":" in root_cf:
             if norm_res.startswith(root_cf.rstrip("\\")) and len(root_cf) > best_len:
                 best = d
                 best_len = len(root_cf)
