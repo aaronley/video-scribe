@@ -70,7 +70,7 @@ jobs:
         run: uv sync --frozen --extra dev
 
       - name: Lint
-        run: uv run ruff check src tests
+        run: uv run ruff check src tests packaging
 
       - name: Test
         run: uv run pytest tests/unit tests/adversarial tests/integration

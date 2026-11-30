@@ -45,9 +45,14 @@ def _load_config(
     config_path: Path | None,
     *,
     recognition_overrides: dict[str, object] | None = None,
+    studio_config_dir: Path | None = None,
 ) -> AppConfig:
     try:
-        return load_config(config_path, recognition_overrides=recognition_overrides)
+        return load_config(
+            config_path,
+            recognition_overrides=recognition_overrides,
+            studio_config_dir=studio_config_dir,
+        )
     except Exception as exc:
         stderr_console.print(f"[bold red]Config error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -1889,7 +1894,7 @@ def mcp_command(
     """Run the built-in zero-dependency MCP Server over JSON-RPC 2.0 stdio."""
     if ctx.invoked_subcommand is not None:
         return
-    app_config = _load_config(config)
+    app_config = _load_config(config, studio_config_dir=work_root.resolve().parent)
 
     from video_scribe.mcp.server import VideoScribeMCPServer
 

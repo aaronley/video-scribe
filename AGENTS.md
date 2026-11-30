@@ -62,7 +62,9 @@
 
 ## 5. 必读规范索引
 
+- **当前系统全貌与模块导航（新会话首读）**：[docs/architecture/00-current-system-map.md](docs/architecture/00-current-system-map.md)
 - 核心流水线与算法规范：[docs/architecture/01-pipeline-and-algorithms.md](docs/architecture/01-pipeline-and-algorithms.md)
 - IR Schema 与接口契约：[docs/architecture/02-ir-schema-contract.md](docs/architecture/02-ir-schema-contract.md)
 - 3+1 多 Agent 协同手册：[docs/governance/01-multi-agent-collaboration.md](docs/governance/01-multi-agent-collaboration.md)
 - 工程标准与验收门禁：[docs/governance/02-engineering-standards.md](docs/governance/02-engineering-standards.md)
+- 长期可维护性深度架构审计（v0.4.0）：[docs/governance/03-maintainability-audit-v0.4.0.md](docs/governance/03-maintainability-audit-v0.4.0.md)

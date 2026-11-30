@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import math
 import os
 import re
 import shutil
@@ -748,6 +749,14 @@ def _atomic_replace_file(source: Path, target: Path) -> None:
             time.sleep(0.05 * (attempt + 1))
 
 
+def _compute_pdf_timeout_sec(
+    html_bytes: int, *, base_timeout_sec: float = _PDF_TIMEOUT_SEC
+) -> float:
+    """Scale the print timeout with HTML size, bounded to ``[base, 300]`` seconds."""
+    scaled = 45.0 + (max(0, int(html_bytes)) / 150_000.0) * 10.0
+    return min(300.0, max(float(base_timeout_sec), scaled))
+
+
 def export_pdf(
     doc: MergedDocument,
     output_dir: Path,
@@ -756,6 +765,7 @@ def export_pdf(
     mermaid_png_map: Mapping[int, str] | None = None,
     include_toc: bool = False,
     browser_executable: str | None = None,
+    timeout_sec: float | None = None,
 ) -> ExportArtifact:
     """Export ``doc`` as an A4 PDF via headless Chromium/Edge print-to-PDF."""
     output = Path(output_dir)
@@ -785,6 +795,15 @@ def export_pdf(
         mermaid_png_map=mermaid_png_map,
         include_toc=include_toc,
     )
+
+    if timeout_sec is not None:
+        effective_timeout = float(timeout_sec)
+        if not math.isfinite(effective_timeout) or effective_timeout <= 0.0:
+            raise ValueError("timeout_sec must be a finite positive number")
+    elif _PDF_TIMEOUT_SEC != 60.0:
+        effective_timeout = float(_PDF_TIMEOUT_SEC)
+    else:
+        effective_timeout = _compute_pdf_timeout_sec(len(html_content.encode("utf-8")))
 
     stem = output_stem(doc)
     final_pdf = output / f"{stem}.pdf"
@@ -835,11 +854,11 @@ def export_pdf(
                     capture_output=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=_PDF_TIMEOUT_SEC,
+                    timeout=effective_timeout,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError(
-                    f"Headless browser PDF export timed out after {int(_PDF_TIMEOUT_SEC)}s"
+                    f"Headless browser PDF export timed out after {effective_timeout:g}s"
                 ) from exc
             except OSError as exc:
                 raise RuntimeError(

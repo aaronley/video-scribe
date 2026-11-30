@@ -1,6 +1,6 @@
 # 14 · Phase 13 架构与接口契约（Web Studio v3 零教程交互 + 多格式导出 + MCP 一键接入 + C 盘保护）
 
-> 状态：Rev 2 → Pending Hydrogen Contract Re-Check（锁定前下游严禁施工）
+> 状态：Implemented & Shipped in `v0.4.0`（commit `9a8399d`..`389272a`，CI 4/4 全绿；后续演进见 [00-current-system-map.md](00-current-system-map.md) 与 [03-maintainability-audit-v0.4.0.md](../governance/03-maintainability-audit-v0.4.0.md)）
 > 发起人：Neon（Lead Orchestrator）
 > UX 顾问：Opus 5.5 High（零教程交互与视觉蓝图）
 

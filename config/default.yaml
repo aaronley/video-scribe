@@ -19,6 +19,7 @@ ingest:
   page_flip_ssim_diff_min: 0.08
   page_flip_settle_sec: 0.5
   keyframe_format: "png"
+  photo_keyframe_format: "webp"      # Photos use lossy WebP by default to avoid 10-20x disk blow-up
   crop_keyframes_to_roi: false       # Keep full frame by default; ROI used for analysis/cropping
 
 recognition:

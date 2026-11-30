@@ -32,6 +32,7 @@ from video_scribe.schemas.document_ir import BlockType, DocumentBlock, MergedDoc
 MERMAID_VENDOR_PATH = (
     Path(__file__).resolve().parent / "templates" / "vendor" / "mermaid.min.js"
 )
+MERMAID_CHUNK_SIZE = 16
 
 _MERMAID_KEYWORDS = {
     "graph",
@@ -602,6 +603,20 @@ def _should_disable_browser_sandbox() -> bool:
     )
 
 
+def _render_temp_dir(temp_root: Path | None) -> tempfile.TemporaryDirectory:
+    """Create a render workspace, preferring ``temp_root`` over the system temp dir."""
+    if temp_root is not None:
+        try:
+            root = Path(temp_root)
+            root.mkdir(parents=True, exist_ok=True)
+            return tempfile.TemporaryDirectory(
+                prefix=".vs_mmd_", dir=str(root), ignore_cleanup_errors=True
+            )
+        except OSError:
+            pass
+    return tempfile.TemporaryDirectory(prefix="vs_mmd_", ignore_cleanup_errors=True)
+
+
 def render_mermaid_batch(
     items: Sequence[MermaidRenderItem],
     *,
@@ -611,13 +626,35 @@ def render_mermaid_batch(
     dpi: int = 240,
     timeout_sec: float | None = None,
     browser_path: Path | None = None,
+    chunk_size: int = MERMAID_CHUNK_SIZE,
+    temp_root: Path | None = None,
 ) -> dict[int, MermaidRenderOutput]:
-    """Render a batch of Mermaid diagrams offline in a single browser session."""
+    """Render Mermaid diagrams offline, chunking large batches across browser runs."""
     batch = list(items)
     if not batch:
         return {}
     if not MERMAID_VENDOR_PATH.is_file():
         return _failure(batch, "Bundled mermaid.min.js missing")
+
+    effective_chunk = int(chunk_size) if chunk_size is not None else 0
+    if effective_chunk >= 1 and len(batch) > effective_chunk:
+        merged: dict[int, MermaidRenderOutput] = {}
+        for start in range(0, len(batch), effective_chunk):
+            chunk = batch[start : start + effective_chunk]
+            merged.update(
+                render_mermaid_batch(
+                    chunk,
+                    scale=scale,
+                    padding=padding,
+                    max_dim=max_dim,
+                    dpi=dpi,
+                    timeout_sec=timeout_sec,
+                    browser_path=browser_path,
+                    chunk_size=effective_chunk,
+                    temp_root=temp_root,
+                )
+            )
+        return merged
 
     if browser_path is None:
         browser, diagnostic = find_headless_browser()
@@ -638,9 +675,7 @@ def render_mermaid_batch(
     )
 
     try:
-        with tempfile.TemporaryDirectory(
-            prefix="vs_mmd_", ignore_cleanup_errors=True
-        ) as temporary:
+        with _render_temp_dir(temp_root) as temporary:
             workspace = Path(temporary)
             shutil.copy2(MERMAID_VENDOR_PATH, workspace / "mermaid.min.js")
             harness_path = workspace / "harness.html"
@@ -839,9 +874,11 @@ def materialize_mermaid_assets(
     output = Path(output_dir)
     assets_dir = output / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
-    render = renderer if renderer is not None else render_mermaid_batch
     try:
-        results = render(items)
+        if renderer is None:
+            results = render_mermaid_batch(items, temp_root=output)
+        else:
+            results = renderer(items)
     except Exception as exc:  # noqa: BLE001 - renderer isolation
         collected_warnings.append(
             f"Mermaid batch render failed ({exc.__class__.__name__}): {exc}"

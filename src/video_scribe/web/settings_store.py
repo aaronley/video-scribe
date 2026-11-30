@@ -26,7 +26,14 @@ from urllib.parse import urlparse
 import httpx
 from PIL import Image
 
-from video_scribe.config import PROVIDER_PRESETS, AppConfig, RecognitionConfig
+from video_scribe.config import (
+    PROVIDER_PRESETS,
+    AppConfig,
+    RecognitionConfig,
+    parse_studio_env_key,
+    studio_fallback_disabled,
+    write_studio_pointer,
+)
 from video_scribe.ingest.subtitles import redact_secrets
 from video_scribe.recognition.openai_vlm import (
     _model_is_available,
@@ -37,6 +44,8 @@ from video_scribe.recognition.sidecar import (
     _extract_models_from_payload,
     normalize_sidecar_root_url,
 )
+
+_is_studio_fallback_disabled = studio_fallback_disabled
 
 _GIB = 1024**3
 _CRITICAL_FREE_BYTES = 5 * _GIB
@@ -437,39 +446,17 @@ def _infer_preset_from_config(rec: RecognitionConfig) -> tuple[str, str]:
     if provider in {"ollama", "lmstudio", "vllm", "llama_cpp"}:
         return "local", provider
     norm_url = rec.base_url.strip().rstrip("/").lower()
-    for preset_id in ("openai", "deepseek", "qwen"):
-        preset_url = PRESETS_BY_ID[preset_id]["base_url"].rstrip("/").lower()
-        if norm_url == preset_url:
-            return "cloud", preset_id
+    for entry in STUDIO_PRESETS:
+        if entry.get("group") != "cloud":
+            continue
+        preset_url = str(entry.get("base_url") or "").strip().rstrip("/").lower()
+        if preset_url and norm_url == preset_url:
+            return "cloud", str(entry["id"])
     return "cloud", "custom"
 
 
 def _parse_env_key(env_path: Path) -> str:
-    if not env_path.is_file():
-        return ""
-    try:
-        raw = env_path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        k, _, v = stripped.partition("=")
-        if k.strip() == _ENV_KEY_NAME:
-            val = v.strip()
-            if len(val) >= 2 and (
-                (val.startswith('"') and val.endswith('"'))
-                or (val.startswith("'") and val.endswith("'"))
-            ):
-                try:
-                    if val.startswith('"'):
-                        return str(json.loads(val))
-                except json.JSONDecodeError:
-                    pass
-                return val[1:-1]
-            return val
-    return ""
+    return parse_studio_env_key(env_path, key_name=_ENV_KEY_NAME)
 
 
 def _format_env_content(api_key: str) -> str:
@@ -574,6 +561,14 @@ class StudioSettingsStore:
     def config_path_hint(self) -> str:
         return _abbreviate_home(self._settings_path)
 
+    def _publish_pointer(self) -> None:
+        """Best-effort pointer update, suppressed in host-isolated CI/test runs."""
+        pointer_override = os.environ.get(
+            "VIDEO_SCRIBE_STUDIO_POINTER_PATH", ""
+        ).strip()
+        if pointer_override or not _is_studio_fallback_disabled():
+            write_studio_pointer(self._config_dir)
+
     def _read_settings_raw(self) -> dict[str, Any]:
         if not self._settings_path.is_file():
             return {}
@@ -645,6 +640,7 @@ class StudioSettingsStore:
                 "updated_at": _utc_now_iso(),
             }
             self._write_settings_raw(raw)
+            self._publish_pointer()
 
     def get_vlm_dict(self, base_config: AppConfig | None = None) -> dict[str, Any]:
         with self._lock:
@@ -792,6 +788,7 @@ class StudioSettingsStore:
                 "updated_at": _utc_now_iso(),
             }
             self._write_settings_raw(raw)
+            self._publish_pointer()
             return self.get_vlm_dict(base_config)
 
     def record_last_test(self, diag: dict[str, Any]) -> None:

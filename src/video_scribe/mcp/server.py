@@ -625,6 +625,13 @@ class VideoScribeMCPServer:
             updates: dict[str, Any] = {}
             if req_base_url is not None:
                 updates["base_url"] = req_base_url
+                # Do not forward a stored API key to a different host when MCP
+                # callers override base_url without changing provider.
+                if (
+                    req_base_url.strip().rstrip("/").lower()
+                    != base_rec.base_url.strip().rstrip("/").lower()
+                ):
+                    updates["api_key"] = ""
             if req_model is not None:
                 updates["model"] = req_model
             new_rec = base_rec.model_copy(update=updates) if updates else base_rec

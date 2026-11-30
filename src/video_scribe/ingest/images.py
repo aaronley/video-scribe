@@ -49,6 +49,7 @@ ImageSortMode = Literal["auto", "natural", "input", "mtime", "exif"]
 DEFAULT_BURST_DHASH_THRESHOLD = 10
 DEFAULT_BURST_SSIM_THRESHOLD = 0.80
 DEFAULT_BURST_MAX_SHIFT_RATIO = 0.08
+KEYFRAME_FORMATS: frozenset[str] = frozenset({"png", "jpg", "webp"})
 _BURST_ALIGN_SIZE = 240
 
 _ALPHA_MODES = frozenset({"RGBA", "LA", "PA", "RGBa", "La"})
@@ -579,21 +580,56 @@ def _compute_image_metrics(rgb: Image.Image) -> tuple[float, str]:
         thumb.close()
 
 
-def _atomic_save_png(rgb: Image.Image, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = destination.with_name(f".{destination.stem}.{os.getpid()}.tmp.png")
+def _atomic_save_image(
+    image: Image.Image, dest_path: Path, fmt: str, *, quality: int = 92
+) -> None:
+    """Atomically save ``image`` as PNG/JPG/WebP, leaving no ``.tmp`` on failure."""
+    normalized = fmt.strip().lower()
+    if normalized not in KEYFRAME_FORMATS:
+        raise ValueError(
+            f"Unsupported keyframe format {fmt!r}; use {', '.join(sorted(KEYFRAME_FORMATS))}"
+        )
+    clamped_quality = max(1, min(100, int(quality)))
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_name(
+        f".{dest_path.stem}.{os.getpid()}.tmp.{normalized}"
+    )
+
+    save_image: Image.Image = image
+    converted = False
+    if normalized == "jpg" and image.mode not in {"RGB", "L"}:
+        save_image = image.convert("RGB")
+        converted = True
+
+    if normalized == "webp":
+        pil_format = "WEBP"
+        save_kwargs: dict[str, Any] = {"quality": clamped_quality, "method": 4}
+    elif normalized == "jpg":
+        pil_format = "JPEG"
+        save_kwargs = {"quality": clamped_quality, "optimize": True}
+    else:
+        pil_format = "PNG"
+        save_kwargs = {"optimize": True}
+
     try:
-        rgb.save(tmp_path, format="PNG")
+        save_image.save(tmp_path, format=pil_format, **save_kwargs)
         for attempt in range(3):
             try:
-                os.replace(tmp_path, destination)
+                os.replace(tmp_path, dest_path)
                 break
             except PermissionError:
                 if attempt == 2:
                     raise
                 time.sleep(0.05)
     finally:
+        if converted:
+            save_image.close()
         tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_save_png(rgb: Image.Image, destination: Path) -> None:
+    """Backward-compatible PNG wrapper around :func:`_atomic_save_image`."""
+    _atomic_save_image(rgb, destination, "png")
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
@@ -780,15 +816,25 @@ def ingest_image_sequence(
     dewarp_mode: DewarpMode = "auto",
     burst_dhash_threshold: int = DEFAULT_BURST_DHASH_THRESHOLD,
     burst_ssim_threshold: float = DEFAULT_BURST_SSIM_THRESHOLD,
+    keyframe_format: Literal["png", "jpg", "webp"] = "webp",
+    image_quality: int = 92,
+    db_batch_size: int = 50,
     progress: Callable[[str], None] | None = None,
 ) -> ImageSequenceIngestResult:
-    """Materialize ordered photos into ``work_dir/keyframes/kf_*.png`` in O(1) memory."""
+    """Materialize ordered photos into ``work_dir/keyframes/kf_*.<fmt>`` in O(1) memory."""
     if not image_paths:
         raise ValueError("Image sequence must contain at least one image")
     if dewarp_mode not in DEWARP_MODES:
         raise ValueError(
             f"Unsupported dewarp mode {dewarp_mode!r}; use {', '.join(DEWARP_MODES)}"
         )
+    if keyframe_format not in KEYFRAME_FORMATS:
+        raise ValueError(
+            f"Unsupported keyframe format {keyframe_format!r}; "
+            f"use {', '.join(sorted(KEYFRAME_FORMATS))}"
+        )
+    if db_batch_size < 1:
+        raise ValueError("db_batch_size must be >= 1")
     _register_heif_if_needed(image_paths)
 
     detected_mode = resolve_image_motion_mode(requested_mode)
@@ -811,13 +857,14 @@ def ingest_image_sequence(
         active_paths = [Path(p).resolve() for p in image_paths]
 
     keyframes: list[KeyframeRecord] = []
+    pending_records: list[KeyframeRecord] = []
     source_entries: list[dict[str, Any]] = []
     dewarped_count = 0
     total = len(active_paths)
 
     for idx, src_path in enumerate(active_paths):
         frame_id = f"kf_{idx:05d}"
-        dest_path = keyframes_dir / f"{frame_id}.png"
+        dest_path = keyframes_dir / f"{frame_id}.{keyframe_format}"
         try:
             file_size = src_path.stat().st_size
             with Image.open(src_path) as raw:
@@ -831,7 +878,12 @@ def ingest_image_sequence(
                         try:
                             width, height = dewarped_rgb.size
                             sharpness, dhash_hex = _compute_image_metrics(dewarped_rgb)
-                            _atomic_save_png(dewarped_rgb, dest_path)
+                            _atomic_save_image(
+                                dewarped_rgb,
+                                dest_path,
+                                keyframe_format,
+                                quality=image_quality,
+                            )
                         finally:
                             dewarped_rgb.close()
                     finally:
@@ -864,7 +916,10 @@ def ingest_image_sequence(
             dhash_hex=dhash_hex,
             segment_index=0,
         )
-        store.upsert_keyframe(record)
+        pending_records.append(record)
+        if len(pending_records) >= db_batch_size:
+            store.upsert_keyframes(pending_records)
+            pending_records = []
         keyframes.append(record)
         source_entries.append(
             {
@@ -888,7 +943,11 @@ def ingest_image_sequence(
             }
         )
         if (idx + 1) % 10 == 0 or idx + 1 == total:
-            notify(f"Ingested {idx + 1}/{total} image(s) -> {frame_id}.png")
+            notify(f"Ingested {idx + 1}/{total} image(s) -> {frame_id}.{keyframe_format}")
+
+    if pending_records:
+        store.upsert_keyframes(pending_records)
+        pending_records = []
 
     sources_manifest_path = work / "image_sources.json"
     _write_json_atomic(

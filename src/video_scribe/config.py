@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sys
+import tempfile
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -113,6 +117,200 @@ def _normalize_photo_enhance(value: Any) -> Any:
     return value
 
 
+# --------------------------------------------------------------- Studio discovery helpers
+#
+# These helpers are intentionally dependency-free (no ``video_scribe.web`` imports)
+# so both the CLI/MCP entry points and the Web Studio settings store can share them
+# without creating a circular import.
+
+STUDIO_SETTINGS_FILENAME = "studio_settings.json"
+STUDIO_ENV_FILENAME = "studio.env"
+STUDIO_ENV_KEY_NAME = "VIDEO_SCRIBE_VLM_API_KEY"
+_NO_STUDIO_FALLBACK_ENV = "VIDEO_SCRIBE_NO_STUDIO_FALLBACK"
+_STUDIO_POINTER_PATH_ENV = "VIDEO_SCRIBE_STUDIO_POINTER_PATH"
+_STUDIO_CONFIG_DIR_ENV = "VIDEO_SCRIBE_CONFIG_DIR"
+_STUDIO_ENV_POINTER_HOME = ".video-scribe"
+_STUDIO_ENV_POINTER_NAME = "studio_pointer.json"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+
+def _env_is_truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def studio_fallback_disabled() -> bool:
+    """Return ``True`` when automatic global Studio discovery is disabled."""
+    return _env_is_truthy(os.environ.get(_NO_STUDIO_FALLBACK_ENV))
+
+
+def get_studio_pointer_path() -> Path:
+    """Resolve the non-secret pointer file used to remember the Studio config dir."""
+    override = os.environ.get(_STUDIO_POINTER_PATH_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / _STUDIO_ENV_POINTER_HOME / _STUDIO_ENV_POINTER_NAME
+
+
+def read_studio_pointer() -> Path | None:
+    """Read the pointer file; return the config dir only if it is absolute and exists."""
+    try:
+        raw = json.loads(get_studio_pointer_path().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get("config_dir")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute() or not candidate.is_dir():
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return candidate
+
+
+def write_studio_pointer(config_dir: Path) -> None:
+    """Best-effort atomic write of the non-secret Studio config-dir pointer.
+
+    Never writes an API key or any other secret; ignores OSError (read-only home).
+    """
+    try:
+        resolved = str(Path(config_dir).expanduser().resolve())
+    except (OSError, RuntimeError):
+        return
+    pointer = get_studio_pointer_path()
+    payload = {
+        "config_dir": resolved,
+        "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    tmp_path: Path | None = None
+    try:
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{pointer.name}.", suffix=".tmp", dir=str(pointer.parent)
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, pointer)
+    except OSError:
+        return
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def parse_studio_env_key(
+    env_path: Path, key_name: str = STUDIO_ENV_KEY_NAME
+) -> str:
+    """Parse a single key from ``studio.env`` (plain, single, or JSON double quotes)."""
+    path = Path(env_path)
+    if not path.is_file():
+        return ""
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        if key.strip() != key_name:
+            continue
+        val = value.strip()
+        if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+            try:
+                return str(json.loads(val))
+            except json.JSONDecodeError:
+                return val[1:-1]
+        if len(val) >= 2 and val.startswith("'") and val.endswith("'"):
+            return val[1:-1]
+        return val
+    return ""
+
+
+def discover_studio_config_dir(*, studio_config_dir: Path | None = None) -> Path | None:
+    """Find the first candidate directory containing Studio settings or secrets."""
+    candidates: list[Path] = []
+
+    def _add(candidate: Path | None) -> None:
+        if candidate is None:
+            return
+        try:
+            expanded = Path(candidate).expanduser()
+        except (OSError, RuntimeError):
+            return
+        if expanded not in candidates:
+            candidates.append(expanded)
+
+    if studio_config_dir is not None:
+        _add(studio_config_dir)
+    if not studio_fallback_disabled():
+        env_dir = os.environ.get(_STUDIO_CONFIG_DIR_ENV, "").strip()
+        if env_dir:
+            _add(Path(env_dir))
+        try:
+            _add(Path.cwd())
+        except (OSError, RuntimeError):
+            pass
+        _add(read_studio_pointer())
+        try:
+            _add(Path.home() / "VideoScribe")
+        except (OSError, RuntimeError):
+            pass
+
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        if (candidate / STUDIO_SETTINGS_FILENAME).is_file() or (
+            candidate / STUDIO_ENV_FILENAME
+        ).is_file():
+            return candidate
+    return None
+
+
+def load_studio_recognition_defaults(config_dir: Path) -> dict[str, Any]:
+    """Extract recognition defaults from Studio settings + ``studio.env``.
+
+    Corrupt JSON and invalid values are silently ignored; secrets are only
+    surfaced when the Studio settings did not explicitly clear the key.
+    """
+    directory = Path(config_dir)
+    collected: dict[str, Any] = {}
+
+    try:
+        payload = json.loads(
+            (directory / STUDIO_SETTINGS_FILENAME).read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError):
+        payload = {}
+    vlm = payload.get("vlm") if isinstance(payload, dict) else None
+    key_cleared = False
+    if isinstance(vlm, dict):
+        provider = vlm.get("provider")
+        if isinstance(provider, str):
+            normalized = provider.strip().lower()
+            if normalized in PROVIDER_PRESETS:
+                collected["provider"] = normalized
+        base_url = vlm.get("base_url")
+        if isinstance(base_url, str) and base_url.strip():
+            collected["base_url"] = base_url.strip()
+        model = vlm.get("model")
+        if isinstance(model, str) and model.strip():
+            collected["model"] = model.strip()
+        key_cleared = vlm.get("key_cleared") is True
+
+    api_key = parse_studio_env_key(directory / STUDIO_ENV_FILENAME)
+    if api_key and not key_cleared:
+        collected["api_key"] = api_key
+    return collected
+
+
 class IngestConfig(BaseModel):
     scan_fps: float = Field(default=2.0, gt=0.0, le=30.0)
     scan_width: int = Field(default=480, ge=160, le=1920)
@@ -132,6 +330,7 @@ class IngestConfig(BaseModel):
     page_flip_ssim_diff_min: float = Field(default=0.08, ge=0.01, le=1.0)
     page_flip_settle_sec: float = Field(default=0.5, ge=0.0, le=5.0)
     keyframe_format: Literal["png", "jpg", "webp"] = "png"
+    photo_keyframe_format: Literal["png", "jpg", "webp"] = "webp"
     crop_keyframes_to_roi: bool = False
     photo_enhance: Literal["auto", "on", "off"] = "auto"
     photo_dewarp: Literal["auto", "on", "off"] = "auto"
@@ -292,11 +491,16 @@ def load_config(
     config_path: Path | None = None,
     *,
     recognition_overrides: Mapping[str, Any] | None = None,
+    studio_config_dir: Path | None = None,
 ) -> AppConfig:
-    """Load default YAML, optional user YAML, environment, then CLI overrides.
+    """Load default YAML, Studio settings, user YAML, environment, then CLI overrides.
 
-    Provider presets are applied between the default YAML and the user YAML so a
-    local preset never inherits the default cloud base URL or model.
+    Precedence (highest first): CLI ``recognition_overrides``, environment
+    (``VIDEO_SCRIBE_*`` + local ``.env``), explicit ``--config`` YAML, discovered
+    Studio settings (``studio_settings.json`` + ``studio.env``), bundled
+    ``config/default.yaml``. Provider presets are applied between the default YAML
+    and the user YAML so a local preset never inherits the default cloud base URL
+    or model.
     """
     default_data: dict[str, Any] = {}
     default_yaml = _default_yaml_path()
@@ -326,10 +530,18 @@ def load_config(
     user_rec = user_data.get("recognition")
     user_rec = user_rec if isinstance(user_rec, dict) else {}
 
+    discovered_studio_dir = discover_studio_config_dir(studio_config_dir=studio_config_dir)
+    studio_rec: dict[str, Any] = (
+        load_studio_recognition_defaults(discovered_studio_dir)
+        if discovered_studio_dir is not None
+        else {}
+    )
+
     candidate_provider: Any = (
         cli_rec.get("provider")
         or env.vlm_provider
         or user_rec.get("provider")
+        or studio_rec.get("provider")
         or default_rec.get("provider")
         or "openai_compatible"
     )
@@ -338,10 +550,57 @@ def load_config(
     recognition: dict[str, Any] = dict(default_rec)
     if final_provider != "openai_compatible":
         recognition.update(PROVIDER_PRESETS[final_provider])
+
+    # Apply Studio defaults only when the effective provider still matches the
+    # provider Studio saved. This prevents a cloud preset's base_url/model/key
+    # from leaking onto e.g. `--provider ollama`.
+    studio_provider = str(studio_rec.get("provider") or "openai_compatible")
+    if studio_rec and studio_provider == final_provider:
+        recognition.update(
+            {key: value for key, value in studio_rec.items() if key != "api_key"}
+        )
+
     recognition.update(user_rec)
     recognition.update(env_rec)
     recognition.update(cli_rec)
     recognition["provider"] = final_provider
+
+    # Inherit Studio's API key for the same cloud-compatible endpoint only, and
+    # only when no higher-precedence source supplied a key of its own.
+    studio_api_key = str(studio_rec.get("api_key") or "").strip()
+    if (
+        studio_api_key
+        and final_provider == "openai_compatible"
+        and studio_provider == "openai_compatible"
+    ):
+        explicit_keys = [
+            str(value).strip()
+            for value in (
+                cli_rec.get("api_key"),
+                env_rec.get("api_key"),
+                user_rec.get("api_key"),
+            )
+            if isinstance(value, str) and value.strip()
+        ]
+        studio_base = str(studio_rec.get("base_url") or "").strip()
+        endpoint_overrides = [
+            str(value).strip()
+            for value in (
+                cli_rec.get("base_url"),
+                env_rec.get("base_url"),
+                user_rec.get("base_url"),
+            )
+            if isinstance(value, str) and value.strip()
+        ]
+        if studio_base:
+            changed_endpoint = any(
+                item.rstrip("/").lower() != studio_base.rstrip("/").lower()
+                for item in endpoint_overrides
+            )
+        else:
+            changed_endpoint = bool(endpoint_overrides)
+        if not explicit_keys and not changed_endpoint:
+            recognition["api_key"] = studio_api_key
 
     data: dict[str, Any] = {
         key: value

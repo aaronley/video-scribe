@@ -584,7 +584,7 @@ class VideoScribePipeline:
                 manifest = refreshed
             store.delete_keyframes_for_segment(0)
             if store.keyframes_dir.is_dir():
-                for stale in store.keyframes_dir.glob("kf_*.png"):
+                for stale in store.keyframes_dir.glob("kf_*"):
                     stale.unlink(missing_ok=True)
 
             self._progress(
@@ -602,6 +602,7 @@ class VideoScribePipeline:
                 dewarp_mode=effective_dewarp,
                 burst_dhash_threshold=dhash_threshold,
                 burst_ssim_threshold=ssim_threshold,
+                keyframe_format=self.config.ingest.photo_keyframe_format,
                 progress=self._progress,
             )
             refreshed = store.update_manifest(
