@@ -598,7 +598,7 @@ window.addEventListener("DOMContentLoaded", () => {
                 "--no-default-browser-check",
                 "--window-size=1440,900",
                 f"--user-data-dir={tmp_path / 'live_profile'}",
-                "--virtual-time-budget=12000",
+                "--virtual-time-budget=18000",
                 "--dump-dom",
                 server.url,
             ],

@@ -4,23 +4,30 @@
 
 [![CI](https://github.com/aaronley/video-scribe/actions/workflows/ci.yml/badge.svg)](https://github.com/aaronley/video-scribe/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/video-scribe.svg)](https://pypi.org/project/video-scribe/)
+[![GitHub Release](https://img.shields.io/github/v/release/aaronley/video-scribe)](https://github.com/aaronley/video-scribe/releases)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB.svg)](#安装与环境准备)
 
 [English](README.md) | **简体中文**
 
-**Video-Scribe** 面向任意时长的文档录屏（MP4 / MKV / MOV / WebM）、有序照片/截图合集以及混合素材目录，导出高保真 **Markdown**、**Word (`.docx`)**、结构化 **JSON IR** 与可交互的离线抽检报告。两阶段流式流水线保持内存恒定，任意中断均可续跑且不重复消耗 VLM 额度，并自动缝合跨页断裂的结构。
+**Video-Scribe** 面向任意时长的文档录屏（MP4 / MKV / MOV / WebM）、有序照片/截图合集（含 iPhone HEIC）以及混合课程目录，一键导出高保真 **Markdown**、**Word (`.docx`)**、**高保真 PDF**、**Obsidian 笔记包**、**Notion 导入包**、结构化 **JSON IR** 与交互式离线抽检报告。提供 **小白零教程 Web Studio v3**（支持 Windows 免安装便携包解压即用）、**主流 AI 客户端一键 MCP 接入** 以及全功能命令行自动化。
 
 ![Video-Scribe 端到端演示](docs/assets/demo_walkthrough.gif)
 
 ## 核心能力
 
-- **O(1) 内存与断点续传**：FFmpeg 关键帧流式扫描、按需全分辨率抓帧与 SQLite 原子缓存，数小时录屏在恒定内存下完成，中断重启零重复 VLM 调用。
-- **录屏与拍照双输入引擎**：录屏自动区分翻页（PPT / PDF）与滚动（长网页 / 文档）模式并抑制粘性导航栏与光标噪点；照片合集支持自然/EXIF 排序、连拍去重、防误裁透视纠偏与屏摄增强。
-- **复杂排版高保真还原**：多级标题、跨页长表缝合为单块、带语法标注的代码块、LaTeX 公式与归一化 bbox 图表裁剪；Word 导出经 Pandoc 生成原生可编辑 OMML 公式，并将 Mermaid 图表以高清 PNG 嵌入。
-- **离线抽检报告**：零 VLM 生成 `inspection_report.html`，中英双语界面、接缝与风险筛选、离线 Mermaid 对照与就地批注；`report --serve` 实时写回审阅结果，`revise` 按块定向修订并级联重导出。
-- **批量合集与讲师旁注**：`batch-extract` 将混合视频与照片子目录合并为一本带统一目录的文档，并把字幕（`.srt` / `.vtt` / Whisper JSON）或 ASR 转写按时间戳挂载为讲师脚注。
-- **云端、本地 VLM 与纯离线 Sidecar 通用**：兼容任意 OpenAI 协议端点，内置 `openai_compatible`、`ollama`、`lmstudio`、`vllm`、`llama_cpp` 与 `sidecar`（PaddleOCR-VL / MinerU 离线 HTTP 适配）预设，并提供 `check-vlm` 探针与零命令行本地 Web Studio（`video-scribe ui`）。
+- **小白零教程 Web Studio v3（`video-scribe-studio` / `video-scribe ui`）**：3 步可视化主流程，内置 **17 个主流云端服务商预设**（通义千问 / 智谱 GLM / 豆包火山方舟 / 硅基流动 / Kimi / 阶跃星辰 / 腾讯混元 / Google Gemini / OpenAI / OpenRouter / OpenCode Zen & Go / xAI / Groq / Together / DeepSeek / 自定义中转站）及本地 GPU（`Ollama` / `LM Studio` / `vLLM` / `llama.cpp`）与离线 OCR Sidecar（`MinerU` / `PaddleOCR-VL`），支持 15 秒连通与视觉探针、**多盘符 C 盘保护与自选保存位置**、以及顶栏显眼 **「关闭 Studio」** 防误关保护。
+- **「先扫后认」可视化选帧与 ROI 框选（大幅省额度）**：零成本先扫描抽帧，在浏览器缩略图网格里直接勾选/剔除废帧、拖拽框选正文 ROI（一键裁掉上下任务栏）、实时预估节省比例与识别批次数，确认后再走 SQLite 断点续传识别，中断零重复扣费。
+- **多格式知识库导出**：支持 **Markdown**、**Word (`.docx`)**（Pandoc 原生可编辑 OMML 公式 + 高清 Mermaid PNG）、**离线高保真 PDF**（复用本机 Chromium/Edge 无头打印，零额外体积依赖）、**Obsidian 笔记包 ZIP**（含 YAML frontmatter 与相对资产）、**Notion 导入包 ZIP** 与 **JSON IR**；成稿后随时零 VLM 成本补导新格式。
+- **O(1) 恒定内存、跨页自愈与屏摄增强**：FFmpeg 流式扫描自动区分翻页（PPT/PDF）与滚动（长网页/文档），抑制粘性导航栏与光标噪点，无缝缝合跨页断裂段落与长表；照片模式支持自然/EXIF 排序、连拍去重、防误裁透视纠偏与屏摄增强。
+- **离线抽检报告与局部回修闭环**：零 VLM 生成中英双语 `inspection_report.html`，支持原帧胶片条溯源、接缝/风险筛选、离线 Mermaid 对照、实时写回批注与按块定向 `revise` 级联重导出。
+- **内置 MCP Server 与一键客户端接入**：`video-scribe mcp install` 一键安全配置 **Claude Desktop / Cursor / Windsurf / OpenCode**（支持自定义非 C 盘 `--data-root`、干跑预览、原子备份合并，**严禁嵌入任何 API Key**），暴露 8 个核心工具、MCP Resources 与实时进度推送。
+
+## 小白零教程 Web Studio v3
+
+![Video-Scribe Web Studio v3 界面](docs/assets/showcase_studio_v3_zh.png)
+
+拖入录屏或截图 → 勾选需要的输出格式 → 在「⚙ 设置」里 30 秒选好服务商并测通连接（无需手改 `.env`，可一键把工作/输出目录改到空间充裕的 D:/E: 盘）→ 先免费预览选帧再识别。
 
 ![Video-Scribe 流水线前后对比](docs/assets/showcase_pipeline_comparison.png)
 
@@ -30,86 +37,100 @@
 
 单一自包含 HTML 文件——左侧关键帧胶片条、逐块来源追溯、接缝自愈与低置信度标记，并在原位展示已渲染的 Mermaid 图表。
 
-## 安装与环境准备
+## 快速开始
 
-- **必需**：Python 3.11–3.12（`pip` 或 [`uv`](https://docs.astral.sh/uv/)）
-- **按需可选**：
-  - `ffmpeg` / `ffprobe` — 处理视频录屏与音频提取时必需
-  - `pandoc` — 导出带原生可编辑 OMML 公式的 `.docx` 时推荐（缺失时回退 `python-docx`）
-  - 本机 Chromium / Edge / Chrome — 将 Mermaid 图表渲染进 `.docx`（缺失时回退原图裁剪或源码）
+### 方式 1 · 小白零命令一键启动（推荐）
+
+- **Windows 免安装便携包（无需安装 Python / FFmpeg / Pandoc）**：
+  1. 前往 [GitHub Releases](https://github.com/aaronley/video-scribe/releases/latest) 下载 `Video-Scribe-Studio-win64.zip`。
+  2. 解压到你喜欢的任意盘符（推荐 `D:\Video-Scribe-Studio` 或 `E:\Video-Scribe-Studio`，完全不占 C 盘）。
+  3. 双击 `Video-Scribe-Studio.exe`（或 `launch-studio.bat`），在右上角 **⚙ 设置** 选好服务商粘贴 Key 点「测试连接」，拖入视频即可使用。
+- **通过 PyPI / `uvx` 一键启动（Windows / macOS / Linux）**：
 
 ```bash
-# 从 PyPI 安装（或通过 uvx 直接免安装运行）
+# 指定非 C 盘数据目录，直接拉起 Web Studio v3
+uvx --from video-scribe video-scribe-studio --data-root E:\VideoScribeData
+
+# 或安装到本机并一键创建桌面 / 开始菜单快捷方式
 pip install video-scribe
-# 或: uv tool install video-scribe   |   uvx video-scribe --help
+video-scribe install-shortcut --start-menu --data-root E:\VideoScribeData
+```
+
+> **温馨提示**：用完 Web Studio 后，请先点击页面右上角红色 **「关闭 Studio」** 按钮安全停止本地服务，再关闭浏览器标签页。
+
+### 方式 2 · 一键接入 AI 助手（MCP）
+
+```bash
+# 检测本机已安装的 AI 客户端（Claude Desktop / Cursor / Windsurf / OpenCode）
+video-scribe mcp clients
+
+# 先干跑预览会写入的配置片段（不改文件），确认后再一键备份合并写入
+video-scribe mcp install --client cursor --data-root E:\VideoScribeData --dry-run
+video-scribe mcp install --client cursor --data-root E:\VideoScribeData
+```
+
+### 方式 3 · Docker 全栈一键部署（内置 FFmpeg + Pandoc + Chromium）
+
+```bash
+docker compose up
+```
+
+### 方式 4 · CLI 命令行工作流（进阶 / 自动化）
+
+```bash
+# 1. 录屏视频提取 → 同时导出 Markdown + Word + PDF + Obsidian + Notion
+video-scribe extract demo.mp4 -o output/demo -f md -f docx -f pdf -f obsidian -f notion
+
+# 2. 断点续跑，或离线零 VLM 成本补导其他格式
+video-scribe resume --work-dir work/<job_id>
+video-scribe export --work-dir work/<job_id> -o output/demo_v2 -f pdf -f obsidian -f notion
+
+# 3. 有序照片 / 截图合集（连拍去重 + 安全透视纠偏 + 屏摄增强）
+video-scribe extract-images photos/ -o output/photos --dedup-burst --dewarp auto --enhance auto
+
+# 4. 混合课程目录按集自动合并（统一目录 + 字幕/ASR 讲师旁注）
+video-scribe batch-extract course_dir/ -o output/course --subtitles auto --dedup-burst --dewarp auto
+
+# 5. 生成离线抽检报告（实时写回审阅）并按批注定向局部回修
+video-scribe report --work-dir work/<job_id> -o output/report --serve
+video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<job_id>
+```
+
+## 安装与环境准备
+
+- **使用 Windows 免安装便携包**：无需安装任何依赖——Python、FFmpeg、FFprobe 与 Pandoc 均已内嵌（PDF 与 Mermaid 渲染直接复用系统自带 Edge）。
+- **使用 `pip` / `uv` / 源码运行**：
+  - **必需**：Python 3.11–3.12（`pip` 或 [`uv`](https://docs.astral.sh/uv/)）
+  - **按需可选**：
+    - `ffmpeg` / `ffprobe` — 处理视频录屏与音频提取时必需
+    - `pandoc` — 导出带原生可编辑 OMML 公式的 `.docx` 时推荐（缺失时回退 `python-docx`）
+    - 本机 Chromium / Edge / Chrome — 离线生成高保真 PDF 并将 Mermaid 图表渲染进 `.docx`
+    - `pip install "video-scribe[heic]"` — 可选 iPhone `.heic` / `.heif` 照片支持
+
+```bash
+# 从 PyPI 安装
+pip install video-scribe
+# 或: uv tool install video-scribe
 
 # 或从源码安装（开发模式）
 git clone https://github.com/aaronley/video-scribe.git && cd video-scribe
 uv sync --extra dev
-cp .env.example .env   # Windows PowerShell 可用: copy .env.example .env
-# 随后填写 VIDEO_SCRIBE_VLM_BASE_URL / VIDEO_SCRIBE_VLM_API_KEY / VIDEO_SCRIBE_VLM_MODEL
-```
-
-## 快速开始
-
-### 1. 录屏视频提取
-
-```bash
-# 预检（元数据、自动 ROI 与 Token 预估，零 VLM 消耗）
-uv run video-scribe inspect demo.mp4 --roi-preview roi.png
-
-# 一键提取为 Markdown + Word（自动识别翻页/滚动模式）
-uv run video-scribe extract demo.mp4 -o output/demo
-
-# 断点续跑，或离线零成本重新导出
-uv run video-scribe resume --work-dir work/<job_id>
-uv run video-scribe export --work-dir work/<job_id> -o output/demo_v2 -f md -f docx -f json
-```
-
-### 2. 有序照片 / 截图合集
-
-```bash
-# 端到端（连拍去重 + 安全透视纠偏 + 屏摄增强）
-uv run video-scribe extract-images photos/ -o output/photos --dedup-burst --dewarp auto --enhance auto
-
-# 或离线两段式：零 VLM 扫描，再导入外部识别结果
-uv run video-scribe scan-images photos/ --job-id doc_01 --dedup-burst --dewarp auto
-uv run video-scribe import-batches work/doc_01/recognized_batches doc_01 -o output/doc_01
-```
-
-### 3. 混合目录批量合并
-
-```bash
-# 混合目录按章节顺序合并、生成统一目录，可选自动对齐字幕旁注
-uv run video-scribe batch-extract course_dir/ -o output/course --subtitles auto --dedup-burst --dewarp auto
-```
-
-### 4. 离线抽检与定向修订
-
-```bash
-# 生成离线报告；加 --serve 可实时写回审阅结果
-uv run video-scribe report --work-dir work/<job_id> -o output/report --serve
-
-# 由批注生成修订计划，再应用补丁或仅重跑被标记的块
-uv run video-scribe revise --plan-only -r work/<job_id>/review.json --work-dir work/<job_id>
-uv run video-scribe revise --apply-patch patch.json --work-dir work/<job_id>
-uv run video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<job_id>
 ```
 
 ## 常用能力速查
 
-完整参数：`uv run video-scribe <command> --help`。
+完整参数：`video-scribe <command> --help`。
 
 | 场景 | 关键命令 / 参数 | 说明 |
 | :--- | :--- | :--- |
 | 一键双击开启 Studio | `Video-Scribe-Studio-win64.zip` / `launch-studio.bat` / `install-shortcut --data-root E:\VideoScribeData` | Releases 免安装 Windows 便携包（内置 FFmpeg+Pandoc）、自选非 C 盘目录、双击脚本或桌面图标 |
-| 小白零教程 Web Studio v3 | `video-scribe ui --data-root E:\VideoScribeData`（或 `docker compose up`） | 3 步极简引导：界面配模型与 15s 连通诊断、多盘符 C 盘保护、先扫后认选帧与 ROI 框选省额度、审阅回修闭环 |
+| 小白零教程 Web Studio v3 | `video-scribe ui --data-root E:\VideoScribeData`（或 `docker compose up`） | 3 步极简引导：17 个云端预设与 15s 视觉诊断、多盘符 C 盘保护、先扫后认选帧与 ROI 框选省额度、审阅回修闭环 |
 | 多格式知识库导出 | `--format md -f docx -f pdf -f obsidian -f notion` | 离线高保真 PDF 直出、Obsidian 笔记包（frontmatter + 相对资产 ZIP）与 Notion 导入包 ZIP |
 | 内置 MCP 与一键接入 | `video-scribe mcp install --client cursor --data-root E:\VideoScribeData` | 一键安全接入 Claude Desktop / Cursor / Windsurf / OpenCode（零密钥嵌入），支持 8 工具、Resources 与进度推送 |
 | 本地 GPU VLM / 离线 Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | 支持 `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar`（MinerU & PaddleOCR-VL），本机回环免填 Key |
 | 离线两段式（视频） | `scan demo.mp4 --job-id id` → `import-batches <dir> id` | 将关键帧扫描与外部 VLM / Agent 识别解耦 |
 | 屏摄优化与纠偏 | `--enhance auto\|on\|off`、`--dewarp auto\|on\|off`、`--dedup-burst` | 仅对派生图表与通过安全门禁的翻拍页生效 |
-| 图表导出控制 | `--diagram-mode hybrid\|crop\|mermaid`、`--no-render-mermaid`、`--mermaid-svg` | Word 内嵌原生 Mermaid PNG，Markdown 附带净化 SVG |
+| 图表导出控制 | `--diagram-mode hybrid\|crop\|mermaid`、`--no-render-mermaid`、`--mermaid-svg` | Word / PDF 内嵌原生 Mermaid PNG，Markdown 附带净化 SVG |
 | 字幕 / ASR 旁注 | `batch-extract --subtitles auto` / `--asr-model whisper-1` | 匹配同名字幕或转写音频，缓存并按时间戳对齐 |
 | 合成基准回归 | `uv run video-scribe benchmark --json` | 覆盖翻页、滚动、摩尔纹翻拍与复杂跨页长表，零 API 消耗 |
 
@@ -117,7 +138,7 @@ uv run video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<j
 
 ```bash
 # 代码风格检查
-uv run ruff check src tests
+uv run ruff check src tests packaging
 
 # 单元测试、对抗测试与集成测试
 uv run pytest tests/unit tests/adversarial tests/integration

@@ -614,11 +614,15 @@ class StudioJobManager:
     def resolve_job_dirs(self, job_id: str) -> tuple[Path, Path, Path | None]:
         """Validate ``job_id`` and resolve work, studio-output, and effective output dirs."""
         validated = _validate_studio_job_id(job_id)
-        work_dir = (self._work_root / validated).resolve()
-        if not work_dir.is_relative_to(self._work_root):
+        # Re-resolve roots on each check so Windows 8.3 short paths (e.g. RUNNER~1)
+        # match freshly created child directories resolved via GetFinalPathNameByHandleW.
+        work_root = self._work_root.resolve()
+        work_dir = (work_root / validated).resolve()
+        if not work_dir.is_relative_to(work_root):
             raise PipelineError(f"Job work directory escapes work_root: {validated!r}")
-        studio_out = (self._output_root / validated).resolve()
-        if not studio_out.is_relative_to(self._output_root):
+        output_root = self._output_root.resolve()
+        studio_out = (output_root / validated).resolve()
+        if not studio_out.is_relative_to(output_root):
             raise PipelineError(f"Job output directory escapes output_root: {validated!r}")
 
         legacy_out = (work_dir / "output").resolve()
