@@ -158,17 +158,21 @@ def test_http_security_json_headers_static_and_atomic_write(tmp_path: Path) -> N
     )[1] == (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload_too_large"})
     assert http_security.validate_content_length_headers(None, ["42"], max_bytes=100) == (42, None)
 
-    assets = tmp_path / "assets"
+    serve_root = tmp_path / "serve_root"
+    serve_root.mkdir()
+    assets = serve_root / "assets"
     assets.mkdir()
     ok_file = assets / "fig_001.png"
     ok_file.write_bytes(b"png")
-    review_json = tmp_path / "review.json"
+    review_json = serve_root / "review.json"
     review_json.write_text("{}", encoding="utf-8")
-    secret_file = tmp_path / "outside.txt"
-    secret_file.write_text("secret", encoding="utf-8")
+    state_db = serve_root / "state.db"
+    state_db.write_bytes(b"sqlite")
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("secret", encoding="utf-8")
 
     status, resolved = http_security.resolve_allowlisted_static_path(
-        tmp_path,
+        serve_root,
         "/assets/fig_001.png",
         allowed_dirs={"assets"},
         allowed_root_files={"review.json"},
@@ -177,30 +181,51 @@ def test_http_security_json_headers_static_and_atomic_write(tmp_path: Path) -> N
     )
     assert status == HTTPStatus.OK and resolved == ok_file.resolve()
     assert http_security.resolve_allowlisted_static_path(
-        tmp_path, "assets/fig_001.png", require_leading_slash=True
+        serve_root,
+        "/review.json",
+        allowed_dirs={"assets"},
+        allowed_root_files={"review.json"},
+        forbidden_top_names={"state.db"},
+        require_leading_slash=True,
+    ) == (HTTPStatus.OK, review_json.resolve())
+    assert http_security.resolve_allowlisted_static_path(
+        serve_root, "assets/fig_001.png", require_leading_slash=True
     ) == (HTTPStatus.FORBIDDEN, None)
     assert http_security.resolve_allowlisted_static_path(
-        tmp_path, "/assets/%2e%2e/outside.txt", allowed_dirs={"assets"}, require_leading_slash=True
+        serve_root,
+        "/assets/%2e%2e/outside.txt",
+        allowed_dirs={"assets"},
+        require_leading_slash=True,
     ) == (HTTPStatus.FORBIDDEN, None)
     assert http_security.resolve_allowlisted_static_path(
-        tmp_path, "/assets/bad\x00.png", allowed_dirs={"assets"}
+        serve_root, "/assets/bad\x00.png", allowed_dirs={"assets"}
     ) == (HTTPStatus.FORBIDDEN, None)
     assert http_security.resolve_allowlisted_static_path(
-        tmp_path, "/state.db", forbidden_top_names={"state.db"}
+        serve_root, "/state.db", forbidden_top_names={"state.db"}
     ) == (HTTPStatus.FORBIDDEN, None)
     assert http_security.resolve_allowlisted_static_path(
-        tmp_path, "/assets/missing.png", allowed_dirs={"assets"}
+        serve_root, "/assets/missing.png", allowed_dirs={"assets"}
     ) == (HTTPStatus.NOT_FOUND, None)
 
-    link_path = assets / "escape.png"
-    try:
-        link_path.symlink_to(secret_file)
-    except (OSError, NotImplementedError):
-        pass
-    else:
-        assert http_security.resolve_allowlisted_static_path(
-            tmp_path, "/assets/escape.png", allowed_dirs={"assets"}
-        ) == (HTTPStatus.FORBIDDEN, None)
+    for link_path, target, allowed_roots in (
+        (assets / "escape_outside.png", outside_file, frozenset()),
+        (assets / "escape_sibling.png", state_db, frozenset()),
+        (serve_root / "root_escape.json", state_db, frozenset({"root_escape.json"})),
+    ):
+        try:
+            link_path.symlink_to(target)
+        except (OSError, NotImplementedError):
+            break
+        else:
+            req_path = f"/{link_path.relative_to(serve_root).as_posix()}"
+            assert http_security.resolve_allowlisted_static_path(
+                serve_root,
+                req_path,
+                allowed_dirs={"assets"},
+                allowed_root_files=allowed_roots,
+                forbidden_top_names={"state.db"},
+                require_leading_slash=True,
+            ) == (HTTPStatus.FORBIDDEN, None)
 
     assert http_security.guess_mime_type(Path("chart.svg")) == "image/svg+xml"
     assert (
@@ -222,6 +247,78 @@ def test_http_security_json_headers_static_and_atomic_write(tmp_path: Path) -> N
     assert mtime > 0
     assert json.loads(out_json.read_text(encoding="utf-8")) == {"中文": True}
     assert [p.name for p in out_json.parent.iterdir()] == ["data.json"]
+
+
+def test_http_security_static_symlink_escape_guards_via_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_root = tmp_path / "serve_root"
+    assets = serve_root / "assets"
+    report_thumbs = serve_root / "report_thumbs"
+    external_assets = tmp_path / "external_assets"
+    for directory in (assets, report_thumbs, external_assets):
+        directory.mkdir(parents=True)
+
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("outside", encoding="utf-8")
+    state_db = serve_root / "state.db"
+    state_db.write_bytes(b"db")
+    (external_assets / "fig.png").write_bytes(b"ext")
+
+    esc_out = assets / "escape_outside.png"
+    esc_sib = assets / "escape_sibling.png"
+    esc_root = serve_root / "root_escape.json"
+    esc_sub_file = report_thumbs / "fig.png"
+    for path in (esc_out, esc_sib, esc_root, esc_sub_file):
+        path.write_bytes(b"placeholder")
+
+    orig_resolve = Path.resolve
+    serve_root_real = orig_resolve(serve_root)
+    assets_real = orig_resolve(assets)
+    report_thumbs_real = orig_resolve(report_thumbs)
+    external_assets_real = orig_resolve(external_assets)
+    outside_real = orig_resolve(outside_file)
+    state_db_real = orig_resolve(state_db)
+
+    remap = {
+        assets_real / "escape_outside.png": outside_real,
+        assets_real / "escape_sibling.png": state_db_real,
+        serve_root_real / "root_escape.json": state_db_real,
+        report_thumbs_real: external_assets_real,
+        report_thumbs_real / "fig.png": external_assets_real / "fig.png",
+    }
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        actual = orig_resolve(self, strict=strict)
+        return remap.get(actual, actual)
+
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+
+    assert http_security.resolve_allowlisted_static_path(
+        serve_root,
+        "/assets/escape_outside.png",
+        allowed_dirs={"assets", "report_thumbs"},
+        require_leading_slash=True,
+    ) == (HTTPStatus.FORBIDDEN, None)
+    assert http_security.resolve_allowlisted_static_path(
+        serve_root,
+        "/assets/escape_sibling.png",
+        allowed_dirs={"assets", "report_thumbs"},
+        require_leading_slash=True,
+    ) == (HTTPStatus.FORBIDDEN, None)
+    assert http_security.resolve_allowlisted_static_path(
+        serve_root,
+        "/root_escape.json",
+        allowed_root_files={"root_escape.json"},
+        forbidden_top_names={"state.db"},
+        require_leading_slash=True,
+    ) == (HTTPStatus.FORBIDDEN, None)
+    assert http_security.resolve_allowlisted_static_path(
+        serve_root,
+        "/report_thumbs/fig.png",
+        allowed_dirs={"assets", "report_thumbs"},
+        require_leading_slash=True,
+    ) == (HTTPStatus.FORBIDDEN, None)
 
 
 # ---------------------------------------------------- Circular imports & lazy init

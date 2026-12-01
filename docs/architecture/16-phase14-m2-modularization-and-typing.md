@@ -92,7 +92,7 @@ video_scribe.pipeline_common (异常、数据结构、ROI/路径/原子写/Stage
 | 模块文件 | 总行数（上限 900；`web/server.py` < 400） | 最大函数/方法行数（上限 150） |
 | :--- | :---: | :---: |
 | `src/video_scribe/web/__init__.py` | 36 | 8 (`__getattr__`) |
-| `src/video_scribe/web/http_security.py` | 654 | 50 (`resolve_allowlisted_static_path`) |
+| `src/video_scribe/web/http_security.py` | 662 | 58 (`resolve_allowlisted_static_path`) |
 | `src/video_scribe/export/review_server.py` | 415 | 42 (`_read_review_payload`) |
 | `src/video_scribe/web/job_models.py` | 746 | 80 (`apply_recognition_overrides`) |
 | `src/video_scribe/web/job_store_views.py` | 892 | 72 (`resolve_frame_image_path`) |

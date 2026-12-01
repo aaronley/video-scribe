@@ -377,14 +377,9 @@ def resolve_allowlisted_static_path(
     if any(seg in ("", ".", "..") for seg in segments):
         return HTTPStatus.FORBIDDEN, None
 
-    if len(segments) == 1 and segments[0] in allowed_root_files:
-        allowed = True
-    elif len(segments) >= 2 and segments[0] in allowed_dirs:
-        allowed = True
-    else:
-        allowed = False
-
-    if not allowed:
+    is_root_file = len(segments) == 1 and segments[0] in allowed_root_files
+    is_allowed_dir = len(segments) >= 2 and segments[0] in allowed_dirs
+    if not (is_root_file or is_allowed_dir):
         if segments[0].lower() in forbidden_top_names:
             return HTTPStatus.FORBIDDEN, None
         return HTTPStatus.NOT_FOUND, None
@@ -398,6 +393,19 @@ def resolve_allowlisted_static_path(
         return HTTPStatus.FORBIDDEN, None
     if not candidate.is_relative_to(base):
         return HTTPStatus.FORBIDDEN, None
+    if is_allowed_dir:
+        try:
+            allowed_subdir = (base / segments[0]).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return HTTPStatus.FORBIDDEN, None
+        if not allowed_subdir.is_relative_to(base) or not candidate.is_relative_to(
+            allowed_subdir
+        ):
+            return HTTPStatus.FORBIDDEN, None
+    elif is_root_file:
+        allowed_root_lower = {name.lower() for name in allowed_root_files}
+        if candidate.parent != base or candidate.name.lower() not in allowed_root_lower:
+            return HTTPStatus.FORBIDDEN, None
     try:
         if not candidate.is_file():
             return HTTPStatus.NOT_FOUND, None
