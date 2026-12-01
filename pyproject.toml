@@ -62,6 +62,8 @@ dev = [
     "pytest-asyncio>=0.24",
     "ruff>=0.6",
     "psutil>=6.0",
+    "mypy>=1.11",
+    "types-PyYAML>=6.0.12",
 ]
 
 [project.scripts]
@@ -97,3 +99,43 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = ["src"]
+explicit_package_bases = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_return_any = false
+check_untyped_defs = true
+no_implicit_optional = true
+files = [
+    "src/video_scribe/schemas",
+    "src/video_scribe/presets.py",
+    "src/video_scribe/cancellation.py",
+    "src/video_scribe/config.py",
+    "src/video_scribe/state",
+    "src/video_scribe/export",
+    "src/video_scribe/mcp",
+    "src/video_scribe/web",
+    "src/video_scribe/pipeline.py",
+    "src/video_scribe/pipeline_common.py",
+    "src/video_scribe/pipeline_import_export.py",
+    "src/video_scribe/pipeline_revision.py",
+    "src/video_scribe/pipeline_scan_extract.py",
+]
+
+[[tool.mypy.overrides]]
+module = [
+    "cv2",
+    "cv2.*",
+    "docx",
+    "docx.*",
+    "lxml",
+    "lxml.*",
+    "pillow_heif",
+    "pillow_heif.*",
+    "webview",
+    "webview.*",
+]
+ignore_missing_imports = true

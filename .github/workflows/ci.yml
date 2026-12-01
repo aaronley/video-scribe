@@ -72,6 +72,9 @@ jobs:
       - name: Lint
         run: uv run ruff check src tests packaging
 
+      - name: Type check (mypy)
+        run: uv run mypy
+
       - name: Test
         run: uv run pytest tests/unit tests/adversarial tests/integration
 

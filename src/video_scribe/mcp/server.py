@@ -1170,9 +1170,8 @@ class VideoScribeMCPServer:
                     continue
                 if not isinstance(raw, dict):
                     continue
-                video_meta = (
-                    raw.get("video_meta") if isinstance(raw.get("video_meta"), dict) else {}
-                )
+                raw_vm = raw.get("video_meta")
+                video_meta: dict[str, Any] = raw_vm if isinstance(raw_vm, dict) else {}
                 codec = str(video_meta.get("codec") or "")
                 source_kind = "images" if codec == "image_sequence" else "video"
                 has_report = (

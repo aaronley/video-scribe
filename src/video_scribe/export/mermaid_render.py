@@ -895,11 +895,14 @@ def materialize_mermaid_assets(
     assets_dir = output / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
     try:
+        results: Mapping[int, MermaidRenderOutput]
         if renderer is None:
-            renderer_kwargs: dict[str, object] = {"temp_root": output}
             if cancel_token is not None:
-                renderer_kwargs["cancel_token"] = cancel_token
-            results = render_mermaid_batch(items, **renderer_kwargs)
+                results = render_mermaid_batch(
+                    items, temp_root=output, cancel_token=cancel_token
+                )
+            else:
+                results = render_mermaid_batch(items, temp_root=output)
         else:
             results = renderer(items)
     except JobCancelledError:

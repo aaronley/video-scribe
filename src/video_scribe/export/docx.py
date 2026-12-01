@@ -10,9 +10,13 @@ import time
 import zipfile
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from docx import Document as DocxDocument
+
+if TYPE_CHECKING:
+    from docx.document import Document as _DocxDocumentType
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
@@ -656,7 +660,7 @@ def _run_pandoc(
     return target.is_file()
 
 
-def _configure_styles(document: DocxDocument) -> None:
+def _configure_styles(document: _DocxDocumentType) -> None:
     normal = document.styles["Normal"]
     normal.font.name = "Calibri"
     normal.font.size = Pt(11)
@@ -921,7 +925,7 @@ def _resolve_figure_path(
     return None
 
 
-def _add_code(document: DocxDocument, block: DocumentBlock) -> None:
+def _add_code(document: _DocxDocumentType, block: DocumentBlock) -> None:
     paragraph = document.add_paragraph(style="No Spacing")
     _apply_code_block_properties(paragraph._p.get_or_add_pPr())
     run = paragraph.add_run()
@@ -941,7 +945,7 @@ def _add_code(document: DocxDocument, block: DocumentBlock) -> None:
         run.add_text(line)
 
 
-def _add_table(document: DocxDocument, block: DocumentBlock) -> None:
+def _add_table(document: _DocxDocumentType, block: DocumentBlock) -> None:
     rows = [list(row) for row in block.table_rows]
     width = max([len(block.table_headers), *(len(row) for row in rows)], default=0)
     if width == 0:
@@ -966,7 +970,7 @@ def _add_table(document: DocxDocument, block: DocumentBlock) -> None:
 
 
 def _add_figure(
-    document: DocxDocument,
+    document: _DocxDocumentType,
     block: DocumentBlock,
     options: ExportOptions,
     output: Path,
@@ -1074,7 +1078,7 @@ def _add_figure(
             run.font.size = Pt(9)
 
 
-def _add_small_note(document: DocxDocument, text: str) -> None:
+def _add_small_note(document: _DocxDocumentType, text: str) -> None:
     paragraph = document.add_paragraph()
     run = paragraph.add_run(text)
     run.italic = True
@@ -1083,7 +1087,7 @@ def _add_small_note(document: DocxDocument, text: str) -> None:
 
 
 def _add_python_docx_toc(
-    document: DocxDocument,
+    document: _DocxDocumentType,
     document_ir: MergedDocument,
     *,
     skip_opening_h1_index: int | None,
@@ -1308,36 +1312,26 @@ def export_docx(
                     render_mermaid=effective_render_mermaid,
                 )
                 temporary_input = pandoc_input
-            pandoc_ok = (
-                _run_pandoc(
-                    pandoc,
-                    pandoc_input,
-                    target,
-                    output,
-                    options,
-                    warnings,
-                    include_toc=True,
-                    **(
-                        {"cancel_token": cancel_token}
-                        if cancel_token is not None
-                        else {}
-                    ),
+            if include_toc:
+                if cancel_token is not None:
+                    pandoc_ok = _run_pandoc(
+                        pandoc, pandoc_input, target, output, options, warnings,
+                        include_toc=True, cancel_token=cancel_token,
+                    )
+                else:
+                    pandoc_ok = _run_pandoc(
+                        pandoc, pandoc_input, target, output, options, warnings,
+                        include_toc=True,
+                    )
+            elif cancel_token is not None:
+                pandoc_ok = _run_pandoc(
+                    pandoc, pandoc_input, target, output, options, warnings,
+                    cancel_token=cancel_token,
                 )
-                if include_toc
-                else _run_pandoc(
-                    pandoc,
-                    pandoc_input,
-                    target,
-                    output,
-                    options,
-                    warnings,
-                    **(
-                        {"cancel_token": cancel_token}
-                        if cancel_token is not None
-                        else {}
-                    ),
+            else:
+                pandoc_ok = _run_pandoc(
+                    pandoc, pandoc_input, target, output, options, warnings,
                 )
-            )
             if pandoc_ok:
                 custom_reference = bool(options.docx_reference_path) and Path(
                     str(options.docx_reference_path)

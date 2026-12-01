@@ -334,7 +334,8 @@ class StudioSettingsStore:
                 return stored
             # If user explicitly cleared key in settings, do NOT fall back to env/base_config
             raw = self._read_settings_raw()
-            vlm_raw = raw.get("vlm") if isinstance(raw.get("vlm"), dict) else {}
+            raw_vlm = raw.get("vlm")
+            vlm_raw: dict[str, Any] = raw_vlm if isinstance(raw_vlm, dict) else {}
             if vlm_raw.get("key_cleared") is True:
                 return ""
             if fallback_config is not None:
@@ -451,7 +452,7 @@ class StudioSettingsStore:
         model = vlm["model"] or PROVIDER_PRESETS[provider]["model"]
         if provider != rec.provider:
             return RecognitionConfig(
-                provider=provider,  # type: ignore[arg-type]
+                provider=provider,
                 base_url=base_url,
                 model=model,
                 api_key=api_key,
@@ -494,7 +495,8 @@ class StudioSettingsStore:
 
         with self._lock:
             raw = self._read_settings_raw()
-            prev_vlm = raw.get("vlm") if isinstance(raw.get("vlm"), dict) else {}
+            raw_vlm = raw.get("vlm")
+            prev_vlm: dict[str, Any] = raw_vlm if isinstance(raw_vlm, dict) else {}
             key_version = int(prev_vlm.get("key_version") or 0)
             old_key = _parse_env_key(self._env_path)
             if not old_key and base_config is not None and prev_vlm.get("key_cleared") is not True:
@@ -555,7 +557,8 @@ class StudioSettingsStore:
         """Compute effective ``(fingerprint, effective_api_key, has_key)`` for a draft test."""
         with self._lock:
             raw = self._read_settings_raw()
-            prev_vlm = raw.get("vlm") if isinstance(raw.get("vlm"), dict) else {}
+            raw_vlm = raw.get("vlm")
+            prev_vlm: dict[str, Any] = raw_vlm if isinstance(raw_vlm, dict) else {}
             key_version = int(prev_vlm.get("key_version") or 0)
             stored_key = self.load_api_key(base_config)
             input_key = (api_key or "").strip() if isinstance(api_key, str) else ""
@@ -586,7 +589,7 @@ def _disk_level(free_bytes: int, total_bytes: int) -> str:
 
 def _enumerate_raw_drives() -> list[dict[str, Any]]:
     drives: list[dict[str, Any]] = []
-    if os.name == "nt":
+    if sys.platform == "win32":
         kernel32 = ctypes.windll.kernel32
         bitmask = int(kernel32.GetLogicalDrives())
         sys_drive = (os.environ.get("SystemDrive") or "C:").strip().rstrip("\\/").upper() + "\\"
@@ -853,8 +856,8 @@ def validate_and_prepare_dir(path_str: str) -> Path:
 
 
 def _default_os_open_dir(path: Path) -> None:
-    if sys.platform.startswith("win"):
-        os.startfile(str(path))  # type: ignore[attr-defined]
+    if sys.platform == "win32":
+        os.startfile(str(path))
     elif sys.platform == "darwin":
         subprocess.Popen(["open", str(path)], stdin=subprocess.DEVNULL)
     else:

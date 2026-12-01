@@ -385,7 +385,7 @@ def resolve_provider_or_preset(raw: str) -> PresetResolution:
         models = entry.get("models") or []
         model = str(models[0]).strip() if models else None
         return PresetResolution(
-            provider=provider,  # type: ignore[arg-type]
+            provider=provider,
             preset_id=entry["id"],
             base_url=base_url,
             model=model or None,
