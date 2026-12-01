@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-01
+
+Patch release fixing two offline inspection report progressive-rendering edge cases and a Windows CI bash-stub check.
+
+### Fixed
+
+- **Inspection Report Small-Document DOM Compatibility**: Kept documents with `<= 200` blocks fully mounted in DOM using `el.hidden` filter toggles so cached block references and hidden-state assertions remain intact while filtering and jumping from the revision history drawer.
+- **Inspection Report Narrow-Viewport Progressive Rendering**: Switched the progressive load-more `IntersectionObserver` root from `#docScroll` to the viewport (`root: null`) guarded by `!moreWrap.hidden`, and reset `visibleBlockLimit` in `applyFilters()` for large documents so narrow viewports (`<= 980px`) do not auto-expand all pages on initial load.
+- **Windows CI Launcher Test**: Skipped the WindowsApps WSL stub `bash.EXE` when validating `scripts/launch-studio.command` syntax.
+
 ## [0.4.1] - 2026-12-01
 
 Reliability, maintainability, security, and 10x-scale hardening release (Phase 14 & Phase 14.5) with zero breaking changes to existing `state.db` jobs, CLI flags, Web Studio v3 APIs, or MCP tools.
