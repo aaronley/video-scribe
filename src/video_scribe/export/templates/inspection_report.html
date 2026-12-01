@@ -534,6 +534,10 @@ details.mermaid > summary:hover { color: var(--ink); }
 .note-hint { font: 10.5px/1.3 var(--mono); color: var(--ink-4); }
 .doc.prov-off .blk:not(.is-active):not(:hover) .prov { display: none; }
 .doc-empty { padding: 60px 20px; text-align: center; color: var(--ink-3); font-size: 13px; }
+.blocks-more { display: flex; justify-content: center; padding: 22px 0 60px; }
+.blocks-more[hidden] { display: none; }
+.film .kf-more { display: flex; align-items: center; justify-content: center; min-width: 132px; height: 84px; padding: 0 14px; border: 1px dashed var(--line-2); border-radius: var(--r-sm); background: transparent; color: var(--ink-3); font: 11px/1.4 var(--mono); cursor: pointer; text-align: center; }
+.film .kf-more:hover { color: var(--ink); border-color: var(--ink-3); }
 .fatal { margin: 40px auto; max-width: 560px; padding: 18px 20px; border-radius: var(--r-lg); border: 1px solid var(--rose); background: var(--rose-soft); color: var(--ink); }
 
 /* ---------- Lightbox ---------- */
@@ -734,6 +738,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
           <span class="count" id="docCount"></span>
         </div>
         <div class="blocks" id="blocks"></div>
+        <div class="blocks-more" id="blocksMore" hidden>
+          <button class="btn" id="blocksMoreBtn" type="button">Load more</button>
+        </div>
         <div class="doc-empty" id="docEmpty" hidden><span id="docEmptyText">No blocks match the current filter.</span> <button class="btn-mini" id="clearFilters" type="button">Clear filters</button></div>
       </div>
     </div>
@@ -858,6 +865,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       docCountFiltered: "{shown} / {total} 个文档块",
       docEmpty: "当前筛选条件下没有匹配的文档块",
       clearFilters: "清除筛选",
+      loadMore: "加载更多（已显示 {shown} / {total}）",
+      loadMoreFrames: "加载更多帧（已显示 {shown} / {total}）",
       lightboxAria: "放大视图",
       close: "关闭",
       fatalParse: "报告数据无法解析。",
@@ -1038,6 +1047,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       docCountFiltered: "{shown} / {total} blocks",
       docEmpty: "No blocks match the current filter.",
       clearFilters: "Clear filters",
+      loadMore: "Load more ({shown} / {total} shown)",
+      loadMoreFrames: "Load more frames ({shown} / {total} shown)",
       lightboxAria: "Zoom view",
       close: "Close",
       fatalParse: "Report data could not be parsed.",
@@ -1906,6 +1917,16 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   const revDiffOpen = new Set();
   let linkedNodes = [], fromFrameNodes = [];
 
+  /* ---------- Progressive rendering (keeps huge reports responsive) ----------
+     The first screen only mounts BLOCK_PAGE_SIZE blocks / FILM_PAGE_SIZE frames.
+     `visible` and `haystack` always cover the full dataset, so search, filter
+     counts, outline state and review export never depend on mounted DOM. */
+  const BLOCK_PAGE_SIZE = 200;
+  const FILM_PAGE_SIZE = 200;
+  let visibleBlockLimit = BLOCK_PAGE_SIZE;
+  let filmLimit = FILM_PAGE_SIZE;
+  let mountedFrames = 0;
+
   /* ---------- Document Outline / TOC ---------- */
   const tocEls = new Map();
   const blockToHeadingId = new Map();
@@ -2186,20 +2207,24 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     for (const btn of $("#filters").children) btn.setAttribute("aria-pressed", String(btn.dataset.filter === key));
     applyFilters();
   }
-  function applyFilters() {
+  /* Full-dataset index: every matching block id, independent of mounted DOM. */
+  function computeVisible() {
     const fn = filterFn(filter), q = query.trim().toLowerCase();
     visible = [];
     for (const b of BL) {
-      const el = blockEls.get(b.block_id);
       const hay = haystack.get(b.block_id) || "";
-      const ok = fn(b) && (!q || hay.includes(q) || noteOf(b.block_id).toLowerCase().includes(q));
-      if (el.hidden === ok) el.hidden = !ok;
-      if (ok) visible.push(b.block_id);
+      if (fn(b) && (!q || hay.includes(q) || noteOf(b.block_id).toLowerCase().includes(q))) visible.push(b.block_id);
     }
+  }
+  function applyFilters() {
+    flushPendingNotes();
+    computeVisible();
+    syncMountedBlocks();
     $("#docCount").textContent = visible.length === BL.length
       ? t("docCount", { n: BL.length })
       : t("docCountFiltered", { shown: visible.length, total: BL.length });
     $("#docEmpty").hidden = visible.length > 0;
+    updateLoadMore();
     updateRiskPos();
   }
 
@@ -2417,20 +2442,86 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     art.append(noteRef.row);
     return art;
   }
-  function renderBlocks() {
-    const frag = document.createDocumentFragment();
-    mermaidRefreshers = [];
-    noteEls.clear();
+  function rebuildHaystack() {
+    haystack.clear();
     for (const b of BL) {
-      const el = buildBlock(b);
-      blockEls.set(b.block_id, el);
       haystack.set(b.block_id, [b.block_id, b.text, b.figure_caption, b.mermaid_code, b.batch_id, (b.table_headers || []).join(" "),
         (b.table_rows || []).map((r) => (r || []).join(" ")).join(" "), (b.risk_tags || []).join(" "),
         b.revision ? [b.revision.reason, b.revision.review_note, (b.revision.changed_fields || []).join(" ")].filter(Boolean).join(" ") : ""].filter(Boolean).join("\n").toLowerCase());
-      frag.append(el);
+    }
+  }
+  function mountBlock(b) {
+    const refreshFrom = mermaidRefreshers.length;
+    const el = buildBlock(b);
+    blockEls.set(b.block_id, el);
+    if (activeBlockId === b.block_id) el.classList.add("is-active");
+    applyReviewUI(b.block_id);
+    if (mermaidRefreshers.length > refreshFrom) {
+      for (const paint of mermaidRefreshers.slice(refreshFrom)) {
+        try { paint(); } catch (err) { /* one broken figure must never break the others */ }
+      }
+    }
+    return el;
+  }
+  /* Mount the leading slice of the currently visible blocks, reusing DOM nodes.
+     Blocks outside the slice stay unmounted until the user loads more or
+     navigates to them via ensureBlockVisible(). */
+  function syncMountedBlocks() {
+    flushPendingNotes();
+    const targets = visible.slice(0, visibleBlockLimit);
+    const wanted = new Set(targets);
+    for (const id of [...blockEls.keys()]) {
+      if (wanted.has(id)) continue;
+      blockEls.delete(id);
+      noteEls.delete(id);
+    }
+    const frag = document.createDocumentFragment();
+    for (const id of targets) {
+      const b = blockById.get(id);
+      if (!b) continue;
+      frag.append(blockEls.get(id) || mountBlock(b));
     }
     $("#blocks").replaceChildren(frag);
-    BL.forEach((b) => applyReviewUI(b.block_id));
+  }
+  function mountedBlockCount() {
+    return Math.min(visible.length, visibleBlockLimit);
+  }
+  function updateLoadMore() {
+    const wrap = $("#blocksMore"), btn = $("#blocksMoreBtn");
+    if (!wrap) return;
+    const total = visible.length, shown = mountedBlockCount();
+    wrap.hidden = total <= shown;
+    if (btn && total > shown) {
+      const label = t("loadMore", { shown, total });
+      btn.textContent = label;
+      btn.setAttribute("aria-label", label);
+    }
+  }
+  function growBlockPage() {
+    if (visible.length <= mountedBlockCount()) return;
+    visibleBlockLimit += BLOCK_PAGE_SIZE;
+    syncMountedBlocks();
+    updateLoadMore();
+  }
+  function ensureBlockVisible(blockId) {
+    const current = blockEls.get(blockId);
+    if (current) return current;
+    const idx = visible.indexOf(blockId);
+    if (idx < 0) return null;
+    if (idx >= visibleBlockLimit) visibleBlockLimit = Math.ceil((idx + 1) / BLOCK_PAGE_SIZE) * BLOCK_PAGE_SIZE;
+    syncMountedBlocks();
+    updateLoadMore();
+    return blockEls.get(blockId) || null;
+  }
+  function renderBlocks() {
+    flushPendingNotes();
+    mermaidRefreshers = [];
+    noteEls.clear();
+    blockEls.clear();
+    rebuildHaystack();
+    computeVisible();
+    syncMountedBlocks();
+    updateLoadMore();
   }
   function applyReviewUI(id) {
     const el = blockEls.get(id); if (!el) return;
@@ -2553,7 +2644,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
          map already points at the fresh (still empty) textarea. Never let that
          stale event delete the note that was just flushed. */
       const mapped = noteEls.get(id);
-      if (mapped && mapped.ta !== ta) return;
+      if (!mapped || mapped.ta !== ta) return;
       flushNote(id);
       if (noteOf(id) === "") setNoteOpen(id, false, false);
     });
@@ -2595,20 +2686,62 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     const tick = tickEls.get(fid);
     if (tick) { tick.classList.toggle("has-seam", m.seam); tick.classList.toggle("has-flag", m.flag); }
   }
+  function buildFrameBtn(k) {
+    const label = k.timestamp_label || fmtTime(k.timestamp_sec);
+    const trigger = tn("trigger", String(k.trigger_kind || ""), k.trigger_kind || "");
+    const btn = h("button", { type: "button", class: "kf", role: "option", "aria-selected": "false", "data-fid": k.frame_id,
+      title: `${k.frame_id} · ${label} · ${trigger}` },
+      h("span", { class: "kf-th" }, media(k.thumb_src, t("keyframeUnavailable"), k.frame_id, true)),
+      h("span", { class: "kf-cap" }, h("b", { text: "#" + k.seq_index }), h("span", { text: label })),
+      h("span", { class: "kf-marks" }));
+    frameEls.set(k.frame_id, btn);
+    updateFrameMarks(k.frame_id);
+    return btn;
+  }
+  function updateFilmMore() {
+    const filmEl = $("#film");
+    if (!filmEl) return;
+    const more = filmEl.querySelector(".kf-more");
+    if (more) more.remove();
+    if (mountedFrames >= KF.length) return;
+    const btn = h("button", { type: "button", class: "kf kf-more", "data-film-more": "1",
+      text: t("loadMoreFrames", { shown: mountedFrames, total: KF.length }) });
+    filmEl.append(btn);
+  }
   function renderFilm() {
+    const filmEl = $("#film");
+    if (!filmEl) return;
+    frameEls.clear();
+    mountedFrames = Math.min(KF.length, filmLimit);
     const frag = document.createDocumentFragment();
-    for (const k of KF) {
-      const label = k.timestamp_label || fmtTime(k.timestamp_sec);
-      const trigger = tn("trigger", String(k.trigger_kind || ""), k.trigger_kind || "");
-      const btn = h("button", { type: "button", class: "kf", role: "option", "aria-selected": "false", "data-fid": k.frame_id,
-        title: `${k.frame_id} · ${label} · ${trigger}` },
-        h("span", { class: "kf-th" }, media(k.thumb_src, t("keyframeUnavailable"), k.frame_id, true)),
-        h("span", { class: "kf-cap" }, h("b", { text: "#" + k.seq_index }), h("span", { text: label })),
-        h("span", { class: "kf-marks" }));
-      frameEls.set(k.frame_id, btn);
-      frag.append(btn);
+    for (let i = 0; i < mountedFrames; i++) frag.append(buildFrameBtn(KF[i]));
+    filmEl.replaceChildren(frag);
+    updateFilmMore();
+  }
+  /* Lazily extend the filmstrip so the target frame gets a DOM node. */
+  function ensureFrameVisible(fid) {
+    const current = frameEls.get(fid);
+    if (current) return current;
+    const idx = frameIndex.get(fid);
+    if (idx == null) return null;
+    if (idx >= filmLimit) filmLimit = Math.ceil((idx + 1) / FILM_PAGE_SIZE) * FILM_PAGE_SIZE;
+    if (idx >= mountedFrames) {
+      const filmEl = $("#film");
+      const more = filmEl ? filmEl.querySelector(".kf-more") : null;
+      if (more) more.remove();
+      const frag = document.createDocumentFragment();
+      const next = Math.min(KF.length, filmLimit);
+      for (let i = mountedFrames; i < next; i++) frag.append(buildFrameBtn(KF[i]));
+      mountedFrames = next;
+      if (filmEl) filmEl.append(frag);
+      updateFilmMore();
     }
-    $("#film").replaceChildren(frag);
+    return frameEls.get(fid) || null;
+  }
+  function growFilm() {
+    if (mountedFrames >= KF.length) return;
+    filmLimit = mountedFrames + FILM_PAGE_SIZE;
+    ensureFrameVisible(KF[Math.min(KF.length - 1, mountedFrames)].frame_id);
   }
   function renderTimeline() {
     const last = KF.length ? KF[KF.length - 1].timestamp_sec : 0;
@@ -2763,7 +2896,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
 
     if (prev && frameEls.get(prev)) { frameEls.get(prev).classList.remove("is-active"); frameEls.get(prev).setAttribute("aria-selected", "false"); }
     if (prev && tickEls.get(prev)) tickEls.get(prev).classList.remove("is-active");
-    const el = frameEls.get(fid);
+    const el = ensureFrameVisible(fid);
     if (el) {
       el.classList.add("is-active"); el.setAttribute("aria-selected", "true");
       const film = $("#film"), beh = reduceMotion ? "auto" : "smooth";
@@ -2778,9 +2911,18 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   }
 
   function activateBlock(id, { scroll = true, keepFrame = false, focus = true, resetHidden = true, instant = false, scrollBlock = "center" } = {}) {
-    const el = blockEls.get(id), b = blockById.get(id);
-    if (!el || !b) return;
-    if (resetHidden && el.hidden) { query = ""; $("#search").value = ""; setFilter("all"); }
+    const b = blockById.get(id);
+    if (!b) return;
+    if (resetHidden && visible.indexOf(id) < 0) {
+      query = "";
+      const search = $("#search");
+      if (search) search.value = "";
+      filter = "all";
+      for (const btn of $("#filters").children) btn.setAttribute("aria-pressed", String(btn.dataset.filter === filter));
+      applyFilters();
+    }
+    const el = ensureBlockVisible(id);
+    if (!el) return;
     if (activeBlockId && blockEls.get(activeBlockId)) blockEls.get(activeBlockId).classList.remove("is-active");
     activeBlockId = id;
     el.classList.add("is-active");
@@ -2805,7 +2947,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     setFrame(fid);
     const linked = sortedBlocksOf(fid);
     if (!linked.length) { toast(t("noLinkedBlocks", { fid })); return; }
-    const target = linked.find((b) => !blockEls.get(b.block_id).hidden) || linked[0];
+    const target = linked.find((b) => visible.indexOf(b.block_id) >= 0) || linked[0];
     activateBlock(target.block_id, { keepFrame: true });
   }
 
@@ -3127,6 +3269,17 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       e.currentTarget.textContent = on ? t("filmstrip") : t("grid");
     });
     $("#clearFilters").addEventListener("click", () => { query = ""; $("#search").value = ""; setFilter("all"); });
+    const moreBtn = $("#blocksMoreBtn");
+    if (moreBtn) moreBtn.addEventListener("click", growBlockPage);
+    if (typeof IntersectionObserver === "function") {
+      const moreWrap = $("#blocksMore");
+      if (moreWrap) {
+        const io = new IntersectionObserver((entries) => {
+          if (entries.some((en) => en.isIntersecting)) growBlockPage();
+        }, { root: $("#docScroll"), rootMargin: "320px 0px" });
+        io.observe(moreWrap);
+      }
+    }
     $("#prevFrame").addEventListener("click", () => stepFrame(-1));
     $("#nextFrame").addEventListener("click", () => stepFrame(1));
 
@@ -3180,7 +3333,10 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       activateBlock(id);
       setDiffOpen(id, true);
     });
-    $("#film").addEventListener("click", (e) => { const k = e.target.closest("[data-fid]"); if (k) activateFrame(k.dataset.fid); });
+    $("#film").addEventListener("click", (e) => {
+      if (e.target.closest("[data-film-more]")) { growFilm(); return; }
+      const k = e.target.closest("[data-fid]"); if (k) activateFrame(k.dataset.fid);
+    });
     $("#timeline").addEventListener("click", (e) => { const k = e.target.closest("[data-fid]"); if (k) activateFrame(k.dataset.fid); });
     $("#seamList").addEventListener("click", (e) => {
       const s = e.target.closest("[data-seam]"); if (!s) return;

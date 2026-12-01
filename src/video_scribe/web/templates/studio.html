@@ -219,6 +219,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .studio[data-mode="batch"]  [data-show-mode]:not([data-show-mode~="batch"]) { display: none !important; }
 .studio:not([data-substate="paused"]) [data-show-substate~="paused"],
 .studio[data-substate="paused"] [data-hide-substate~="paused"] { display: none !important; }
+.studio[data-can-open-folder="false"] [data-action="open-folder"] { display: none !important; }
+.studio [data-action="pause"], .studio [data-action="cancel-scan"] { transition: opacity 160ms ease; }
+.cancel-pending-hint { margin: 6px 0 0; font-size: 0.82rem; color: var(--warn-fg); }
+.lane-badge { display: inline-block; margin-top: 2px; padding: 0 6px; border-radius: 999px; font-size: 0.68rem; letter-spacing: 0.02em; color: var(--muted); background: var(--panel); border: 1px solid var(--line); }
 @keyframes fadeUp { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
 /* Stepper */
@@ -975,6 +979,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
         </div>
         <p class="sum-file" id="sumFile">-</p>
         <p class="sum-meta muted" id="sumMeta">-</p>
+        <span id="sumLane" class="lane-badge" hidden></span>
         <p class="sum-fmt">
           <span id="sumFormats"></span>
           <button type="button" class="link" data-action="edit-formats" data-show-stage="frame_picker done" data-i18n="rail.edit"></button>
@@ -989,6 +994,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
           <button type="button" class="link danger" data-action="discard" data-i18n="fp.discard"></button>
         </div>
         <button type="button" class="btn-outline sm" data-show-stage="scanning" data-action="cancel-scan" data-i18n="scan.cancel"></button>
+        <p class="cancel-pending-hint" role="status" aria-live="polite" data-i18n="act.cancel.pending" hidden></p>
       </section>
     </aside>
 
@@ -1108,6 +1114,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
         <h2 id="exTitle" aria-live="polite" style="margin-top:0;"></h2>
         <div class="progress" role="progressbar" id="exBar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
         <p class="muted" id="exSafeHint" data-i18n="ex.safe"></p>
+        <p class="cancel-pending-hint" role="status" aria-live="polite" data-i18n="act.cancel.pending" hidden></p>
         <div class="row">
           <button type="button" class="btn-outline sm" data-action="pause" data-hide-substate="paused" data-i18n="ex.pause"></button>
           <button type="button" class="btn-primary sm" data-action="resume" data-show-substate="paused" data-i18n="ex.resume"></button>
@@ -1435,6 +1442,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
       "hdr.quit.confirm": "还有任务在进行，关闭后可下次接着做。确定关闭吗？",
       "hdr.quit.done": "Studio 本地服务已安全关闭，现在可以放心关闭这个浏览器页面了。",
       "a11y.skip": "跳到主要内容",
+      "lane.light": "快车道 · 扫描/审校",
+      "lane.heavy": "主车道 · 识别导出",
+      "act.cancel.pending": "正在安全保存进度并终止当前步骤…",
 
       "s1.title": "放进素材",
       "s1.drop.title": "把录屏视频或截图拖到这里，或点击选择",
@@ -1744,6 +1754,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
       "hdr.quit.confirm": "A job is still running. You can resume it next time. Close anyway?",
       "hdr.quit.done": "Studio server has stopped safely. You can close this browser tab now.",
       "a11y.skip": "Skip to main content",
+      "lane.light": "Fast lane",
+      "lane.heavy": "Main lane",
+      "act.cancel.pending": "Saving checkpoint and stopping current step…",
 
       "s1.title": "Add your material",
       "s1.drop.title": "Drop a screen recording or screenshots here, or click to choose",
@@ -2067,6 +2080,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
     aiDirty: false,
     storageDirty: false,
     clearKeyPending: false,
+    cancelPending: false,
     mode: "single",
     uploadState: "idle",
     files: [],
@@ -2353,6 +2367,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
     if (cfg.capabilities && cfg.capabilities.formats) {
       state.capabilities = cfg.capabilities;
     }
+    applyFolderCapability(cfg.capabilities || {});
     if (cfg.batch_size) state.batchSize = Number(cfg.batch_size) || 6;
 
     populateCompatProviderSelect(providers);
@@ -2793,9 +2808,13 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
   async function loadJob(jobId) {
     stopPolling();
+    if (state.cancelPending && state.activeJobId && state.activeJobId !== jobId) {
+      setCancelPending(false);
+    }
     try {
       var res = await api("GET", "/api/jobs/" + encodeURIComponent(jobId));
       if (res.status === 404) {
+        setCancelPending(false);
         try { sessionStorage.removeItem("vs.jobId"); } catch (e) {}
         return;
       }
@@ -2834,12 +2853,48 @@ button, input, select, textarea { font: inherit; color: inherit; }
     }
   }
 
+  function laneOf(job) {
+    var lane = job && typeof job.lane === "string" ? job.lane.toLowerCase() : "";
+    return lane === "light" || lane === "heavy" ? lane : "";
+  }
+
+  function setLaneBadge(el, job) {
+    if (!el) return;
+    var lane = laneOf(job);
+    el.hidden = !lane;
+    el.textContent = lane ? t("lane." + lane) : "";
+  }
+
+  function setCancelPending(on) {
+    state.cancelPending = Boolean(on);
+    var hints = document.querySelectorAll(".cancel-pending-hint");
+    for (var h = 0; h < hints.length; h += 1) hints[h].hidden = !on;
+    var btns = document.querySelectorAll('[data-action="pause"], [data-action="cancel-scan"]');
+    for (var b = 0; b < btns.length; b += 1) {
+      btns[b].disabled = Boolean(on);
+      if (on) btns[b].setAttribute("aria-busy", "true");
+      else btns[b].removeAttribute("aria-busy");
+    }
+  }
+
+  function applyFolderCapability(caps) {
+    var root = $("studio");
+    if (!root) return;
+    if (caps && caps.can_open_folder === false) root.setAttribute("data-can-open-folder", "false");
+    else root.removeAttribute("data-can-open-folder");
+  }
+
   function renderJobState(job) {
     if (!job) return;
     $("sumFile").textContent = job.source_display || job.job_id || "-";
     var fmtsText = Array.isArray(job.formats) ? job.formats.join(" · ") : getSelectedFormats().join(" · ");
     $("sumFormats").textContent = fmtsText ? ("输出: " + fmtsText) : "";
     $("sumMeta").textContent = (job.status || "") + (job.updated_at ? " · " + job.updated_at : "");
+    setLaneBadge($("sumLane"), job);
+    var statusText = String(job.status || "");
+    if (state.cancelPending && (statusText === "paused" || statusText === "cancelled" || statusText === "canceled" || statusText === "failed" || statusText === "done" || statusText === "completed" || statusText === "awaiting_pick")) {
+      setCancelPending(false);
+    }
 
     if (job.status === "failed" && state.stage === "compose") {
       var errTxt = job.error_obj && job.error_obj.message_key ? t(job.error_obj.message_key, job.error_obj.params) : t("err.generic", { brief: job.error || "failed" });
@@ -2982,6 +3037,13 @@ button, input, select, textarea { font: inherit; color: inherit; }
           subEl.textContent = (job.title || job.source_display || "") + (job.updated_at ? " · " + job.updated_at : "");
           meta.appendChild(idEl);
           meta.appendChild(subEl);
+          var lane = laneOf(job);
+          if (lane) {
+            var laneEl = document.createElement("span");
+            laneEl.className = "lane-badge";
+            laneEl.textContent = t("lane." + lane);
+            meta.appendChild(laneEl);
+          }
           var badge = document.createElement("span");
           badge.className = "badge " + (job.status === "completed" || job.status === "done" ? "ok" : (job.status === "failed" ? "err" : ""));
           badge.textContent = job.status || "-";
@@ -4131,10 +4193,19 @@ button, input, select, textarea { font: inherit; color: inherit; }
       applyStudioAttrs();
     },
     "cancel-scan": async function () {
-      if (!state.activeJobId) return;
-      await api("POST", "/api/jobs/" + encodeURIComponent(state.activeJobId) + "/cancel", {});
-      state.stage = "compose";
-      applyStudioAttrs();
+      if (!state.activeJobId || state.cancelPending) return;
+      setCancelPending(true);
+      try {
+        var res = await api("POST", "/api/jobs/" + encodeURIComponent(state.activeJobId) + "/cancel", {});
+        if (!res || !res.ok) {
+          setCancelPending(false);
+          return;
+        }
+        await loadJob(state.activeJobId);
+      } catch (e) {
+        setCancelPending(false);
+        throw e;
+      }
     },
     "rescan": async function () {
       if (!state.activeJobId) return;
@@ -4143,6 +4214,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
     },
     "discard": async function () {
       if (!window.confirm(t("fp.discard.confirm"))) return;
+      setCancelPending(false);
       if (state.activeJobId) {
         try { sessionStorage.removeItem(draftKey(state.activeJobId)); } catch (e) {}
         try { await api("POST", "/api/jobs/" + encodeURIComponent(state.activeJobId) + "/cancel", {}); } catch (e) {}
@@ -4202,12 +4274,23 @@ button, input, select, textarea { font: inherit; color: inherit; }
     "lb-close": function () { $("lightbox").close(); },
     "confirm-extract": function () { confirmExtract(); },
     "pause": async function () {
-      if (!state.activeJobId) return;
-      await api("POST", "/api/jobs/" + encodeURIComponent(state.activeJobId) + "/pause", {});
-      await loadJob(state.activeJobId);
+      if (!state.activeJobId || state.cancelPending) return;
+      setCancelPending(true);
+      try {
+        var res = await api("POST", "/api/jobs/" + encodeURIComponent(state.activeJobId) + "/pause", {});
+        if (!res || !res.ok) {
+          setCancelPending(false);
+          return;
+        }
+        await loadJob(state.activeJobId);
+      } catch (e) {
+        setCancelPending(false);
+        throw e;
+      }
     },
     "resume": async function () {
       if (!state.activeJobId) return;
+      setCancelPending(false);
       await api("POST", "/api/jobs/" + encodeURIComponent(state.activeJobId) + "/resume", {});
       await loadJob(state.activeJobId);
     },
@@ -4220,6 +4303,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
       if (state.activeJob && state.activeJob.report_url) window.open(state.activeJob.report_url, "_blank", "noopener");
     },
     "new-job": function () {
+      setCancelPending(false);
       try { sessionStorage.removeItem("vs.jobId"); } catch (e) {}
       state.activeJobId = null;
       state.activeJob = null;

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import sys
 from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
@@ -73,6 +75,26 @@ def load_initial_studio_state(
     return settings_store, updated_config, resolved_work, resolved_out
 
 
+_CONTAINER_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+
+def can_open_local_folder(*, has_custom_opener: bool = False) -> bool:
+    """Return whether the host can reveal a folder in a desktop file manager."""
+    if has_custom_opener:
+        return True
+    if Path("/.dockerenv").exists():
+        return False
+    container_flag = os.environ.get("VIDEO_SCRIBE_CONTAINER", "")
+    if container_flag.strip().lower() in _CONTAINER_ENV_VALUES:
+        return False
+    if sys.platform.startswith("linux"):
+        has_display = bool(os.environ.get("DISPLAY", "").strip())
+        has_wayland = bool(os.environ.get("WAYLAND_DISPLAY", "").strip())
+        if not has_display and not has_wayland:
+            return False
+    return True
+
+
 def build_config_payload(
     config: AppConfig,
     settings_store: StudioSettingsStore,
@@ -81,6 +103,7 @@ def build_config_payload(
     lang: str,
     work_root: Path,
     output_root: Path,
+    has_custom_opener: bool = False,
 ) -> dict[str, Any]:
     """Build the ``GET /api/config`` payload."""
     rec = config.recognition
@@ -140,7 +163,12 @@ def build_config_payload(
                 "obsidian": {"ok": True},
                 "notion": {"ok": True},
                 "json": {"ok": True},
-            }
+            },
+            "can_open_folder": bool(
+                can_open_local_folder(has_custom_opener=has_custom_opener)
+            ),
+            "dual_lane_queue": True,
+            "cooperative_cancel": True,
         },
         "batch_size": rec.batch_size_page,
     }

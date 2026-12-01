@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -74,6 +76,42 @@ _BASELINE_INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_keyframes_seq ON keyframes (seq_index)",
     "CREATE INDEX IF NOT EXISTS idx_batches_index ON batches (batch_index)",
 )
+
+# Process-wide per-path init locks: two threads opening the same v0 database must
+# serialize the WAL switch (SQLite upgrades a shared lock to exclusive and can
+# return SQLITE_BUSY without honouring the full busy_timeout on Windows).
+_INIT_LOCKS_GUARD = threading.Lock()
+_INIT_LOCKS: dict[str, threading.RLock] = {}
+
+_LOCK_RETRY_ATTEMPTS = 8
+_LOCK_RETRY_BASE_DELAY = 0.02
+_LOCK_RETRY_MAX_DELAY = 2.0
+
+
+def _is_lock_contention(exc: sqlite3.OperationalError) -> bool:
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def _lock_retry_delay(attempt: int) -> float:
+    """Exponential backoff with jitter, capped near two seconds."""
+    delay = min(_LOCK_RETRY_BASE_DELAY * (1.6**attempt), _LOCK_RETRY_MAX_DELAY)
+    return delay * (0.75 + random.random() * 0.5)
+
+
+def _ensure_wal_mode(connection: sqlite3.Connection) -> None:
+    """Switch to WAL only when needed, retrying transient cross-process locks."""
+    row = connection.execute("PRAGMA journal_mode").fetchone()
+    if row is not None and str(row[0]).strip().lower() == "wal":
+        return
+    for attempt in range(_LOCK_RETRY_ATTEMPTS):
+        try:
+            connection.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if attempt >= _LOCK_RETRY_ATTEMPTS - 1 or not _is_lock_contention(exc):
+                raise
+            time.sleep(_lock_retry_delay(attempt))
 
 
 class StateStoreError(RuntimeError):
@@ -218,16 +256,32 @@ class JobStore:
         connection = sqlite3.connect(
             str(self.state_db_path), timeout=30.0, isolation_level=None
         )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 30000")
-        if set_wal:
-            connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA synchronous = NORMAL")
+        # Any PRAGMA/WAL failure must close the handle: a leaked handle blocks
+        # renames and deletes on Windows (WinError 32).
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout = 30000")
+            if set_wal:
+                _ensure_wal_mode(connection)
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA synchronous = NORMAL")
+        except BaseException:
+            connection.close()
+            raise
         return connection
 
+    def _path_init_lock(self) -> threading.RLock:
+        key = os.path.normcase(str(self.state_db_path.resolve()))
+        with _INIT_LOCKS_GUARD:
+            lock = _INIT_LOCKS.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                _INIT_LOCKS[key] = lock
+            return lock
+
     def _initialize(self) -> None:
-        with self._lock:
+        # Lock order is always _INIT_LOCKS_GUARD -> path lock -> self._lock.
+        with self._path_init_lock(), self._lock:
             connection = self._open_connection(set_wal=True)
             try:
                 self._migrate(connection)
@@ -248,17 +302,30 @@ class JobStore:
         if current < 0:
             raise StateStoreError(f"Illegal user_version={current} in state database")
 
+    def _acquire_migration_lock(self, connection: sqlite3.Connection) -> None:
+        """Take the migration write lock, retrying transient lock contention."""
+        for attempt in range(_LOCK_RETRY_ATTEMPTS):
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.Error as exc:
+                retryable = (
+                    isinstance(exc, sqlite3.OperationalError)
+                    and _is_lock_contention(exc)
+                    and attempt < _LOCK_RETRY_ATTEMPTS - 1
+                )
+                if not retryable:
+                    raise StateStoreError(
+                        f"Could not acquire a migration lock on {self.state_db_path}"
+                    ) from exc
+                time.sleep(_lock_retry_delay(attempt))
+
     def _migrate(self, connection: sqlite3.Connection) -> None:
         current = self._read_user_version(connection)
         self._validate_version(current)
         if current == SCHEMA_VERSION:
             return
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-        except sqlite3.Error as exc:  # pragma: no cover - lock acquisition failure
-            raise StateStoreError(
-                f"Could not acquire a migration lock on {self.state_db_path}"
-            ) from exc
+        self._acquire_migration_lock(connection)
         try:
             current = self._read_user_version(connection)
             self._validate_version(current)

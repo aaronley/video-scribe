@@ -3,47 +3,53 @@
 from __future__ import annotations
 
 import dataclasses
-import inspect as inspectlib
 import json
 import webbrowser
 from pathlib import Path
 from typing import Annotated
 
 import typer
-from rich.console import Console
 from rich.table import Table
 
 from video_scribe import __version__
-from video_scribe.batch import BatchCollectionResult
-from video_scribe.config import (
-    PROVIDER_OR_PRESET_NAMES,
-    AppConfig,
-    load_config,
-    resolve_provider_or_preset,
+from video_scribe.cancellation import JobCancelledError
+from video_scribe.cli_helpers import (
+    _ENHANCE_VALUES as _ENHANCE_VALUES,
 )
+from video_scribe.cli_helpers import (
+    _accepts_keyword,
+    _artifact_table,
+    _parse_dewarp,
+    _parse_enhance,
+    _parse_provider,
+    _parse_sort_mode,
+    _print_batch_result,
+    _print_benchmarks,
+    _print_inspect,
+    _print_result,
+    _print_scan,
+    _recognition_overrides,
+    _scan_payload,
+    console,
+    stderr_console,
+)
+from video_scribe.config import PROVIDER_OR_PRESET_NAMES, AppConfig, load_config
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.export.review_server import ReviewSyncServer
-from video_scribe.ingest.dewarp import DEWARP_MODES
-from video_scribe.ingest.images import IMAGE_SORT_MODES, ImageSortMode
-from video_scribe.pipeline import (
-    PipelineError,
-    PipelineResult,
-    ScanResult,
-    VideoScribePipeline,
-)
+from video_scribe.ingest.images import IMAGE_SORT_MODES
+from video_scribe.pipeline import PipelineError, PipelineResult, VideoScribePipeline
 from video_scribe.recognition.openai_vlm import check_vlm_endpoint
+from video_scribe.revision import RevisionError
 from video_scribe.schemas.document_ir import DiagramMode
-from video_scribe.schemas.export import ExportFormat, ExportResult
-from video_scribe.schemas.pipeline import BenchmarkMetrics, InspectReport
+from video_scribe.schemas.export import ExportFormat
 from video_scribe.schemas.video import MotionMode
+from video_scribe.state.store import StateStoreError
 
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
     help="High-fidelity structured document extraction from screen recordings.",
 )
-console = Console()
-stderr_console = Console(stderr=True)
 
 
 def _load_config(
@@ -79,220 +85,32 @@ def _pipeline(
     )
 
 
-def _parse_provider(value: str | None) -> str | None:
-    """Normalize ``--provider`` and reject unknown backends with exit code 2."""
-    if value is None:
-        return None
-    try:
-        resolved = resolve_provider_or_preset(value)
-    except ValueError:
-        stderr_console.print(
-            f"[bold red]Error:[/bold red] invalid provider {value!r}; "
-            f"use {', '.join(PROVIDER_OR_PRESET_NAMES)}"
-        )
-        raise typer.Exit(code=2) from None
-    return resolved.preset_id or resolved.provider
-
-
-def _parse_sort_mode(value: str) -> ImageSortMode:
-    """Normalize ``--sort`` for image-sequence commands (exit code 2 if invalid)."""
-    normalized = value.strip().lower()
-    if normalized not in IMAGE_SORT_MODES:
-        stderr_console.print(
-            f"[bold red]Error:[/bold red] invalid sort mode {value!r}; "
-            f"use {', '.join(IMAGE_SORT_MODES)}"
-        )
-        raise typer.Exit(code=2)
-    return normalized  # type: ignore[return-value]
-
-
-def _parse_dewarp(value: str | None) -> str | None:
-    """Normalize ``--dewarp`` for image-sequence commands (exit code 2 if invalid)."""
-    if value is None:
-        return None
-    normalized = value.strip().lower()
-    if normalized not in DEWARP_MODES:
-        stderr_console.print(
-            f"[bold red]Error:[/bold red] invalid dewarp mode {value!r}; "
-            f"use {', '.join(DEWARP_MODES)}"
-        )
-        raise typer.Exit(code=2)
-    return normalized
-
-
-def _recognition_overrides(
-    *,
-    provider: str | None,
-    base_url: str | None,
-    model: str | None,
-    photo_enhance: str | None = None,
-) -> dict[str, object]:
-    overrides: dict[str, object] = {}
-    if provider is not None:
-        overrides["provider"] = provider
-    if base_url is not None:
-        overrides["base_url"] = base_url
-    if model is not None:
-        overrides["model"] = model
-    if photo_enhance is not None:
-        overrides["photo_enhance"] = photo_enhance
-    return overrides
+_CLASSIFIED_ERRORS: tuple[type[BaseException], ...] = (
+    JobCancelledError,
+    PipelineError,
+    RevisionError,
+    StateStoreError,
+    ValueError,
+    FileNotFoundError,
+    OSError,
+)
 
 
 def _fail(exc: Exception) -> None:
-    stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
-    raise typer.Exit(code=1) from exc
-
-
-_ENHANCE_VALUES = ("auto", "on", "off")
-
-
-def _accepts_keyword(func: object, name: str) -> bool:
-    """True when ``func`` declares ``name`` or takes arbitrary keyword args."""
-    try:
-        parameters = inspectlib.signature(func).parameters  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return True
-    if name in parameters:
-        return True
-    return any(
-        parameter.kind is inspectlib.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-
-
-def _parse_enhance(value: str | None) -> str | None:
-    """Normalize ``--enhance`` case-insensitively; reject unknown values with exit 2."""
-    if value is None:
-        return None
-    normalized = value.strip().lower()
-    if normalized not in _ENHANCE_VALUES:
-        stderr_console.print(
-            f"[bold red]Error:[/bold red] invalid enhance mode {value!r}; "
-            "use auto/on/off"
-        )
-        raise typer.Exit(code=2)
-    return normalized
-
-
-def _artifact_table(result: ExportResult) -> Table:
-    table = Table(title="Export artifacts", show_lines=False)
-    table.add_column("Format")
-    table.add_column("Engine")
-    table.add_column("Size")
-    table.add_column("Path")
-    for artifact in result.artifacts:
-        table.add_row(
-            str(artifact.format),
-            artifact.engine,
-            f"{artifact.size_bytes:,} B",
-            artifact.path,
-        )
-    return table
-
-
-def _print_result(result: PipelineResult) -> None:
-    console.print(
-        f"[bold green]Job complete[/bold green] {result.job_id} "
-        f"({result.manifest.detected_mode} mode)"
-    )
-    console.print(
-        f"Keyframes: {len(result.keyframes)} | Batches: {len(result.batches)} | "
-        f"Blocks: {len(result.document.blocks)}"
-    )
-    console.print(f"Work directory: {result.work_dir}")
-    if result.export_result.artifacts:
-        console.print(_artifact_table(result.export_result))
-    if result.export_result.provenance_path:
-        console.print(f"Provenance: {result.export_result.provenance_path}")
-
-
-def _print_inspect(report: InspectReport) -> None:
-    meta = report.video_meta
-    table = Table(title="Video inspection", show_header=False)
-    table.add_column("Field", style="bold cyan")
-    table.add_column("Value")
-    table.add_row("Path", meta.path)
-    table.add_row("Duration", f"{meta.duration_sec:.2f} s")
-    table.add_row("Resolution", f"{meta.width}x{meta.height}")
-    table.add_row("FPS", f"{meta.fps:.3f} (avg {meta.avg_fps:.3f}{', VFR' if meta.is_vfr else ''})")
-    table.add_row("Codec", meta.codec or "unknown")
-    table.add_row("File size", f"{meta.file_size_bytes:,} B")
-    table.add_row("Partial SHA-256", meta.sha256_head)
-    table.add_row("Detected mode", str(report.detected_mode))
-    table.add_row(
-        "ROI",
-        f"{report.roi.width}x{report.roi.height} at ({report.roi.x},{report.roi.y}) "
-        f"sticky {report.roi.sticky_top_px}/{report.roi.sticky_bottom_px} "
-        f"scrollbar {report.roi.scrollbar_right_px} conf {report.roi.confidence:.2f}",
-    )
-    table.add_row("Estimated keyframes", str(report.estimated_keyframes))
-    table.add_row("Estimated batches", str(report.estimated_batches))
-    table.add_row("Estimated prompt tokens", f"{report.estimated_prompt_tokens:,}")
-    if report.roi_preview_path:
-        table.add_row("ROI preview", report.roi_preview_path)
-    stats = report.sample_frame_stats
-    if stats:
-        table.add_row("Active transition ratio", str(stats.get("active_transition_ratio", "-")))
-        table.add_row("Mean changed area", str(stats.get("mean_changed_area_ratio", "-")))
-        table.add_row("Mean |scroll dy|", str(stats.get("mean_abs_shift_dy", "-")))
-    console.print(table)
-
-
-def _print_scan(result: ScanResult) -> None:
-    manifest = result.manifest
-    console.print(
-        f"[bold green]Scan complete[/bold green] {result.job_id} "
-        f"({manifest.detected_mode} mode)"
-    )
-    console.print(
-        f"Keyframes: {len(result.keyframes)} | Planned batches: {manifest.total_batches}"
-    )
-    console.print(f"Work directory: {result.work_dir}")
-    console.print(f"Batch plan: {result.plan_path}")
-
-
-def _scan_payload(result: ScanResult) -> dict[str, object]:
-    return {
-        "job_id": result.job_id,
-        "work_dir": str(result.work_dir),
-        "plan_path": str(result.plan_path),
-        "keyframe_count": len(result.keyframes),
-        "batch_count": result.manifest.total_batches,
-        "manifest": result.manifest.model_dump(mode="json"),
-    }
-
-
-def _print_benchmarks(metrics: list[BenchmarkMetrics]) -> None:
-    table = Table(title="Synthetic benchmarks", show_lines=False)
-    table.add_column("Scenario")
-    table.add_column("Passed")
-    table.add_column("Keyframes", justify="right")
-    table.add_column("Coverage", justify="right")
-    table.add_column("Recall", justify="right")
-    table.add_column("Dup", justify="right")
-    table.add_column("Headings", justify="right")
-    table.add_column("Table", justify="right")
-    table.add_column("Code", justify="right")
-    table.add_column("LaTeX", justify="right")
-    table.add_column("Peak MB", justify="right")
-    table.add_column("Secs", justify="right")
-    for metric in metrics:
-        table.add_row(
-            metric.scenario_name,
-            "[green]yes[/green]" if metric.passed else "[red]no[/red]",
-            str(metric.keyframe_count),
-            f"{metric.expected_section_coverage:.2f}",
-            f"{metric.text_recall:.2f}",
-            f"{metric.duplication_rate:.2f}",
-            f"{metric.heading_accuracy:.2f}",
-            f"{metric.table_fidelity:.2f}",
-            f"{metric.code_fidelity:.2f}",
-            f"{metric.latex_fidelity:.2f}",
-            f"{metric.peak_rss_mb:.1f}",
-            f"{metric.elapsed_sec:.2f}",
-        )
-    console.print(table)
+    """Print a classified, user-facing error and exit with code 1."""
+    if isinstance(exc, JobCancelledError):
+        stderr_console.print(f"[bold yellow]Cancelled:[/bold yellow] {exc}")
+    elif isinstance(exc, (PipelineError, RevisionError, StateStoreError)):
+        stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
+    elif isinstance(exc, FileNotFoundError):
+        stderr_console.print(f"[bold red]Error: file not found:[/bold red] {exc}")
+    elif isinstance(exc, OSError):
+        stderr_console.print(f"[bold red]Error: I/O failure:[/bold red] {exc}")
+    elif isinstance(exc, ValueError):
+        stderr_console.print(f"[bold red]Error: invalid input:[/bold red] {exc}")
+    else:
+        stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
+    raise typer.Exit(code=1)
 
 
 @app.command()
@@ -316,6 +134,9 @@ def inspect(
     pipeline = _pipeline(config, progress_to_stderr=as_json)
     try:
         report = pipeline.inspect(video, roi_preview_path=roi_preview)
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -408,6 +229,9 @@ def extract(
         if _accepts_keyword(pipeline.extract, "photo_enhance"):
             extract_kwargs["photo_enhance"] = enhance_value
         result = pipeline.extract(video, **extract_kwargs)  # type: ignore[arg-type]
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -453,6 +277,9 @@ def scan(
             mode=requested_mode,
             work_dir=work_dir,
         )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -558,6 +385,9 @@ def extract_images(
         if _accepts_keyword(pipeline.extract_images, "dewarp"):
             extract_kwargs["dewarp"] = dewarp_value
         result = pipeline.extract_images(inputs, **extract_kwargs)  # type: ignore[arg-type]
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -633,6 +463,9 @@ def scan_images(
         if _accepts_keyword(pipeline.scan_images, "dewarp"):
             scan_kwargs["dewarp"] = dewarp_value
         result = pipeline.scan_images(inputs, **scan_kwargs)  # type: ignore[arg-type]
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -685,6 +518,9 @@ def resume(
             video_path=video,
             output_dir=output_dir,
         )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -734,6 +570,9 @@ def import_batches_command(
         result = pipeline.import_batches(
             batches_path, job_id, **import_kwargs  # type: ignore[arg-type]
         )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -831,6 +670,9 @@ def export_command(
             output_dir=output_dir,
             options=summary,
         )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -935,6 +777,9 @@ def report_command(
                 embed_keyframes=embed_keyframes,
                 locale=normalized_lang,
             )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -980,6 +825,9 @@ def report_command(
                 report_path=artifact.path,
                 port=port,
             )
+        except _CLASSIFIED_ERRORS as exc:
+            _fail(exc)
+            return
         except Exception as exc:
             _fail(exc)
             return
@@ -1198,6 +1046,9 @@ def revise_command(
                 work_dir=work_dir,
                 plan_output_path=plan_out,
             )
+        except _CLASSIFIED_ERRORS as exc:
+            _fail(exc)
+            return
         except Exception as exc:
             _fail(exc)
             return
@@ -1261,6 +1112,9 @@ def revise_command(
             result = pipeline.revise_with_vlm(
                 review, job_id, **vlm_kwargs  # type: ignore[arg-type]
             )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -1412,6 +1266,9 @@ def benchmark(
     work_root = Path(work_dir) if work_dir is not None else Path("work") / "benchmarks"
     try:
         metrics = run_synthetic_benchmarks(work_root, scenarios=scenario)
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -1422,47 +1279,6 @@ def benchmark(
         _print_benchmarks(metrics)
     if any(not metric.passed for metric in metrics):
         raise typer.Exit(code=1)
-
-
-def _print_batch_result(result: BatchCollectionResult) -> None:
-    done = sum(1 for item in result.items if item.status == "done")
-    failed = sum(1 for item in result.items if item.status == "failed")
-    console.print(
-        f"[bold green]Batch complete[/bold green] {result.collection_id} "
-        f"({done}/{len(result.items)} succeeded"
-        + (f", [red]{failed} failed[/red]" if failed else "")
-        + ")"
-    )
-    table = Table(title=f"Collection: {result.title}", show_lines=False)
-    table.add_column("#", justify="right")
-    table.add_column("Kind")
-    table.add_column("Chapter")
-    table.add_column("Status")
-    table.add_column("Keyframes", justify="right")
-    table.add_column("Blocks", justify="right")
-    table.add_column("Footnotes", justify="right")
-    for item in result.items:
-        status_markup = (
-            "[green]done[/green]" if item.status == "done" else f"[red]{item.status}[/red]"
-        )
-        table.add_row(
-            str(item.index + 1),
-            item.kind,
-            item.chapter_title,
-            status_markup,
-            str(item.keyframe_count),
-            str(item.block_count),
-            str(item.subtitle_footnotes_added),
-        )
-    console.print(table)
-    console.print(f"Work directory: {result.work_dir}")
-    if result.export_result.artifacts:
-        console.print(_artifact_table(result.export_result))
-    console.print(f"Collection provenance: {result.provenance_path}")
-    if result.report_artifact is not None:
-        console.print(f"Inspection report: {result.report_artifact.path}")
-    for warning in result.warnings:
-        stderr_console.print(f"[yellow]Warning:[/yellow] {warning}")
 
 
 @app.command("batch-extract")
@@ -1668,6 +1484,9 @@ def batch_extract_command(
             report_locale=locale_norm,
             continue_on_error=continue_on_error,
         )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -1750,6 +1569,9 @@ def ui_command(
             port=port,
             lang=locale_norm,
         )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -1854,6 +1676,9 @@ def install_shortcut_command(
             output_root=effective_output,
             lang=locale_norm,
         )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return
@@ -2001,6 +1826,9 @@ def mcp_install_command(
             dry_run=dry_run,
             uninstall=uninstall,
         )
+    except _CLASSIFIED_ERRORS as exc:
+        _fail(exc)
+        return
     except Exception as exc:
         _fail(exc)
         return

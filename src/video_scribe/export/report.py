@@ -46,6 +46,11 @@ _MERMAID_VENDOR_FILENAME = "mermaid.min.js"
 #: UI locales supported by the offline inspection report.
 SUPPORTED_REPORT_LOCALES: tuple[str, ...] = ("zh", "en")
 
+#: Above this many keyframes, base64 inlining would bloat the single HTML file
+#: into the hundreds of megabytes, so ``embed_keyframes=True`` degrades to the
+#: sidecar directories instead (see :func:`export_inspection_report`).
+EMBED_KEYFRAMES_AUTO_DEGRADE_THRESHOLD: int = 200
+
 #: Risk tags in the order the blueprint renders them.
 _RISK_TAG_ORDER = (
     "healed_split",
@@ -822,10 +827,20 @@ def export_inspection_report(
     keyframe_list = list(keyframes) if keyframes is not None else []
     warnings: list[str] = []
 
+    effective_embed = embed_keyframes
+    if embed_keyframes and len(keyframe_list) > EMBED_KEYFRAMES_AUTO_DEGRADE_THRESHOLD:
+        effective_embed = False
+        warnings.append(
+            f"Keyframe embedding auto-disabled: {len(keyframe_list)} keyframes exceed "
+            f"the inline threshold of {EMBED_KEYFRAMES_AUTO_DEGRADE_THRESHOLD}; "
+            "thumbnails and figures were written to the sidecar directories "
+            "'report_thumbs/' and 'assets/' instead."
+        )
+
     thumb_srcs, thumbs_dir = _render_thumbnails(
         keyframe_list,
         output,
-        embed=embed_keyframes,
+        embed=effective_embed,
         max_width=thumb_max_width,
         quality=thumb_quality,
         warnings=warnings,
@@ -833,7 +848,7 @@ def export_inspection_report(
     figure_srcs = _prepare_figures(
         doc,
         output,
-        embed=embed_keyframes,
+        embed=effective_embed,
         source_assets_dir=source_assets_dir,
         warnings=warnings,
     )
@@ -869,13 +884,14 @@ def export_inspection_report(
         seam_count=len(payload["seams"]),
         warning_count=len(payload["warnings"]),
         thumbs_dir=thumbs_dir,
-        embedded_keyframes=embed_keyframes,
+        embedded_keyframes=effective_embed,
         warnings=warnings,
         mermaid_script_path=mermaid_script_path,
     )
 
 
 __all__ = [
+    "EMBED_KEYFRAMES_AUTO_DEGRADE_THRESHOLD",
     "SUPPORTED_REPORT_LOCALES",
     "ReportArtifact",
     "build_report_payload",

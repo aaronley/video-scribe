@@ -295,6 +295,7 @@ class WebStudioServer(LoopbackHTTPServerBase):
             lang=self._lang,
             work_root=self.work_root,
             output_root=self.output_root,
+            has_custom_opener=(self._storage_opener is not None),
         )
 
     def _update_vlm_config(self, body: dict[str, Any]) -> dict[str, Any]:

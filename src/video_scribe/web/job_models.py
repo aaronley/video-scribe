@@ -605,21 +605,25 @@ def resolve_submission_source(
     return kind, inputs, display, batch_defaults
 
 
+def _resolve_contained_child(root: Path, child_name: str, label: str) -> Path:
+    """Resolve ``root/child_name`` twice so Windows 8.3 short-path flips settle."""
+    for _ in range(2):
+        resolved_root = root.resolve()
+        child = (resolved_root / child_name).resolve()
+        if child.is_relative_to(resolved_root):
+            return child
+    raise PipelineError(f"Job {label} directory escapes {label}_root: {child_name!r}")
+
+
 def resolve_job_dirs(
     work_root: Path, output_root: Path, job_id: str
 ) -> tuple[Path, Path, Path | None]:
     """Validate ``job_id`` and resolve work, studio-output, and effective output dirs."""
     validated = _validate_studio_job_id(job_id)
-    # Re-resolve roots on each check so Windows 8.3 short paths (e.g. RUNNER~1)
+    # Re-resolve roots on each pass so Windows 8.3 short paths (e.g. RUNNER~1)
     # match freshly created child directories resolved via GetFinalPathNameByHandleW.
-    resolved_work_root = work_root.resolve()
-    work_dir = (resolved_work_root / validated).resolve()
-    if not work_dir.is_relative_to(resolved_work_root):
-        raise PipelineError(f"Job work directory escapes work_root: {validated!r}")
-    resolved_output_root = output_root.resolve()
-    studio_out = (resolved_output_root / validated).resolve()
-    if not studio_out.is_relative_to(resolved_output_root):
-        raise PipelineError(f"Job output directory escapes output_root: {validated!r}")
+    work_dir = _resolve_contained_child(work_root, validated, "work")
+    studio_out = _resolve_contained_child(output_root, validated, "output")
 
     legacy_out = (work_dir / "output").resolve()
     if _has_studio_outputs(studio_out):
