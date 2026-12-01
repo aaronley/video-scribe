@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +16,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 
+from video_scribe.cancellation import (
+    CancelToken,
+    raise_if_cancelled,
+    run_cancellable_subprocess,
+)
 from video_scribe.ingest.probe import probe_video
 from video_scribe.schemas.video import ROIBox, VideoMeta
 
@@ -124,6 +130,7 @@ def stream_gray_frames(
     fps: float = 2.0,
     width: int = 480,
     meta: VideoMeta | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> Iterator[tuple[int, float, np.ndarray]]:
     """Yield ``(frame_index, timestamp_sec, gray_2d)`` one frame at a time.
 
@@ -167,36 +174,54 @@ def stream_gray_frames(
         "pipe:1",
     ]
 
+    raise_if_cancelled(cancel_token)
+    popen_kwargs: dict[str, object] = {}
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         command,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         shell=False,
+        **popen_kwargs,
     )
-    stderr_thread, stderr_chunks = _start_stderr_drain(proc)
+    stderr_thread: threading.Thread | None = None
+    stderr_chunks: list[bytes] = []
     try:
+        if cancel_token is not None:
+            cancel_token.register_process(proc)
+        stderr_thread, stderr_chunks = _start_stderr_drain(proc)
         if proc.stdout is None:  # pragma: no cover - impossible with PIPE
             raise FFmpegStreamError("FFmpeg stdout pipe was not created")
         frame_index = 0
         while True:
+            raise_if_cancelled(cancel_token)
             buffer = _read_exact(proc.stdout, frame_bytes)
             if buffer is None:
                 break
+            raise_if_cancelled(cancel_token)
             frame = np.frombuffer(buffer, dtype=np.uint8).reshape(out_h, out_w).copy()
             yield frame_index, start_sec + frame_index / fps, frame
             frame_index += 1
 
+        raise_if_cancelled(cancel_token)
         return_code = proc.wait(timeout=_SUBPROCESS_TIMEOUT_SEC)
         if return_code != 0:
-            stderr_thread.join(timeout=5.0)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=5.0)
             detail = _tail_text(stderr_chunks) or f"exit code {return_code}"
             raise FFmpegStreamError(
                 f"FFmpeg scan failed for {path.name} at {start_sec:.2f}s: {detail}"
             )
     finally:
+        if cancel_token is not None:
+            cancel_token.unregister_process(proc)
         _stop_process(proc)
-        stderr_thread.join(timeout=5.0)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=5.0)
         _close_pipe(proc.stdout)
         _close_pipe(proc.stderr)
 
@@ -206,6 +231,7 @@ def _grab_gray_frame(
     timestamp_sec: float,
     meta: VideoMeta,
     width: int,
+    cancel_token: CancelToken | None = None,
 ) -> np.ndarray | None:
     out_w, out_h = scan_frame_size(meta, width)
     frame_bytes = out_w * out_h
@@ -229,13 +255,24 @@ def _grab_gray_frame(
         "gray",
         "pipe:1",
     ]
-    completed = subprocess.run(
-        command,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        shell=False,
-        timeout=_SUBPROCESS_TIMEOUT_SEC,
-    )
+    raise_if_cancelled(cancel_token)
+    if cancel_token is None:
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            shell=False,
+            timeout=_SUBPROCESS_TIMEOUT_SEC,
+        )
+    else:
+        completed = run_cancellable_subprocess(
+            cancel_token,
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            shell=False,
+            timeout=_SUBPROCESS_TIMEOUT_SEC,
+        )
     if completed.returncode != 0 or len(completed.stdout) < frame_bytes:
         return None
     buffer = completed.stdout[:frame_bytes]
@@ -248,6 +285,7 @@ def sample_gray_frames(
     *,
     num_samples: int = 60,
     width: int = 480,
+    cancel_token: CancelToken | None = None,
 ) -> list[np.ndarray]:
     """Uniformly sample low-res grayscale frames for Auto-ROI analysis.
 
@@ -266,11 +304,14 @@ def sample_gray_frames(
 
     frames: list[np.ndarray] = []
     for timestamp in timestamps:
-        frame = _grab_gray_frame(path, timestamp, meta, width)
+        raise_if_cancelled(cancel_token)
+        frame = _grab_gray_frame(path, timestamp, meta, width, cancel_token)
         for backoff in (0.05, 0.15, 0.4, 1.0):
             if frame is not None:
                 break
-            frame = _grab_gray_frame(path, max(0.0, timestamp - backoff), meta, width)
+            frame = _grab_gray_frame(
+                path, max(0.0, timestamp - backoff), meta, width, cancel_token
+            )
         if frame is not None:
             frames.append(frame)
     if not frames:
@@ -285,6 +326,7 @@ def capture_full_res_frame(
     *,
     roi_crop: ROIBox | None = None,
     image_format: str = "png",
+    cancel_token: CancelToken | None = None,
 ) -> tuple[int, int]:
     """Capture one full-resolution frame (optionally ROI-cropped) and return its size."""
     fmt = image_format.lower().lstrip(".")
@@ -316,6 +358,7 @@ def capture_full_res_frame(
     detail = ""
     attempted: list[float] = []
     for backoff in _TIMESTAMP_BACKOFFS_SEC:
+        raise_if_cancelled(cancel_token)
         attempt_sec = max(0.0, timestamp_sec - backoff)
         attempted.append(attempt_sec)
         command = [
@@ -333,13 +376,23 @@ def capture_full_res_frame(
             str(target),
         ]
         target.unlink(missing_ok=True)
-        completed = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            shell=False,
-            timeout=_SUBPROCESS_TIMEOUT_SEC,
-        )
+        if cancel_token is None:
+            completed = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                shell=False,
+                timeout=_SUBPROCESS_TIMEOUT_SEC,
+            )
+        else:
+            completed = run_cancellable_subprocess(
+                cancel_token,
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                shell=False,
+                timeout=_SUBPROCESS_TIMEOUT_SEC,
+            )
         if completed.returncode == 0 and target.is_file():
             with Image.open(target) as image:
                 return int(image.width), int(image.height)
@@ -371,6 +424,7 @@ def _capture_chunk_single_fallback(
     roi_crop: ROIBox | None,
     image_format: str,
     results: list[tuple[int, int] | None],
+    cancel_token: CancelToken | None = None,
 ) -> None:
     for idx, ts_val, target in chunk:
         results[idx] = capture_full_res_frame(
@@ -379,6 +433,7 @@ def _capture_chunk_single_fallback(
             target,
             roi_crop=roi_crop,
             image_format=image_format,
+            cancel_token=cancel_token,
         )
 
 
@@ -392,6 +447,7 @@ def capture_full_res_frames_batch(
     max_chunk_span_sec: float = 120.0,
     max_avg_gap_sec: float = 15.0,
     max_step_gap_sec: float = 30.0,
+    cancel_token: CancelToken | None = None,
 ) -> list[tuple[int, int]]:
     """Capture multiple full-resolution frames using chunked VFR ``select`` batches.
 
@@ -451,6 +507,7 @@ def capture_full_res_frames_batch(
     results: list[tuple[int, int] | None] = [None] * len(normalized_items)
 
     for chunk in chunks:
+        raise_if_cancelled(cancel_token)
         if len(chunk) == 1:
             _capture_chunk_single_fallback(
                 path,
@@ -458,6 +515,7 @@ def capture_full_res_frames_batch(
                 roi_crop=roi_crop,
                 image_format=fmt,
                 results=results,
+                cancel_token=cancel_token,
             )
             continue
 
@@ -511,13 +569,23 @@ def capture_full_res_frames_batch(
                 *codec_args,
                 output_pattern,
             ]
-            completed = subprocess.run(
-                command,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                shell=False,
-                timeout=_SUBPROCESS_TIMEOUT_SEC,
-            )
+            if cancel_token is None:
+                completed = subprocess.run(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    shell=False,
+                    timeout=_SUBPROCESS_TIMEOUT_SEC,
+                )
+            else:
+                completed = run_cancellable_subprocess(
+                    cancel_token,
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    shell=False,
+                    timeout=_SUBPROCESS_TIMEOUT_SEC,
+                )
             if completed.returncode == 0:
                 written = sorted(tmp_dir.glob(f"*.{fmt}"))
                 if len(written) == len(chunk):
@@ -551,12 +619,14 @@ def capture_full_res_frames_batch(
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
         if not batch_ok:
+            raise_if_cancelled(cancel_token)
             _capture_chunk_single_fallback(
                 path,
                 chunk,
                 roi_crop=roi_crop,
                 image_format=fmt,
                 results=results,
+                cancel_token=cancel_token,
             )
 
     final_sizes: list[tuple[int, int]] = []

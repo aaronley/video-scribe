@@ -14,7 +14,13 @@ from typing import Any, BinaryIO, Literal
 
 from video_scribe import __version__
 from video_scribe.batch import SUPPORTED_VIDEO_EXTENSIONS
-from video_scribe.config import PROVIDER_NAMES, AppConfig, RecognitionConfig
+from video_scribe.config import (
+    PROVIDER_OR_PRESET_NAMES,
+    PROVIDER_PRESETS,
+    AppConfig,
+    RecognitionConfig,
+    resolve_provider_or_preset,
+)
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.ingest.dewarp import DEWARP_MODES
 from video_scribe.ingest.images import ALL_IMAGE_EXTENSIONS, IMAGE_SORT_MODES
@@ -314,7 +320,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "dedup_burst": {"type": ["boolean", "null"]},
                     "provider": {
                         "type": ["string", "null"],
-                        "enum": [*PROVIDER_NAMES, None],
+                        "enum": [*PROVIDER_OR_PRESET_NAMES, None],
                     },
                     "base_url": {"type": ["string", "null"]},
                     "model": {"type": ["string", "null"]},
@@ -385,7 +391,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "continue_on_error": {"type": "boolean", "default": False},
                     "provider": {
                         "type": ["string", "null"],
-                        "enum": [*PROVIDER_NAMES, None],
+                        "enum": [*PROVIDER_OR_PRESET_NAMES, None],
                     },
                     "base_url": {"type": ["string", "null"]},
                     "model": {"type": ["string", "null"]},
@@ -405,7 +411,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "provider": {
                         "type": ["string", "null"],
-                        "enum": [*PROVIDER_NAMES, None],
+                        "enum": [*PROVIDER_OR_PRESET_NAMES, None],
                     },
                     "base_url": {"type": ["string", "null"]},
                     "model": {"type": ["string", "null"]},
@@ -467,7 +473,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "provider": {
                         "type": ["string", "null"],
-                        "enum": [*PROVIDER_NAMES, None],
+                        "enum": [*PROVIDER_OR_PRESET_NAMES, None],
                     },
                     "base_url": {"type": ["string", "null"]},
                     "model": {"type": ["string", "null"]},
@@ -609,19 +615,11 @@ class VideoScribeMCPServer:
         formats: list[ExportFormat] | None = None,
     ) -> AppConfig:
         base_rec = self._config.recognition
-        req_provider = _normalize_optional_choice(provider, PROVIDER_NAMES, "provider")
         req_base_url = _optional_str(base_url, "base_url")
         req_model = _optional_str(model, "model")
         req_enhance = _normalize_optional_choice(enhance, _ENHANCE_MODES, "enhance")
 
-        if req_provider is not None and req_provider != base_rec.provider:
-            rec_data: dict[str, Any] = {"provider": req_provider}
-            if req_base_url is not None:
-                rec_data["base_url"] = req_base_url
-            if req_model is not None:
-                rec_data["model"] = req_model
-            new_rec = RecognitionConfig.model_validate(rec_data)
-        else:
+        if provider is None:
             updates: dict[str, Any] = {}
             if req_base_url is not None:
                 updates["base_url"] = req_base_url
@@ -635,6 +633,51 @@ class VideoScribeMCPServer:
             if req_model is not None:
                 updates["model"] = req_model
             new_rec = base_rec.model_copy(update=updates) if updates else base_rec
+        else:
+            try:
+                resolved = resolve_provider_or_preset(provider)
+            except ValueError as exc:
+                raise MCPToolError(str(exc)) from exc
+            provider_changed = resolved.provider != base_rec.provider
+            cloud_alias = (
+                resolved.preset_id is not None
+                and resolved.preset_id not in PROVIDER_PRESETS
+            )
+            if req_base_url is not None:
+                effective_base = req_base_url.strip()
+            elif cloud_alias and resolved.base_url:
+                effective_base = resolved.base_url
+            elif provider_changed:
+                effective_base = str(PROVIDER_PRESETS[resolved.provider]["base_url"])
+            else:
+                effective_base = base_rec.base_url
+
+            model_value = req_model
+            if model_value is None:
+                if cloud_alias and resolved.model:
+                    model_value = resolved.model
+                elif provider_changed:
+                    model_value = str(PROVIDER_PRESETS[resolved.provider]["model"])
+                else:
+                    model_value = base_rec.model
+
+            same_target = (
+                resolved.provider == base_rec.provider
+                and effective_base.strip().rstrip("/").lower()
+                == base_rec.base_url.strip().rstrip("/").lower()
+            )
+            rec_data: dict[str, Any] = {
+                "provider": resolved.provider,
+                "base_url": effective_base,
+                "model": model_value,
+            }
+            if same_target:
+                # Same provider and endpoint: keep the stored key and tunables.
+                merged = base_rec.model_dump()
+                merged.update(rec_data)
+                new_rec = RecognitionConfig.model_validate(merged)
+            else:
+                new_rec = RecognitionConfig.model_validate(rec_data)
 
         new_ingest = self._config.ingest
         new_export = self._config.export

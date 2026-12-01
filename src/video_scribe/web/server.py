@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import os
@@ -28,13 +29,16 @@ from pydantic import ValidationError
 
 from video_scribe import __version__
 from video_scribe.batch import SUPPORTED_VIDEO_EXTENSIONS
+from video_scribe.cancellation import CancelToken, JobCancelledError
 from video_scribe.config import (
     PROVIDER_NAMES,
     PROVIDER_PRESETS,
     AppConfig,
     RecognitionConfig,
+    resolve_provider_or_preset,
 )
 from video_scribe.export.pdf import pdf_engine_available
+from video_scribe.export.registry import artifact_mime_map
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.export.review_server import (
     ALLOWED_STATIC_DIRS,
@@ -134,13 +138,7 @@ _FORBIDDEN_JOB_FILES: frozenset[str] = frozenset(
         "export_artifacts.json",
     }
 )
-_ARTIFACT_MIME_OVERRIDES: dict[str, str] = {
-    ".md": "text/markdown; charset=utf-8",
-    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    ".pdf": "application/pdf",
-    ".zip": "application/zip",
-    ".json": "application/json; charset=utf-8",
-}
+_ARTIFACT_MIME_OVERRIDES: dict[str, str] = dict(artifact_mime_map())
 
 _TMP_SEQ_LOCK = threading.Lock()
 _TMP_SEQ = 0
@@ -291,6 +289,15 @@ def _is_allowlisted_artifact_name(filename: str) -> bool:
     )
 
 
+def _declares_keyword(func: Callable[..., Any], name: str) -> bool:
+    """True only when ``func`` declares ``name`` explicitly (not via ``**kwargs``)."""
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters
+
+
 def _artifact_kind(filename: str) -> str:
     lowered = filename.lower()
     if lowered.endswith(".md"):
@@ -369,6 +376,7 @@ class StudioJobRecord:
     logs: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_JOB_LOGS))
     options: dict[str, Any] = field(default_factory=dict)
     known_secrets: tuple[str, ...] = ()
+    active_run_id: str | None = None
 
     def append_log(self, message: str) -> None:
         safe = _redact_text(message, self.known_secrets) or ""
@@ -419,6 +427,7 @@ class StudioJobManager:
         self._cond = threading.Condition(self._lock)
         self._jobs: dict[str, StudioJobRecord] = {}
         self._queue: deque[str] = deque()
+        self._active_tokens: dict[str, tuple[str, CancelToken]] = {}
         self._stopping = False
         self._stopped = False
         self._worker: threading.Thread | None = None
@@ -461,14 +470,73 @@ class StudioJobManager:
             rec = store.apply_to_recognition_config(rec)
         if overrides:
             req_provider = overrides.get("provider")
-            updates: dict[str, Any] = {}
-            for key in ("base_url", "model", "api_key"):
-                if overrides.get(key):
-                    updates[key] = overrides[key]
-            if req_provider and req_provider != rec.provider:
-                rec = RecognitionConfig.model_validate({"provider": req_provider, **updates})
-            elif updates:
-                rec = rec.model_copy(update=updates)
+            req_base_url = overrides.get("base_url")
+            req_model = overrides.get("model")
+            req_api_key = overrides.get("api_key")
+            if req_provider:
+                try:
+                    resolved = resolve_provider_or_preset(req_provider)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid provider {req_provider!r}") from exc
+                provider_changed = resolved.provider != rec.provider
+                cloud_alias = (
+                    resolved.preset_id is not None
+                    and resolved.preset_id not in PROVIDER_PRESETS
+                )
+                effective_base = (
+                    req_base_url
+                    or (resolved.base_url if cloud_alias and resolved.base_url else None)
+                    or (
+                        str(PROVIDER_PRESETS[resolved.provider]["base_url"])
+                        if provider_changed
+                        else rec.base_url
+                    )
+                )
+                effective_model = (
+                    req_model
+                    or (resolved.model if cloud_alias else None)
+                    or (
+                        str(PROVIDER_PRESETS[resolved.provider]["model"])
+                        if provider_changed
+                        else rec.model
+                    )
+                )
+                same_target = (
+                    not provider_changed
+                    and str(effective_base or "").strip().rstrip("/").lower()
+                    == str(rec.base_url or "").strip().rstrip("/").lower()
+                )
+                rec_data: dict[str, Any] = {
+                    "provider": resolved.provider,
+                    "base_url": effective_base,
+                    "model": effective_model,
+                }
+                if req_api_key:
+                    rec_data["api_key"] = req_api_key
+                if same_target:
+                    rec = RecognitionConfig.model_validate(
+                        {**rec.model_dump(), **rec_data}
+                    )
+                else:
+                    rec = RecognitionConfig.model_validate(rec_data)
+            else:
+                updates: dict[str, Any] = {}
+                for key, value in (
+                    ("base_url", req_base_url),
+                    ("model", req_model),
+                    ("api_key", req_api_key),
+                ):
+                    if value:
+                        updates[key] = value
+                if (
+                    req_base_url
+                    and not req_api_key
+                    and str(req_base_url).strip().rstrip("/").lower()
+                    != str(rec.base_url or "").strip().rstrip("/").lower()
+                ):
+                    updates["api_key"] = ""
+                if updates:
+                    rec = rec.model_copy(update=updates)
         if not (rec.api_key or "").strip():
             env_key = os.environ.get("VIDEO_SCRIBE_VLM_API_KEY", "").strip()
             if (
@@ -511,8 +579,10 @@ class StudioJobManager:
         """Enter shutdown mode, reject future jobs, and cancel queued unstarted jobs."""
         cancelled: list[str] = []
         patch_paths: list[Path] = []
+        active_tokens: list[CancelToken] = []
         with self._cond:
             self._stopping = True
+            active_tokens = [token for _run_id, token in self._active_tokens.values()]
             while self._queue:
                 job_id = self._queue.popleft()
                 record = self._jobs.get(job_id)
@@ -526,6 +596,8 @@ class StudioJobManager:
                         patch_paths.append(Path(raw_patch))
                     cancelled.append(job_id)
             self._cond.notify_all()
+        for token in active_tokens:
+            token.cancel(reason="shutdown", message="Server shutting down")
         for patch_path in patch_paths:
             try:
                 patch_path.unlink(missing_ok=True)
@@ -1131,9 +1203,12 @@ class StudioJobManager:
         provider_val = payload.get("provider")
         provider: str | None = None
         if provider_val is not None and str(provider_val).strip():
-            provider = str(provider_val).strip().lower()
-            if provider not in PROVIDER_NAMES:
-                raise ValueError(f"Invalid provider {provider!r}")
+            raw_provider = str(provider_val).strip().lower()
+            try:
+                resolved_provider = resolve_provider_or_preset(raw_provider)
+            except ValueError as exc:
+                raise ValueError(f"Invalid provider {raw_provider!r}") from exc
+            provider = resolved_provider.preset_id or resolved_provider.provider
 
         base_url = (
             str(payload["base_url"]).strip()
@@ -1695,6 +1770,7 @@ class StudioJobManager:
                     record.status = "queued"
                     record.stage = "queued"
                     record.error = None
+                    record.active_run_id = None
                     record.updated_at = _utc_now_iso()
                     record.known_secrets = tuple(
                         dict.fromkeys((*record.known_secrets, *known_secrets))
@@ -1724,25 +1800,64 @@ class StudioJobManager:
         req_model = opts.get("model")
         req_api_key = opts.get("api_key")
 
-        if req_provider and req_provider != rec.provider:
-            rec_data: dict[str, Any] = {"provider": req_provider}
+        def _norm_url(value: str | None) -> str:
+            return str(value or "").strip().rstrip("/").lower()
+
+        if req_provider:
+            try:
+                resolved = resolve_provider_or_preset(req_provider)
+            except ValueError as exc:
+                raise ValueError(f"Invalid provider {req_provider!r}") from exc
+            provider_changed = resolved.provider != rec.provider
+            cloud_alias = (
+                resolved.preset_id is not None
+                and resolved.preset_id not in PROVIDER_PRESETS
+            )
             if req_base_url:
-                rec_data["base_url"] = req_base_url
+                effective_base = req_base_url
+            elif cloud_alias and resolved.base_url:
+                effective_base = resolved.base_url
+            elif provider_changed:
+                effective_base = str(
+                    PROVIDER_PRESETS[resolved.provider]["base_url"]
+                )
+            else:
+                effective_base = rec.base_url
             if req_model:
-                rec_data["model"] = req_model
+                effective_model = req_model
+            elif cloud_alias and resolved.model:
+                effective_model = resolved.model
+            elif provider_changed:
+                effective_model = str(PROVIDER_PRESETS[resolved.provider]["model"])
+            else:
+                effective_model = rec.model
+            same_target = (
+                not provider_changed
+                and _norm_url(effective_base) == _norm_url(rec.base_url)
+            )
+            rec_data: dict[str, Any] = {
+                "provider": resolved.provider,
+                "base_url": effective_base,
+                "model": effective_model,
+            }
             if req_api_key:
                 rec_data["api_key"] = req_api_key
-            new_rec = RecognitionConfig.model_validate(rec_data)
+            if same_target:
+                merged = {**rec.model_dump(), **rec_data}
+                new_rec = RecognitionConfig.model_validate(merged)
+            else:
+                new_rec = RecognitionConfig.model_validate(rec_data)
         else:
-            updates: dict[str, Any] = {}
+            updates = {}
             if req_base_url:
                 updates["base_url"] = req_base_url
             if req_model:
                 updates["model"] = req_model
             if req_api_key:
                 updates["api_key"] = req_api_key
+            elif req_base_url and _norm_url(req_base_url) != _norm_url(rec.base_url):
+                updates["api_key"] = ""
             new_rec = rec.model_copy(update=updates) if updates else rec
-
         new_export = self._base_config.export
         if opts.get("formats") is not None:
             new_export = new_export.model_copy(update={"formats": opts["formats"]})
@@ -1762,7 +1877,10 @@ class StudioJobManager:
         )
 
     def _instantiate_pipeline(
-        self, job_config: AppConfig, progress_cb: Callable[[str], None]
+        self,
+        job_config: AppConfig,
+        progress_cb: Callable[[str], None],
+        cancel_token: CancelToken | None = None,
     ) -> Any:
         factory = self._pipeline_factory
         if factory is None:
@@ -1776,14 +1894,20 @@ class StudioJobManager:
             kwargs["work_root"] = self._work_root
         if _accepts_keyword(factory, "progress"):
             kwargs["progress"] = progress_cb
+        if cancel_token is not None and _declares_keyword(factory, "cancel_token"):
+            kwargs["cancel_token"] = cancel_token
         return factory(job_config, **kwargs)
 
-    def _execute_job(self, record: StudioJobRecord) -> None:
+    def _execute_job(
+        self, record: StudioJobRecord, cancel_token: CancelToken | None = None
+    ) -> None:
         opts = record.options
         operation = str(opts.get("operation") or "extract")
         job_config = self._build_job_config(opts)
         record.append_log("Starting pipeline execution")
-        pipeline = self._instantiate_pipeline(job_config, record.append_log)
+        pipeline = self._instantiate_pipeline(
+            job_config, record.append_log, cancel_token=cancel_token
+        )
         record.output_dir.mkdir(parents=True, exist_ok=True)
 
         if operation == "revise_patch":
@@ -1856,6 +1980,10 @@ class StudioJobManager:
                 "report_locale": opts.get("lang", self._default_lang),
                 "continue_on_error": opts.get("continue_on_error", False),
             }
+            if cancel_token is not None and _accepts_keyword(
+                pipeline.batch_extract, "cancel_token"
+            ):
+                batch_kwargs["cancel_token"] = cancel_token
             if opts.get("enhance") is not None and _accepts_keyword(
                 pipeline.batch_extract, "photo_enhance"
             ):
@@ -1886,6 +2014,10 @@ class StudioJobManager:
                 "generate_report": opts.get("generate_report", True),
                 "report_lang": opts.get("lang", self._default_lang),
             }
+            if cancel_token is not None and _accepts_keyword(
+                pipeline.extract_from_scan, "cancel_token"
+            ):
+                efs_kwargs["cancel_token"] = cancel_token
             if opts.get("enhance") is not None and _accepts_keyword(
                 pipeline.extract_from_scan, "photo_enhance"
             ):
@@ -1904,6 +2036,10 @@ class StudioJobManager:
                     "mode": opts["mode"],
                     "work_dir": record.work_dir,
                 }
+                if cancel_token is not None and _accepts_keyword(
+                    pipeline.scan, "cancel_token"
+                ):
+                    scan_kwargs["cancel_token"] = cancel_token
                 if _accepts_keyword(pipeline.scan, "final_status"):
                     scan_kwargs["final_status"] = JobStatus.AWAITING_PICK
                 pipeline.scan(record.source_inputs[0], **scan_kwargs)
@@ -1915,6 +2051,10 @@ class StudioJobManager:
                     "recursive": opts["recursive"],
                     "work_dir": record.work_dir,
                 }
+                if cancel_token is not None and _accepts_keyword(
+                    pipeline.scan_images, "cancel_token"
+                ):
+                    scan_img_kwargs["cancel_token"] = cancel_token
                 if opts.get("dedup_burst") is not None and _accepts_keyword(
                     pipeline.scan_images, "dedup_burst"
                 ):
@@ -1948,6 +2088,10 @@ class StudioJobManager:
                 "work_dir": record.work_dir,
                 "output_dir": record.output_dir,
             }
+            if cancel_token is not None and _accepts_keyword(
+                pipeline.extract, "cancel_token"
+            ):
+                extract_kwargs["cancel_token"] = cancel_token
             if opts.get("enhance") is not None and _accepts_keyword(
                 pipeline.extract, "photo_enhance"
             ):
@@ -1962,6 +2106,10 @@ class StudioJobManager:
                 "work_dir": record.work_dir,
                 "output_dir": record.output_dir,
             }
+            if cancel_token is not None and _accepts_keyword(
+                pipeline.extract_images, "cancel_token"
+            ):
+                img_kwargs["cancel_token"] = cancel_token
             if opts.get("enhance") is not None and _accepts_keyword(
                 pipeline.extract_images, "photo_enhance"
             ):
@@ -1988,6 +2136,18 @@ class StudioJobManager:
                 locale=opts.get("lang", self._default_lang),
             )
 
+    def _reconcile_cancelled_manifest(self, record: StudioJobRecord) -> None:
+        """Keep state.db consistent when the record was cancelled out-of-band."""
+        if not (record.work_dir / "state.db").is_file():
+            return
+        try:
+            store = JobStore(record.work_dir)
+            manifest = store.load_manifest()
+            if manifest is not None and manifest.status != JobStatus.CANCELLED:
+                store.update_manifest(status=JobStatus.CANCELLED)
+        except Exception as exc:  # pragma: no cover - best-effort consistency
+            record.append_log(f"Manifest cancel reconcile failed: {exc}")
+
     def _worker_loop(self) -> None:
         while True:
             with self._cond:
@@ -1999,25 +2159,51 @@ class StudioJobManager:
                 record = self._jobs.get(job_id)
                 if record is None or record.status != "queued":
                     continue
+                run_id = secrets.token_hex(8)
+                cancel_token = CancelToken()
                 record.status = "running"
                 record.stage = "init"
+                record.active_run_id = run_id
+                self._active_tokens[job_id] = (run_id, cancel_token)
                 record.updated_at = _utc_now_iso()
 
             try:
-                self._execute_job(record)
+                self._execute_job(record, cancel_token=cancel_token)
+            except JobCancelledError as exc:
+                reconcile_cancelled = False
+                with self._lock:
+                    if record.active_run_id == run_id:
+                        if record.status != "cancelled":
+                            record.status = (
+                                "paused" if exc.reason == "paused" else "cancelled"
+                            )
+                        record.stage = record.status
+                        record.error = None
+                        record.updated_at = _utc_now_iso()
+                        reconcile_cancelled = record.status == "cancelled"
+                if reconcile_cancelled:
+                    self._reconcile_cancelled_manifest(record)
+                record.append_log(f"Job {record.status}: {exc}")
             except Exception as exc:
                 safe_err = _redact_text(
                     f"{exc.__class__.__name__}: {exc}", record.known_secrets
                 ) or exc.__class__.__name__
                 with self._lock:
-                    record.status = "failed"
-                    record.stage = "failed"
-                    record.error = safe_err[:2000]
-                    record.updated_at = _utc_now_iso()
+                    if record.active_run_id == run_id:
+                        record.status = "failed"
+                        record.stage = "failed"
+                        record.error = safe_err[:2000]
+                        record.updated_at = _utc_now_iso()
                 record.append_log(f"Failed: {safe_err[:500]}")
             else:
+                reconcile_cancelled = False
                 with self._lock:
-                    if record.status == "running":
+                    if record.active_run_id == run_id and record.status == "cancelled":
+                        record.stage = "cancelled"
+                        record.updated_at = _utc_now_iso()
+                        reconcile_cancelled = True
+                        completed_msg = False
+                    elif record.active_run_id == run_id and record.status == "running":
                         record.status = "completed"
                         record.stage = "done"
                         record.error = None
@@ -2025,8 +2211,17 @@ class StudioJobManager:
                         completed_msg = True
                     else:
                         completed_msg = False
+                if reconcile_cancelled:
+                    self._reconcile_cancelled_manifest(record)
                 if completed_msg:
                     record.append_log(f"Completed job {record.job_id}")
+            finally:
+                with self._lock:
+                    current = self._active_tokens.get(job_id)
+                    if current is not None and current[0] == run_id:
+                        self._active_tokens.pop(job_id, None)
+                    if record.active_run_id == run_id:
+                        record.active_run_id = None
 
     # ------------------------------------------------------------ Studio v3 frame picker / export
     @staticmethod
@@ -2429,6 +2624,7 @@ class StudioJobManager:
                 record.status = "queued"
                 record.stage = "extracting"
                 record.error = None
+                record.active_run_id = None
                 record.updated_at = _utc_now_iso()
                 record.known_secrets = tuple(dict.fromkeys((*record.known_secrets, *known_secrets)))
                 record.options = opts
@@ -2461,6 +2657,8 @@ class StudioJobManager:
             existing = self._jobs.get(validated_id)
             if existing is not None and existing.status in {"queued", "running"}:
                 raise JobBusyError(f"Job {validated_id!r} is currently {existing.status}")
+            if validated_id in self._active_tokens:
+                raise JobBusyError(f"Job {validated_id!r} is still unwinding")
         if not work_dir.is_dir() or not (work_dir / "merged_document.json").is_file():
             raise RevisionNotFoundError(f"No merged_document.json found for job {validated_id!r}")
 
@@ -2540,10 +2738,11 @@ class StudioJobManager:
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         work_dir, _so, _eo = self.resolve_job_dirs(job_id)
         validated_id = work_dir.name
+        token: CancelToken | None = None
         with self._lock:
             record = self._jobs.get(validated_id)
             if record is not None:
-                if record.status in {"queued", "awaiting_pick"}:
+                if record.status in {"queued", "awaiting_pick", "paused", "running"}:
                     record.status = "cancelled"
                     record.stage = "cancelled"
                     record.updated_at = _utc_now_iso()
@@ -2551,6 +2750,11 @@ class StudioJobManager:
                         self._queue.remove(validated_id)
                     except ValueError:
                         pass
+                active = self._active_tokens.get(validated_id)
+                if active is not None:
+                    token = active[1]
+        if token is not None:
+            token.cancel(reason="cancelled", message="Cancelled by user")
         if (work_dir / "state.db").is_file():
             store = JobStore(work_dir)
             manifest = store.load_manifest()
@@ -2558,6 +2762,7 @@ class StudioJobManager:
                 JobStatus.PENDING,
                 JobStatus.AWAITING_PICK,
                 JobStatus.PAUSED,
+                JobStatus.RUNNING,
             }:
                 store.update_manifest(status=JobStatus.CANCELLED)
         return {"ok": True, "job_id": validated_id, "status": "cancelled"}
@@ -2565,6 +2770,7 @@ class StudioJobManager:
     def pause_job(self, job_id: str) -> dict[str, Any]:
         work_dir, _so, _eo = self.resolve_job_dirs(job_id)
         validated_id = work_dir.name
+        token: CancelToken | None = None
         with self._lock:
             record = self._jobs.get(validated_id)
             if record is not None and record.status in {"queued", "running"}:
@@ -2576,6 +2782,11 @@ class StudioJobManager:
                     self._queue.remove(validated_id)
                 except ValueError:
                     pass
+            active = self._active_tokens.get(validated_id)
+            if active is not None:
+                token = active[1]
+        if token is not None:
+            token.cancel(reason="paused", message="Paused by user")
         if (work_dir / "state.db").is_file():
             store = JobStore(work_dir)
             manifest = store.load_manifest()
@@ -2674,6 +2885,7 @@ class StudioJobManager:
                 record.status = "queued"
                 record.stage = "extracting"
                 record.error = None
+                record.active_run_id = None
                 record.updated_at = _utc_now_iso()
                 record.known_secrets = tuple(
                     dict.fromkeys((*record.known_secrets, *known_secrets))
@@ -2717,6 +2929,8 @@ class StudioJobManager:
                 return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "server_shutting_down"}
             record = self._jobs.get(validated_id)
             if record is not None and record.status in {"queued", "running"}:
+                return HTTPStatus.CONFLICT, {"ok": False, "code": "already_running"}
+            if validated_id in self._active_tokens:
                 return HTTPStatus.CONFLICT, {"ok": False, "code": "already_running"}
 
             sel_path = work_dir / "frame_selection.json"
@@ -3294,8 +3508,10 @@ class WebStudioServer:
             if isinstance(body.get("provider"), str) and body["provider"].strip()
             else rec.provider
         )
-        if req_provider not in PROVIDER_NAMES:
-            raise ValueError(f"Invalid provider {req_provider!r}")
+        try:
+            resolved = resolve_provider_or_preset(req_provider)
+        except ValueError as exc:
+            raise ValueError(f"Invalid provider {req_provider!r}") from exc
 
         req_base_url = (
             str(body["base_url"]).strip()
@@ -3315,24 +3531,47 @@ class WebStudioServer:
         timeout_sec = float(body.get("timeout_sec") or 10.0)
         timeout_sec = max(1.0, min(60.0, timeout_sec))
 
-        if req_provider != rec.provider:
-            rec_data: dict[str, Any] = {"provider": req_provider}
-            if req_base_url:
-                rec_data["base_url"] = req_base_url
-            if req_model:
-                rec_data["model"] = req_model
-            if req_api_key:
-                rec_data["api_key"] = req_api_key
-            effective = RecognitionConfig.model_validate(rec_data)
+        provider_changed = resolved.provider != rec.provider
+        cloud_alias = (
+            resolved.preset_id is not None
+            and resolved.preset_id not in PROVIDER_PRESETS
+        )
+        effective_base = (
+            req_base_url
+            or (resolved.base_url if cloud_alias and resolved.base_url else None)
+            or (
+                str(PROVIDER_PRESETS[resolved.provider]["base_url"])
+                if provider_changed
+                else rec.base_url
+            )
+        )
+        effective_model = (
+            req_model
+            or (resolved.model if cloud_alias else None)
+            or (
+                str(PROVIDER_PRESETS[resolved.provider]["model"])
+                if provider_changed
+                else rec.model
+            )
+        )
+        same_target = (
+            not provider_changed
+            and str(effective_base or "").strip().rstrip("/").lower()
+            == str(rec.base_url or "").strip().rstrip("/").lower()
+        )
+        rec_data: dict[str, Any] = {
+            "provider": resolved.provider,
+            "base_url": effective_base,
+            "model": effective_model,
+        }
+        if req_api_key:
+            rec_data["api_key"] = req_api_key
+        if same_target:
+            effective = RecognitionConfig.model_validate(
+                {**rec.model_dump(), **rec_data}
+            )
         else:
-            updates: dict[str, Any] = {}
-            if req_base_url:
-                updates["base_url"] = req_base_url
-            if req_model:
-                updates["model"] = req_model
-            if req_api_key:
-                updates["api_key"] = req_api_key
-            effective = rec.model_copy(update=updates) if updates else rec
+            effective = RecognitionConfig.model_validate(rec_data)
 
         if not (effective.api_key or "").strip():
             env_key = os.environ.get("VIDEO_SCRIBE_VLM_API_KEY", "").strip()

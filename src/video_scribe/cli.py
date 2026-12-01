@@ -15,7 +15,12 @@ from rich.table import Table
 
 from video_scribe import __version__
 from video_scribe.batch import BatchCollectionResult
-from video_scribe.config import PROVIDER_NAMES, AppConfig, load_config
+from video_scribe.config import (
+    PROVIDER_OR_PRESET_NAMES,
+    AppConfig,
+    load_config,
+    resolve_provider_or_preset,
+)
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.export.review_server import ReviewSyncServer
 from video_scribe.ingest.dewarp import DEWARP_MODES
@@ -78,14 +83,15 @@ def _parse_provider(value: str | None) -> str | None:
     """Normalize ``--provider`` and reject unknown backends with exit code 2."""
     if value is None:
         return None
-    normalized = value.strip().lower()
-    if normalized not in PROVIDER_NAMES:
+    try:
+        resolved = resolve_provider_or_preset(value)
+    except ValueError:
         stderr_console.print(
             f"[bold red]Error:[/bold red] invalid provider {value!r}; "
-            f"use {', '.join(PROVIDER_NAMES)}"
+            f"use {', '.join(PROVIDER_OR_PRESET_NAMES)}"
         )
-        raise typer.Exit(code=2)
-    return normalized
+        raise typer.Exit(code=2) from None
+    return resolved.preset_id or resolved.provider
 
 
 def _parse_sort_mode(value: str) -> ImageSortMode:
@@ -330,7 +336,7 @@ def extract(
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_OR_PRESET_NAMES)),
     ] = None,
     base_url: Annotated[
         str | None, typer.Option("--base-url", help="Override the VLM base URL")
@@ -467,7 +473,7 @@ def extract_images(
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_OR_PRESET_NAMES)),
     ] = None,
     base_url: Annotated[
         str | None, typer.Option("--base-url", help="Override the VLM base URL")
@@ -646,7 +652,7 @@ def resume(
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_OR_PRESET_NAMES)),
     ] = None,
     base_url: Annotated[
         str | None, typer.Option("--base-url", help="Override the VLM base URL")
@@ -1010,7 +1016,7 @@ def revise_command(
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_OR_PRESET_NAMES)),
     ] = None,
     base_url: Annotated[
         str | None, typer.Option("--base-url", help="Override the VLM base URL")
@@ -1316,7 +1322,7 @@ def check_vlm_command(
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_OR_PRESET_NAMES)),
     ] = None,
     base_url: Annotated[
         str | None, typer.Option("--base-url", help="Override the VLM base URL")
@@ -1474,7 +1480,7 @@ def batch_extract_command(
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_NAMES)),
+        typer.Option("--provider", help="VLM backend: " + ", ".join(PROVIDER_OR_PRESET_NAMES)),
     ] = None,
     base_url: Annotated[
         str | None, typer.Option("--base-url", help="Override the VLM base URL")

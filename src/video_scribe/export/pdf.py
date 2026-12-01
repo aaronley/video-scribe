@@ -14,6 +14,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from video_scribe.cancellation import CancelToken, run_cancellable_subprocess
 from video_scribe.export.markdown import (
     _render_list,
     format_heading_text,
@@ -766,6 +767,7 @@ def export_pdf(
     include_toc: bool = False,
     browser_executable: str | None = None,
     timeout_sec: float | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> ExportArtifact:
     """Export ``doc`` as an A4 PDF via headless Chromium/Edge print-to-PDF."""
     output = Path(output_dir)
@@ -847,15 +849,27 @@ def export_pdf(
             cmd.append(html_path.as_uri())
 
             try:
-                completed = subprocess.run(
-                    cmd,
-                    shell=False,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=effective_timeout,
-                )
+                if cancel_token is None:
+                    completed = subprocess.run(
+                        cmd,
+                        shell=False,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=effective_timeout,
+                    )
+                else:
+                    completed = run_cancellable_subprocess(
+                        cancel_token,
+                        cmd,
+                        shell=False,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=effective_timeout,
+                    )
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError(
                     f"Headless browser PDF export timed out after {effective_timeout:g}s"

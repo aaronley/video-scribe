@@ -24,6 +24,7 @@ from tenacity import (
     wait_exponential,
 )
 
+from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
 from video_scribe.config import RecognitionConfig
 from video_scribe.ingest.enhance import enhance_pil_image
 from video_scribe.recognition.prompts import SYSTEM_PROMPT, build_user_prompt
@@ -818,11 +819,13 @@ class SyncOpenAIBoundaryArbiter:
         *,
         model: str | None = None,
         transport: httpx.BaseTransport | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> None:
         self.config = config
         self.model = (model or config.stitch_model or config.model).strip()
         self._transport = transport
         self._client: httpx.Client | None = None
+        self.cancel_token = cancel_token
 
     def _endpoint(self) -> str:
         base = (self.config.base_url or "").strip().rstrip("/")
@@ -864,6 +867,7 @@ class SyncOpenAIBoundaryArbiter:
             reraise=True,
         )
         for attempt in retryer:
+            raise_if_cancelled(self.cancel_token)
             with attempt:
                 response = client.post(self._endpoint(), json=payload)
                 status = response.status_code
@@ -888,6 +892,7 @@ class SyncOpenAIBoundaryArbiter:
         left_blocks: list[DocumentBlock],
         right_blocks: list[DocumentBlock],
     ) -> tuple[list[DocumentBlock], str]:
+        raise_if_cancelled(self.cancel_token)
         combined = list(left_blocks) + list(right_blocks)
         if not left_blocks or not right_blocks:
             return combined, "arbiter skipped: one side of the boundary was empty"
@@ -947,6 +952,8 @@ class SyncOpenAIBoundaryArbiter:
             if warnings:
                 detail = f"{detail} ({'; '.join(warnings)})"
             return merged, detail
+        except JobCancelledError:
+            raise
         except Exception as exc:
             redacted = _redact_secret(str(exc), self.config.api_key)
             return combined, f"arbiter fallback ({exc.__class__.__name__}): {redacted}"[:500]

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
 from video_scribe.config import AppConfig
 from video_scribe.export import ReportArtifact, export_document, export_inspection_report
 from video_scribe.ingest.images import (
@@ -1014,9 +1015,10 @@ def run_batch_collection(
     continue_on_error: bool = False,
     transcriber_fn: AudioTranscriberFn | None = None,
     progress: Callable[[str], None] | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> BatchCollectionResult:
     """Execute resumable mixed-source batch extraction, merging, and unified export."""
-    from video_scribe.pipeline import PipelineError, VideoScribePipeline
+    from video_scribe.pipeline import PipelineError, VideoScribePipeline, _accepts_keyword
 
     notify = progress or (lambda _msg: None)
     sub_mode = subtitles.strip().lower()
@@ -1183,6 +1185,13 @@ def run_batch_collection(
             },
         )
 
+    def _check_cancel() -> None:
+        try:
+            raise_if_cancelled(cancel_token)
+        except JobCancelledError as exc:
+            _save_manifest("paused" if exc.reason == "paused" else "cancelled")
+            raise
+
     collection_work_dir.mkdir(parents=True, exist_ok=True)
     child_work_root.mkdir(parents=True, exist_ok=True)
     _save_manifest("running")
@@ -1191,6 +1200,11 @@ def run_batch_collection(
     collection_warnings: list[str] = []
 
     for item, state in zip(items, item_states, strict=True):
+        try:
+            raise_if_cancelled(cancel_token)
+        except JobCancelledError as exc:
+            _save_manifest("paused" if exc.reason == "paused" else "cancelled")
+            raise
         child_dir = child_work_root / item.child_job_id
         child_db = child_dir / "state.db"
         child_out = child_dir / "output"
@@ -1261,6 +1275,13 @@ def run_batch_collection(
                             mode=mode,
                             output_dir=child_out,
                             photo_enhance=photo_enhance,
+                            **(
+                                {"cancel_token": cancel_token}
+                                if _accepts_keyword(
+                                    child_pipeline.extract, "cancel_token"
+                                )
+                                else {}
+                            ),
                         )
                     except PipelineError as exc:
                         if "sha256_head" in str(exc) or "different video" in str(exc):
@@ -1271,6 +1292,13 @@ def run_batch_collection(
                                 mode=mode,
                                 output_dir=child_out,
                                 photo_enhance=photo_enhance,
+                                **(
+                                    {"cancel_token": cancel_token}
+                                    if _accepts_keyword(
+                                        child_pipeline.extract, "cancel_token"
+                                    )
+                                    else {}
+                                ),
                             )
                         else:
                             raise
@@ -1286,6 +1314,13 @@ def run_batch_collection(
                             photo_enhance=photo_enhance,
                             dedup_burst=dedup_burst,
                             dewarp=dewarp,
+                            **(
+                                {"cancel_token": cancel_token}
+                                if _accepts_keyword(
+                                    child_pipeline.extract_images, "cancel_token"
+                                )
+                                else {}
+                            ),
                         )
                     except PipelineError as exc:
                         if "sha256_head" in str(exc) or "different image" in str(exc):
@@ -1300,6 +1335,13 @@ def run_batch_collection(
                                 photo_enhance=photo_enhance,
                                 dedup_burst=dedup_burst,
                                 dewarp=dewarp,
+                                **(
+                                    {"cancel_token": cancel_token}
+                                    if _accepts_keyword(
+                                        child_pipeline.extract_images, "cancel_token"
+                                    )
+                                    else {}
+                                ),
                             )
                         else:
                             raise
@@ -1315,6 +1357,11 @@ def run_batch_collection(
                 state.block_count = len(doc.blocks)
                 state.warning_count = len(doc.warnings)
                 _save_manifest("running")
+            except JobCancelledError as exc:
+                state.status = "paused" if exc.reason == "paused" else "cancelled"
+                state.error_message = f"{exc.__class__.__name__}: {exc}"[:2000]
+                _save_manifest("paused" if exc.reason == "paused" else "cancelled")
+                raise
             except Exception as exc:
                 safe_err = redact_secrets(f"{exc.__class__.__name__}: {exc}", secrets_to_redact)[
                     :2000
@@ -1357,6 +1404,8 @@ def run_batch_collection(
                     )
                     state.subtitle_footnotes_added = added
                     state.block_count = len(aligned_doc.blocks)
+            except JobCancelledError:
+                raise
             except Exception as exc:
                 safe_warn = redact_secrets(f"{exc.__class__.__name__}: {exc}", secrets_to_redact)
                 collection_warnings.append(
@@ -1380,35 +1429,44 @@ def run_batch_collection(
             f"All {len(items)} items in collection {resolved_collection_id!r} failed"
         )
 
-    merged_assets_dir = collection_work_dir / "assets"
-    merged_doc, merged_keyframes, merged_decisions, provenance_payload = (
-        merge_collection_documents(
-            collection_id=resolved_collection_id,
-            title=resolved_title,
-            root_dir=root_resolved,
-            entries=completed_entries,
-            merged_assets_dir=merged_assets_dir,
+    try:
+        _check_cancel()
+        merged_assets_dir = collection_work_dir / "assets"
+        merged_doc, merged_keyframes, merged_decisions, provenance_payload = (
+            merge_collection_documents(
+                collection_id=resolved_collection_id,
+                title=resolved_title,
+                root_dir=root_resolved,
+                entries=completed_entries,
+                merged_assets_dir=merged_assets_dir,
+            )
         )
-    )
-    if collection_warnings:
-        merged_doc.warnings.extend(collection_warnings)
+        if collection_warnings:
+            merged_doc.warnings.extend(collection_warnings)
 
-    effective_export = (
-        export_options if export_options is not None else parent_pipeline.config.export
-    )
-    export_result = export_document(
-        merged_doc,
-        collection_output_dir,
-        effective_export,
-        source_assets_dir=merged_assets_dir,
-        include_toc=include_toc,
-    )
+        effective_export = (
+            export_options if export_options is not None else parent_pipeline.config.export
+        )
+        _check_cancel()
+        export_result = export_document(
+            merged_doc,
+            collection_output_dir,
+            effective_export,
+            source_assets_dir=merged_assets_dir,
+            include_toc=include_toc,
+            cancel_token=cancel_token,
+        )
+    except JobCancelledError as exc:
+        _save_manifest("paused" if exc.reason == "paused" else "cancelled")
+        raise
 
+    _check_cancel()
     provenance_path = collection_output_dir / "collection_provenance.json"
     _atomic_write_json(provenance_path, provenance_payload)
 
     report_artifact: ReportArtifact | None = None
     if generate_report:
+        _check_cancel()
         report_artifact = export_inspection_report(
             merged_doc,
             collection_output_dir,
@@ -1418,6 +1476,7 @@ def run_batch_collection(
             locale=report_locale,
         )
 
+    _check_cancel()
     _save_manifest("completed")
     return BatchCollectionResult(
         collection_id=resolved_collection_id,

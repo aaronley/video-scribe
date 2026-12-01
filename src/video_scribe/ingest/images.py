@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from video_scribe.cancellation import CancelToken, raise_if_cancelled
 from video_scribe.ingest.dewarp import DEWARP_MODES, DewarpMode, dewarp_pil_image
 from video_scribe.ingest.motion import (
     _extract_aligned_overlap,
@@ -820,6 +821,7 @@ def ingest_image_sequence(
     image_quality: int = 92,
     db_batch_size: int = 50,
     progress: Callable[[str], None] | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> ImageSequenceIngestResult:
     """Materialize ordered photos into ``work_dir/keyframes/kf_*.<fmt>`` in O(1) memory."""
     if not image_paths:
@@ -862,7 +864,15 @@ def ingest_image_sequence(
     dewarped_count = 0
     total = len(active_paths)
 
+    raise_if_cancelled(cancel_token)
     for idx, src_path in enumerate(active_paths):
+        if cancel_token is not None and cancel_token.is_cancelled:
+            # Flush already-materialized records before unwinding so a resume
+            # never loses work that is already on disk.
+            if pending_records:
+                store.upsert_keyframes(pending_records)
+                pending_records = []
+            cancel_token.raise_if_cancelled()
         frame_id = f"kf_{idx:05d}"
         dest_path = keyframes_dir / f"{frame_id}.{keyframe_format}"
         try:

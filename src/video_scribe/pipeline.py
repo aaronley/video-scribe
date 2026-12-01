@@ -18,6 +18,7 @@ from PIL import Image
 from pydantic import ValidationError
 
 from video_scribe.batch import BatchCollectionResult, run_batch_collection
+from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
 from video_scribe.config import AppConfig, RecognitionConfig
 from video_scribe.export import (
     ReportArtifact,
@@ -307,7 +308,9 @@ class VideoScribePipeline:
         work_dir: Path | None = None,
         output_dir: Path | None = None,
         photo_enhance: str | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> PipelineResult:
+        raise_if_cancelled(cancel_token)
         path = Path(video_path)
         meta = probe_video(path)
         resolved_job_id = job_id or make_job_id(meta)
@@ -351,6 +354,7 @@ class VideoScribePipeline:
             path,
             output_dir=output_dir,
             photo_enhance=photo_enhance,
+            cancel_token=cancel_token,
         )
 
     def scan(
@@ -361,9 +365,11 @@ class VideoScribePipeline:
         mode: MotionMode = MotionMode.AUTO,
         work_dir: Path | None = None,
         final_status: JobStatus = JobStatus.PAUSED,
+        cancel_token: CancelToken | None = None,
     ) -> ScanResult:
         """Run Stages 1-2 only and write a batch plan for an external VLM run."""
         path = Path(video_path)
+        raise_if_cancelled(cancel_token)
         meta = probe_video(path)
         resolved_job_id = job_id or make_job_id(meta)
         resolved_work_dir = (
@@ -402,7 +408,10 @@ class VideoScribePipeline:
         store.save_manifest(manifest)
 
         try:
-            keyframes, manifest = self._ensure_keyframes(store, manifest, path)
+            keyframes, manifest = self._ensure_keyframes(
+                store, manifest, path, cancel_token=cancel_token
+            )
+            raise_if_cancelled(cancel_token)
             detected_mode = manifest.detected_mode
             batch_size = (
                 self.config.recognition.batch_size_scroll
@@ -430,6 +439,7 @@ class VideoScribePipeline:
             }
             plan_path = store.work_dir / "batches_plan.json"
             _write_json_atomic(plan_path, payload)
+            raise_if_cancelled(cancel_token)
             refreshed = store.update_manifest(
                 current_stage=StageName.EXTRACT_FRAMES,
                 status=final_status,
@@ -440,6 +450,16 @@ class VideoScribePipeline:
             )
             if refreshed is not None:
                 manifest = refreshed
+        except JobCancelledError as exc:
+            store.update_manifest(
+                status=(
+                    JobStatus.PAUSED
+                    if exc.reason == "paused"
+                    else JobStatus.CANCELLED
+                ),
+                error_message=str(exc)[:2000],
+            )
+            raise
         except Exception as exc:
             store.update_manifest(
                 status=JobStatus.FAILED,
@@ -470,8 +490,10 @@ class VideoScribePipeline:
         work_dir: Path | None,
         dedup_burst: bool | None = None,
         dewarp: str | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> tuple[JobStore, JobManifest, list[KeyframeRecord]]:
         """Validate, fingerprint, and atomically materialize an image-sequence job."""
+        raise_if_cancelled(cancel_token)
         validated_job_id = _plain_job_dir_name(job_id) if job_id is not None else None
         effective_dedup_burst = (
             self.config.ingest.photo_dedup_burst
@@ -604,6 +626,7 @@ class VideoScribePipeline:
                 burst_ssim_threshold=ssim_threshold,
                 keyframe_format=self.config.ingest.photo_keyframe_format,
                 progress=self._progress,
+                cancel_token=cancel_token,
             )
             refreshed = store.update_manifest(
                 video_meta=ingest_result.video_meta,
@@ -616,6 +639,16 @@ class VideoScribePipeline:
             if refreshed is not None:
                 manifest = refreshed
             return store, manifest, ingest_result.keyframes
+        except JobCancelledError as exc:
+            store.update_manifest(
+                status=(
+                    JobStatus.PAUSED
+                    if exc.reason == "paused"
+                    else JobStatus.CANCELLED
+                ),
+                error_message=str(exc)[:2000],
+            )
+            raise
         except Exception as exc:
             store.update_manifest(
                 status=JobStatus.FAILED,
@@ -636,6 +669,7 @@ class VideoScribePipeline:
         photo_enhance: str | None = None,
         dedup_burst: bool | None = None,
         dewarp: str | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> PipelineResult:
         """Reconstruct a structured document directly from ordered document photos."""
         store, manifest, _keyframes = self._prepare_image_sequence_job(
@@ -647,6 +681,7 @@ class VideoScribePipeline:
             work_dir=work_dir,
             dedup_burst=dedup_burst,
             dewarp=dewarp,
+            cancel_token=cancel_token,
         )
         return self._continue(
             store,
@@ -654,6 +689,7 @@ class VideoScribePipeline:
             Path(manifest.video_meta.path),
             output_dir=output_dir,
             photo_enhance=photo_enhance,
+            cancel_token=cancel_token,
         )
 
     def scan_images(
@@ -668,6 +704,7 @@ class VideoScribePipeline:
         dedup_burst: bool | None = None,
         dewarp: str | None = None,
         final_status: JobStatus = JobStatus.PAUSED,
+        cancel_token: CancelToken | None = None,
     ) -> ScanResult:
         """Ingest ordered photos offline and write ``batches_plan.json`` (no VLM calls)."""
         store, manifest, keyframes = self._prepare_image_sequence_job(
@@ -679,8 +716,10 @@ class VideoScribePipeline:
             work_dir=work_dir,
             dedup_burst=dedup_burst,
             dewarp=dewarp,
+            cancel_token=cancel_token,
         )
         try:
+            raise_if_cancelled(cancel_token)
             detected_mode = manifest.detected_mode
             batch_size = (
                 self.config.recognition.batch_size_scroll
@@ -708,6 +747,7 @@ class VideoScribePipeline:
             }
             plan_path = store.work_dir / "batches_plan.json"
             _write_json_atomic(plan_path, payload)
+            raise_if_cancelled(cancel_token)
             refreshed = store.update_manifest(
                 current_stage=StageName.EXTRACT_FRAMES,
                 status=final_status,
@@ -718,6 +758,16 @@ class VideoScribePipeline:
             )
             if refreshed is not None:
                 manifest = refreshed
+        except JobCancelledError as exc:
+            store.update_manifest(
+                status=(
+                    JobStatus.PAUSED
+                    if exc.reason == "paused"
+                    else JobStatus.CANCELLED
+                ),
+                error_message=str(exc)[:2000],
+            )
+            raise
         except Exception as exc:
             store.update_manifest(
                 status=JobStatus.FAILED,
@@ -1596,6 +1646,8 @@ class VideoScribePipeline:
         store: JobStore,
         manifest: JobManifest,
         video_path: Path,
+        *,
+        cancel_token: CancelToken | None = None,
     ) -> tuple[list[KeyframeRecord], JobManifest]:
         if manifest.video_meta.codec == IMAGE_SEQUENCE_CODEC:
             return self._validate_image_sequence_ready(store, manifest), manifest
@@ -1614,6 +1666,7 @@ class VideoScribePipeline:
                 detector_factory=self.detector_factory,
                 roi_detector=self.roi_detector,
                 progress=self._progress,
+                cancel_token=cancel_token,
             )
             keyframes = outcome.keyframes
             refreshed = store.update_manifest(
@@ -1817,6 +1870,7 @@ class VideoScribePipeline:
         report_locale: str = "zh",
         continue_on_error: bool = False,
         transcriber_fn: AudioTranscriberFn | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> BatchCollectionResult:
         """Extract a mixed directory of videos and photo folders into one unified document."""
         return run_batch_collection(
@@ -1845,6 +1899,7 @@ class VideoScribePipeline:
             continue_on_error=continue_on_error,
             transcriber_fn=transcriber_fn,
             progress=self._progress,
+            cancel_token=cancel_token,
         )
 
     def _effective_recognition_config(self) -> RecognitionConfig:
@@ -1877,12 +1932,19 @@ class VideoScribePipeline:
             return SidecarRecognizer(effective)
         return OpenAIVLMRecognizer(effective)
 
-    def _build_stitcher(self, *, allow_llm_arbiter: bool = True) -> Any:
+    def _build_stitcher(
+        self,
+        *,
+        allow_llm_arbiter: bool = True,
+        cancel_token: CancelToken | None = None,
+    ) -> Any:
         arbiter = None
         if allow_llm_arbiter and self.config.stitching.enable_llm_arbiter:
             effective = self._effective_recognition_config()
             if effective.provider != "sidecar" and recognition_is_configured(effective):
-                arbiter = SyncOpenAIBoundaryArbiter(effective)
+                arbiter = SyncOpenAIBoundaryArbiter(
+                    effective, cancel_token=cancel_token
+                )
                 self._active_arbiter = arbiter
         if self.stitcher_factory is not None:
             return self.stitcher_factory(self.config.stitching, arbiter_fn=arbiter)
@@ -1911,6 +1973,7 @@ class VideoScribePipeline:
         *,
         output_dir: Path | None,
         photo_enhance: str | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> PipelineResult:
         enhance_mode = (
             photo_enhance
@@ -1918,7 +1981,10 @@ class VideoScribePipeline:
             else self.config.ingest.photo_enhance
         )
         try:
-            keyframes, manifest = self._ensure_keyframes(store, manifest, video_path)
+            keyframes, manifest = self._ensure_keyframes(
+                store, manifest, video_path, cancel_token=cancel_token
+            )
+            raise_if_cancelled(cancel_token)
 
             self._progress("Stage 3: preparing keyframe batches")
             cached_batches = sorted(store.load_batches(), key=lambda batch: batch.batch_index)
@@ -1945,8 +2011,10 @@ class VideoScribePipeline:
                     self.config.recognition,
                     detected_mode=manifest.detected_mode,
                     progress=self._progress,
+                    cancel_token=cancel_token,
                 )
                 batches = batcher.run(keyframes)
+            raise_if_cancelled(cancel_token)
             refreshed = store.update_manifest(
                 current_stage=StageName.RECOGNIZE,
                 total_batches=len(batches),
@@ -1956,12 +2024,13 @@ class VideoScribePipeline:
                 manifest = refreshed
 
             self._progress("Stage 4: stitching document blocks")
+            raise_if_cancelled(cancel_token)
             document = store.load_merged_document()
             if document is not None:
                 self._progress("Stage 4: reusing stored merged document")
             if document is None:
                 try:
-                    stitcher = self._build_stitcher()
+                    stitcher = self._build_stitcher(cancel_token=cancel_token)
                     stitch_kwargs: dict[str, Any] = {
                         "job_id": manifest.job_id,
                         "source_video": str(video_path),
@@ -1991,6 +2060,7 @@ class VideoScribePipeline:
                     manifest = refreshed
 
             self._progress("Stage 5: exporting Markdown/Word/JSON")
+            raise_if_cancelled(cancel_token)
             target = (
                 Path(output_dir) if output_dir is not None else store.work_dir / "output"
             )
@@ -1999,7 +2069,9 @@ class VideoScribePipeline:
                 target,
                 self.config.export,
                 source_assets_dir=store.assets_dir,
+                cancel_token=cancel_token,
             )
+            raise_if_cancelled(cancel_token)
             refreshed = store.update_manifest(
                 current_stage=StageName.DONE,
                 status=JobStatus.COMPLETED,
@@ -2020,6 +2092,14 @@ class VideoScribePipeline:
                 document=document,
                 export_result=export_result,
             )
+        except JobCancelledError as exc:
+            store.update_manifest(
+                status=(
+                    JobStatus.PAUSED if exc.reason == "paused" else JobStatus.CANCELLED
+                ),
+                error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
+            )
+            raise
         except Exception as exc:
             store.update_manifest(
                 status=JobStatus.FAILED,
@@ -2120,8 +2200,10 @@ class VideoScribePipeline:
         generate_report: bool = True,
         report_lang: str = "zh",
         photo_enhance: str | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> PipelineResult:
         """Resume a scanned job from user-selected frames and normalized ROI."""
+        raise_if_cancelled(cancel_token)
         resolved_dir = self._resolve_existing_job_dir(job_id, work_dir)
         store = JobStore(resolved_dir)
         manifest = store.load_manifest()
@@ -2235,8 +2317,10 @@ class VideoScribePipeline:
                     self.config.recognition,
                     detected_mode=manifest.detected_mode,
                     progress=self._progress,
+                    cancel_token=cancel_token,
                 )
                 batches = batcher.run(effective_keyframes)
+            raise_if_cancelled(cancel_token)
             refreshed = store.update_manifest(
                 current_stage=StageName.RECOGNIZE,
                 total_batches=len(batches),
@@ -2246,8 +2330,9 @@ class VideoScribePipeline:
                 manifest = refreshed
 
             self._progress("Stage 4: stitching selected document blocks")
+            raise_if_cancelled(cancel_token)
             try:
-                stitcher = self._build_stitcher()
+                stitcher = self._build_stitcher(cancel_token=cancel_token)
                 stitch_kwargs: dict[str, Any] = {
                     "job_id": manifest.job_id,
                     "source_video": manifest.video_meta.path,
@@ -2277,12 +2362,14 @@ class VideoScribePipeline:
                 manifest = refreshed
 
             self._progress("Stage 5: exporting selected document formats")
+            raise_if_cancelled(cancel_token)
             export_result = export_document(
                 document,
                 target,
                 effective_export_opts,
                 source_assets_dir=store.assets_dir,
                 isolate_format_errors=isolate_format_errors,
+                cancel_token=cancel_token,
             )
             self._record_export_artifacts(
                 store.work_dir, export_result, merge_existing=False
@@ -2294,6 +2381,7 @@ class VideoScribePipeline:
             ):
                 raise PipelineError("All requested export formats failed")
 
+            raise_if_cancelled(cancel_token)
             refreshed = store.update_manifest(
                 current_stage=StageName.DONE,
                 status=JobStatus.COMPLETED,
@@ -2306,6 +2394,7 @@ class VideoScribePipeline:
                 manifest = refreshed
 
             if generate_report:
+                raise_if_cancelled(cancel_token)
                 self.generate_report(
                     manifest.job_id,
                     work_dir=store.work_dir,
@@ -2323,6 +2412,14 @@ class VideoScribePipeline:
                 document=document,
                 export_result=export_result,
             )
+        except JobCancelledError as exc:
+            store.update_manifest(
+                status=(
+                    JobStatus.PAUSED if exc.reason == "paused" else JobStatus.CANCELLED
+                ),
+                error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
+            )
+            raise
         except Exception as exc:
             store.update_manifest(
                 status=JobStatus.FAILED,
@@ -2340,8 +2437,10 @@ class VideoScribePipeline:
         formats: Sequence[ExportFormat | str] | None = None,
         isolate_format_errors: bool = False,
         photo_enhance: str | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> ExportResult:
         """Export additional formats from persisted ``merged_document.json`` with zero VLM calls."""
+        raise_if_cancelled(cancel_token)
         if work_dir is not None and not (Path(work_dir) / "state.db").is_file():
             resolved_dir = Path(work_dir).resolve()
             if not resolved_dir.is_dir():
@@ -2434,6 +2533,7 @@ class VideoScribePipeline:
                     effective_opts,
                     source_assets_dir=staging,
                     isolate_format_errors=isolate_format_errors,
+                    cancel_token=cancel_token,
                 )
                 self._record_export_artifacts(
                     resolved_dir, result, merge_existing=True
@@ -2446,6 +2546,7 @@ class VideoScribePipeline:
             effective_opts,
             source_assets_dir=assets_dir,
             isolate_format_errors=isolate_format_errors,
+            cancel_token=cancel_token,
         )
         self._record_export_artifacts(resolved_dir, result, merge_existing=True)
         return result

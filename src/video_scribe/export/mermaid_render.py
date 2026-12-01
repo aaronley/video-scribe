@@ -27,6 +27,11 @@ from pathlib import Path
 
 from PIL import Image
 
+from video_scribe.cancellation import (
+    CancelToken,
+    JobCancelledError,
+    run_cancellable_subprocess,
+)
 from video_scribe.schemas.document_ir import BlockType, DocumentBlock, MergedDocument
 
 MERMAID_VENDOR_PATH = (
@@ -628,6 +633,7 @@ def render_mermaid_batch(
     browser_path: Path | None = None,
     chunk_size: int = MERMAID_CHUNK_SIZE,
     temp_root: Path | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> dict[int, MermaidRenderOutput]:
     """Render Mermaid diagrams offline, chunking large batches across browser runs."""
     batch = list(items)
@@ -652,6 +658,7 @@ def render_mermaid_batch(
                     browser_path=browser_path,
                     chunk_size=effective_chunk,
                     temp_root=temp_root,
+                    cancel_token=cancel_token,
                 )
             )
         return merged
@@ -698,15 +705,27 @@ def render_mermaid_batch(
             if _should_disable_browser_sandbox():
                 command.extend(["--no-sandbox", "--disable-dev-shm-usage"])
             command.append(harness_path.as_uri())
-            completed = subprocess.run(
-                command,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=effective_timeout,
-            )
+            if cancel_token is None:
+                completed = subprocess.run(
+                    command,
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=effective_timeout,
+                )
+            else:
+                completed = run_cancellable_subprocess(
+                    cancel_token,
+                    command,
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=effective_timeout,
+                )
             stdout = completed.stdout or ""
             returncode = completed.returncode
     except subprocess.TimeoutExpired:
@@ -856,6 +875,7 @@ def materialize_mermaid_assets(
     write_svg: bool,
     renderer: MermaidRendererFn | None = None,
     warnings: list[str] | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> tuple[dict[int, str], dict[int, str]]:
     """Render and atomically persist Mermaid PNG/SVG assets.
 
@@ -876,9 +896,14 @@ def materialize_mermaid_assets(
     assets_dir.mkdir(parents=True, exist_ok=True)
     try:
         if renderer is None:
-            results = render_mermaid_batch(items, temp_root=output)
+            renderer_kwargs: dict[str, object] = {"temp_root": output}
+            if cancel_token is not None:
+                renderer_kwargs["cancel_token"] = cancel_token
+            results = render_mermaid_batch(items, **renderer_kwargs)
         else:
             results = renderer(items)
+    except JobCancelledError:
+        raise
     except Exception as exc:  # noqa: BLE001 - renderer isolation
         collected_warnings.append(
             f"Mermaid batch render failed ({exc.__class__.__name__}): {exc}"

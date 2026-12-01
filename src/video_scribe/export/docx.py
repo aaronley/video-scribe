@@ -19,6 +19,11 @@ from docx.shared import Inches, Pt, RGBColor
 from lxml import etree
 from PIL import Image
 
+from video_scribe.cancellation import (
+    CancelToken,
+    JobCancelledError,
+    run_cancellable_subprocess,
+)
 from video_scribe.export.markdown import (
     _assets_exist,
     _is_valid_mermaid,
@@ -599,6 +604,7 @@ def _run_pandoc(
     warnings: list[str],
     *,
     include_toc: bool = False,
+    cancel_token: CancelToken | None = None,
 ) -> bool:
     resource_paths = [str(output), str(output / "assets"), str(markdown_path.parent)]
     command = [
@@ -620,15 +626,27 @@ def _run_pandoc(
             command += ["--reference-doc", str(reference)]
         else:
             warnings.append(f"Reference doc not found, ignoring: {reference}")
-    completed = subprocess.run(
-        command,
-        shell=False,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=_PANDOC_TIMEOUT_SEC,
-    )
+    if cancel_token is None:
+        completed = subprocess.run(
+            command,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_PANDOC_TIMEOUT_SEC,
+        )
+    else:
+        completed = run_cancellable_subprocess(
+            cancel_token,
+            command,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_PANDOC_TIMEOUT_SEC,
+        )
     if completed.returncode != 0:
         detail = (completed.stderr or "").strip().splitlines()
         warnings.append(
@@ -1219,6 +1237,7 @@ def export_docx(
     mermaid_renderer: MermaidRendererFn | None = None,
     sync_source_assets: bool = True,
     include_toc: bool = False,
+    cancel_token: CancelToken | None = None,
 ) -> ExportArtifact:
     """Export Word, preferring Pandoc when available and falling back to python-docx."""
     output = Path(output_dir)
@@ -1249,6 +1268,7 @@ def export_docx(
             write_svg=False,
             renderer=mermaid_renderer,
             warnings=warnings,
+            cancel_token=cancel_token,
         )
 
     target = output / f"{output_stem(doc)}.docx"
@@ -1297,9 +1317,26 @@ def export_docx(
                     options,
                     warnings,
                     include_toc=True,
+                    **(
+                        {"cancel_token": cancel_token}
+                        if cancel_token is not None
+                        else {}
+                    ),
                 )
                 if include_toc
-                else _run_pandoc(pandoc, pandoc_input, target, output, options, warnings)
+                else _run_pandoc(
+                    pandoc,
+                    pandoc_input,
+                    target,
+                    output,
+                    options,
+                    warnings,
+                    **(
+                        {"cancel_token": cancel_token}
+                        if cancel_token is not None
+                        else {}
+                    ),
+                )
             )
             if pandoc_ok:
                 custom_reference = bool(options.docx_reference_path) and Path(
@@ -1321,6 +1358,8 @@ def export_docx(
                     assets_count=count_assets(output),
                     warnings=warnings,
                 )
+        except JobCancelledError:
+            raise
         except Exception as exc:
             warnings.append(
                 f"Pandoc invocation failed ({exc.__class__.__name__}); using python-docx"

@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from video_scribe.cancellation import CancelToken, raise_if_cancelled
 from video_scribe.config import AppConfig, IngestConfig, RecognitionConfig
 from video_scribe.ingest.probe import probe_video
 from video_scribe.ingest.stream import (
@@ -154,8 +155,10 @@ def extract_keyframes(
     detector_factory: Callable[..., Any] | None = None,
     roi_detector: RoiDetectorFn | None = None,
     progress: Callable[[str], None] | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> ExtractionOutcome:
     """Run segmented Pass-1 scanning and on-demand Pass-2 full-res capture."""
+    raise_if_cancelled(cancel_token)
     path = Path(video_path)
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
@@ -168,6 +171,7 @@ def extract_keyframes(
             video_meta,
             num_samples=config.roi_sample_frames,
             width=config.scan_width,
+            **({"cancel_token": cancel_token} if cancel_token is not None else {}),
         )
         roi = _detect_roi(samples, video_meta, config, roi_detector)
         notify(
@@ -208,6 +212,7 @@ def extract_keyframes(
     next_seq = max((record.seq_index for record in keyframes), default=-1) + 1
 
     for plan in plans:
+        raise_if_cancelled(cancel_token)
         if plan.index <= last_completed:
             continue
 
@@ -231,6 +236,7 @@ def extract_keyframes(
             fps=config.scan_fps,
             width=config.scan_width,
             meta=video_meta,
+            **({"cancel_token": cancel_token} if cancel_token is not None else {}),
         ):
             candidates.extend(detector.process_frame(frame_index, timestamp, frame))
 
@@ -256,6 +262,7 @@ def extract_keyframes(
                 roi_crop=roi_crop,
                 image_format=extension,
                 chunk_size=config.batch_capture_chunk_size,
+                **({"cancel_token": cancel_token} if cancel_token is not None else {}),
             )
         else:
             captured_sizes = [
@@ -265,6 +272,7 @@ def extract_keyframes(
                     image_path,
                     roi_crop=roi_crop,
                     image_format=extension,
+                    **({"cancel_token": cancel_token} if cancel_token is not None else {}),
                 )
                 for _sequence, _frame_id, image_path, candidate in pending_captures
             ]

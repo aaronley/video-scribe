@@ -32,13 +32,14 @@
 | 架构层 | 核心目录 / 文件 | 职责与核心约束 |
 | :--- | :--- | :--- |
 | **契约与 Schema（SSOT）** | `src/video_scribe/schemas/` | `document_ir.py`（`MergedDocument`/`DocumentBlock`/`ProvenanceRef`）、`video.py`、`pipeline.py`、`export.py`、`revision.py`。跨模块结构变更须 Neon 发起并经 Hydrogen 复审。 |
-| **配置与预设** | `src/video_scribe/config.py`、`src/video_scribe/web/settings_store.py` | 优先级：`CLI/调用参数 > 显式环境变量 (VIDEO_SCRIBE_*) > 当前目录 .env > 用户 YAML > 自动发现的 Studio 配置 (studio_settings.json + studio.env) > config/default.yaml`。`VIDEO_SCRIBE_NO_STUDIO_FALLBACK=1` 可在测试/CI 中关闭 Studio 自动发现。 |
+| **配置与预设** | `src/video_scribe/presets.py`、`src/video_scribe/config.py`、`src/video_scribe/web/settings_store.py` | 22 预设单一真源（`presets.py` 纯叶子模块）；优先级：`CLI/调用参数 > 显式环境变量 (VIDEO_SCRIBE_*) > 当前目录 .env > 用户 YAML > 自动发现的 Studio 配置 (studio_settings.json + studio.env) > config/default.yaml`，跨预设/端点严格密钥隔离。 |
+| **协作取消与子进程治理** | `src/video_scribe/cancellation.py` | `CancelToken` + `JobCancelledError` + `run_cancellable_subprocess`：Windows `taskkill /F /T` / POSIX `killpg` 进程树即时回收、`asyncio` 跨线程唤醒、`BatchRecognizer` 串行/并发双路径优雅落盘窗口与 `StudioJobManager` 代际隔离。 |
 | **持久化与断点库** | `src/video_scribe/state/store.py` | SQLite WAL 事务 + JSON 镜像，支撑中断重启后扫描与 VLM 识别零重复调用。 |
 | **流式采集与图像增强** | `src/video_scribe/ingest/` | `probe.py`、`stream.py`（FFmpeg 管道）、`roi.py`、`motion.py`、`extractor.py`、`images.py`（照片/HEIC 序列，默认 WebP q=92 + 批量 SQLite 提交）、`dewarp.py`、`enhance.py`、`subtitles.py`。 |
 | **识别后端** | `src/video_scribe/recognition/` | `base.py`、`batcher.py`（异步并发 + 预算守卫 + SQLite 缓存）、`openai_vlm.py`、`sidecar.py`（RapidOCR / PaddleOCR / Surya / MinerU）、`prompts.py`。 |
 | **拼接与跨页愈合** | `src/video_scribe/stitching/` | `dedup.py`、`merger.py`、`arbiter.py`、`heading.py`、`table_heal.py`、`latex_heal.py`、`reading_order.py`、`cross_doc.py`。 |
 | **主控编排与批量** | `src/video_scribe/pipeline.py`、`src/video_scribe/batch.py`、`src/video_scribe/revision.py` | `VideoScribePipeline`（`scan` / `extract_from_scan` / `extract` / `revise`）、多课程混合批处理与局部级联重算。 |
-| **多格式导出与审校** | `src/video_scribe/export/` | `__init__.py`（统一编排 + 单格式错误隔离）、`markdown.py`、`docx.py`、`pdf.py`（离线 Chromium 打印）、`knowledge_base.py`（Obsidian/Notion ZIP）、`mermaid_render.py`（分块离线 Chromium 渲染）、`report.py`、`review_server.py`、`templates/inspection_report.html`。 |
+| **多格式导出与审校** | `src/video_scribe/export/`（含 `registry.py` 声明式 `ExporterSpec`） | `__init__.py`（注册表编排 + 单格式错误隔离 + 取消不吞错）、`markdown.py`、`docx.py`、`pdf.py`（离线 Chromium 打印）、`knowledge_base.py`（Obsidian/Notion ZIP）、`mermaid_render.py`（分块离线 Chromium 渲染）、`report.py`、`review_server.py`、`templates/inspection_report.html`。 |
 | **多入口适配壳** | `src/video_scribe/cli.py`、`src/video_scribe/web/`、`src/video_scribe/mcp/` | **CLI**（Typer）、**Web Studio v3**（`server.py` + `launcher.py` + `settings_store.py` + `templates/studio.html`）、**MCP Server**（零依赖 stdio JSON-RPC 2.0 + `installer.py`）。 |
 | **打包与基准** | `packaging/`、`scripts/`、`src/video_scribe/benchmark/` | PyInstaller 6 Windows 便携包 spec 与入口、Docker 镜像、合成录屏回归基准。 |
 
@@ -72,12 +73,13 @@
 | 12 | [12-phase11-evolution-contract.md](12-phase11-evolution-contract.md) | OCR Sidecar（RapidOCR/PaddleOCR/Surya/MinerU）与字幕融合 | 已实现 |
 | 13 | [13-phase12-mcp-docker-studio-contract.md](13-phase12-mcp-docker-studio-contract.md) | MCP Server、Docker 容器与 Web Studio v2/v2.5 便携启动器 | 已实现（`v0.3.x`） |
 | 14 | [14-phase13-studio-v3-export-mcp-contract.md](14-phase13-studio-v3-export-mcp-contract.md) | Web Studio v3、PDF/Obsidian/Notion 导出、MCP 一键接入与 C 盘保护 | 已实现（`v0.4.0`） |
+| 15 | [15-phase14-m1-contracts-and-cancellation.md](15-phase14-m1-contracts-and-cancellation.md) | Phase 14 · M1：22 预设 SSOT、声明式导出注册表、全链路协作式取消与进程树回收 | 已实现（Phase 14 M1） |
 
 ---
 
 ## 5. Phase 14 可维护性优化路线（已确认）
 
-- **Stage 1 · Quick Wins**：`studio.env` 跨入口统一发现 + CI/PyInstaller/内联 JS 三重静态护栏 + 照片 WebP q=92 / 批量 SQLite / Mermaid 分块 / 动态 PDF 超时 + 本系统总图。
-- **Stage 2 · M1**：统一 `presets.py` SSOT + `ExporterSpec` 注册表 + 协作式 `CancelToken`（立即终止子进程 + 在途单次 VLM 请求优雅落盘缓存）。
-- **Stage 2 · M2**：拆分 `web/server.py`（4,683L）与 `pipeline.py`（2,450L）+ 核心包 `mypy` 进 CI。
-- **Stage 2 · M3**：SQLite `PRAGMA user_version` 迁移框架 + VLM 缓存指纹（兼容旧无指纹缓存）+ Web Studio 轻/重双车道队列。
+- **Stage 1 · Quick Wins**（已完成）：`studio.env` 跨入口统一发现 + CI/PyInstaller/内联 JS 三重静态护栏 + 照片 WebP q=92 / 批量 SQLite / Mermaid 分块 / 动态 PDF 超时 + 本系统总图。
+- **Stage 2 · M1**（已完成）：统一 `presets.py` SSOT + `ExporterSpec` 注册表 + 协作式 `CancelToken`（进程树即时终止 + 在途单次 VLM 请求优雅落盘缓存 + `StudioJobManager` 代际隔离）。
+- **Stage 2 · M2**（待启动）：拆分 `web/server.py`（~4,900L）与 `pipeline.py`（~2,560L）+ 核心包 `mypy` 进 CI。
+- **Stage 2 · M3**（待启动）：SQLite `PRAGMA user_version` 迁移框架 + VLM 缓存指纹（兼容旧无指纹缓存）+ Web Studio 轻/重双车道队列。

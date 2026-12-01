@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 
+from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
 from video_scribe.config import RecognitionConfig
 from video_scribe.recognition.base import RecognizerBackend
 from video_scribe.recognition.prompts import build_anchor_context
@@ -69,12 +71,15 @@ class BatchRecognizer:
         *,
         detected_mode: MotionMode = MotionMode.AUTO,
         progress: Callable[[str], None] | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> None:
         self.backend = backend
         self.store = store
         self.config = config
         self.detected_mode = detected_mode
         self._progress = progress or (lambda _message: None)
+        self.cancel_token = cancel_token
+        self._backend_closed = False
 
     def batch_size(self) -> int:
         if self.detected_mode == MotionMode.PAGE_FLIP:
@@ -106,6 +111,9 @@ class BatchRecognizer:
 
     async def _close_backend(self) -> None:
         """Best-effort async teardown so pooled sockets never outlive ``asyncio.run``."""
+        if self._backend_closed:
+            return
+        self._backend_closed = True
         close = getattr(self.backend, "aclose", None)
         if close is None:
             return
@@ -113,6 +121,49 @@ class BatchRecognizer:
             await close()
         except Exception as exc:  # pragma: no cover - teardown must never mask results
             self._progress(f"Backend close failed ({exc.__class__.__name__}): {exc}")
+
+    async def _await_sequential_batch(
+        self,
+        plan: BatchPlan,
+        anchor: str | None,
+        cancel_ev: asyncio.Event | None,
+    ) -> BatchRecognitionResult:
+        """Run one anchor-sequential batch while still honouring cancellation."""
+        batch_task = asyncio.create_task(
+            self.backend.recognize_batch(
+                plan.batch_id,
+                plan.batch_index,
+                plan.keyframes,
+                anchor,
+            )
+        )
+        token = self.cancel_token
+        if token is None or cancel_ev is None:
+            return await batch_task
+        cancel_task = asyncio.create_task(cancel_ev.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {batch_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if batch_task in done:
+                return batch_task.result()
+            grace = (
+                token.shutdown_grace_sec if token.shutdown_requested else token.grace_sec
+            )
+            done, _pending = await asyncio.wait({batch_task}, timeout=grace)
+            if batch_task in done and not batch_task.cancelled():
+                return batch_task.result()
+            batch_task.cancel()
+            await asyncio.gather(batch_task, return_exceptions=True)
+            await self._close_backend()
+            token.raise_if_cancelled()
+            raise token._error()
+        finally:
+            if not cancel_task.done():
+                cancel_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cancel_task
 
     async def run_async(self, keyframes: Sequence[KeyframeRecord]) -> list[BatchRecognitionResult]:
         plans = self.plan(keyframes)
@@ -125,34 +176,59 @@ class BatchRecognizer:
                 f"Batch plan changed: dropped {superseded} superseded cached batch(es)"
             )
 
+        if self.cancel_token is not None and self.cancel_token.is_cancelled:
+            await self._close_backend()
+            self.cancel_token.raise_if_cancelled()
+        raise_if_cancelled(self.cancel_token)
         spent = self._already_spent()
         self._guard_budget(spent, self.config.max_cost_usd)
         results: dict[int, BatchRecognitionResult] = {}
 
         if self.config.use_sequential_anchor or self.config.concurrency == 1:
             previous: BatchRecognitionResult | None = None
-            for plan in plans:
-                cached = self._cached(plan)
-                if cached is not None:
-                    result = cached
-                    self._progress(f"{plan.batch_id}: cached ({len(result.blocks)} blocks)")
-                else:
-                    anchor = build_anchor_context(previous) if previous is not None else None
-                    result = await self.backend.recognize_batch(
-                        plan.batch_id,
-                        plan.batch_index,
-                        plan.keyframes,
-                        anchor,
-                    )
-                    spent = round(spent + result.cost_usd, 6)
-                    self.store.save_batch(result)
-                    self._progress(
-                        f"{plan.batch_id}: recognized {len(plan.keyframes)} frames "
-                        f"({len(result.blocks)} blocks)"
-                    )
-                    self._guard_budget(spent, self.config.max_cost_usd)
-                results[plan.batch_index] = result
-                previous = result
+            with (
+                self.cancel_token.async_waiter()
+                if self.cancel_token is not None
+                else nullcontext()
+            ) as cancel_ev:
+                for plan in plans:
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        await self._close_backend()
+                        self.cancel_token.raise_if_cancelled()
+                    cached = self._cached(plan)
+                    if cached is not None:
+                        result = cached
+                        self._progress(
+                            f"{plan.batch_id}: cached ({len(result.blocks)} blocks)"
+                        )
+                    else:
+                        anchor = (
+                            build_anchor_context(previous)
+                            if previous is not None
+                            else None
+                        )
+                        result = await self._await_sequential_batch(
+                            plan, anchor, cancel_ev
+                        )
+                        spent = round(spent + result.cost_usd, 6)
+                        self.store.save_batch(result)
+                        self._progress(
+                            f"{plan.batch_id}: recognized {len(plan.keyframes)} frames "
+                            f"({len(result.blocks)} blocks)"
+                        )
+                        if (
+                            self.cancel_token is not None
+                            and self.cancel_token.is_cancelled
+                        ):
+                            await self._close_backend()
+                            self.cancel_token.raise_if_cancelled()
+                        self._guard_budget(spent, self.config.max_cost_usd)
+                    results[plan.batch_index] = result
+                    previous = result
+            if self.cancel_token is not None and self.cancel_token.is_cancelled:
+                await self._close_backend()
+                self.cancel_token.raise_if_cancelled()
+            raise_if_cancelled(self.cancel_token)
             return [results[index] for index in sorted(results)]
 
         pending: list[BatchPlan] = []
@@ -164,15 +240,24 @@ class BatchRecognizer:
             else:
                 pending.append(plan)
 
+        if not pending:
+            self._guard_budget(spent, self.config.max_cost_usd)
+            return [results[index] for index in sorted(results)]
+
         semaphore = asyncio.Semaphore(self.config.concurrency)
         budget_lock = asyncio.Lock()
         spent_total = spent
         failures: list[Exception] = []
+        in_flight: set[asyncio.Task[None]] = set()
 
         async def _worker(plan: BatchPlan) -> None:
             nonlocal spent_total
             async with semaphore:
+                task = asyncio.current_task()
+                if task is not None:
+                    in_flight.add(task)
                 try:
+                    raise_if_cancelled(self.cancel_token)
                     async with budget_lock:
                         self._guard_budget(spent_total, self.config.max_cost_usd)
                     result = await self.backend.recognize_batch(
@@ -189,16 +274,73 @@ class BatchRecognizer:
                         f"{plan.batch_id}: recognized {len(plan.keyframes)} frames "
                         f"({len(result.blocks)} blocks)"
                     )
+                except JobCancelledError as exc:
+                    failures.append(exc)
+                    raise
                 except Exception as exc:
                     failures.append(exc)
+                finally:
+                    if task is not None:
+                        in_flight.discard(task)
 
-        if pending:
-            await asyncio.gather(*(_worker(plan) for plan in pending))
+        tasks = [asyncio.create_task(_worker(plan)) for plan in pending]
+        cancelled = False
+        if self.cancel_token is None:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            with self.cancel_token.async_waiter() as cancel_ev:
+                cancel_wait = asyncio.create_task(cancel_ev.wait())
+                try:
+                    all_done = asyncio.gather(*tasks, return_exceptions=True)
+                    done, _pending = await asyncio.wait(
+                        {cancel_wait, all_done},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_wait in done and cancel_ev.is_set():
+                        await self._stop_in_flight(tasks, in_flight)
+                        cancelled = True
+                    else:
+                        await all_done
+                finally:
+                    cancel_wait.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await cancel_wait
+
+        if cancelled:
+            await self._close_backend()
+            self.cancel_token.raise_if_cancelled()
+        cancel_exc = next(
+            (exc for exc in failures if isinstance(exc, JobCancelledError)), None
+        )
+        if cancel_exc is not None:
+            await self._close_backend()
+            raise cancel_exc
         if failures:
             first = failures[0]
             raise first
         self._guard_budget(spent_total, self.config.max_cost_usd)
         return [results[index] for index in sorted(results)]
+
+    async def _stop_in_flight(
+        self,
+        tasks: Sequence[asyncio.Task[None]],
+        in_flight: set[asyncio.Task[None]],
+    ) -> None:
+        """Cancel queued work, then give already-dispatched batches a short grace."""
+        for task in tasks:
+            if not task.done() and task not in in_flight:
+                task.cancel()
+        if in_flight:
+            token = self.cancel_token
+            grace = (
+                token.shutdown_grace_sec
+                if token is not None and token.shutdown_requested
+                else (token.grace_sec if token is not None else 5.0)
+            )
+            _done, still_running = await asyncio.wait(set(in_flight), timeout=grace)
+            for task in still_running:
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def run(self, keyframes: Sequence[KeyframeRecord]) -> list[BatchRecognitionResult]:
         """Synchronous wrapper used by the pipeline and CLI.

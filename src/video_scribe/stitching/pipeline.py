@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from video_scribe.cancellation import JobCancelledError
 from video_scribe.config import StitchingConfig
 from video_scribe.schemas.document_ir import (
     BatchRecognitionResult,
@@ -157,6 +158,8 @@ class DocumentStitcher:
                 right_head = [b.model_copy(deep=True) for b in right_blocks[:3]]
                 try:
                     stitched_seam, arbiter_detail = self.arbiter_fn(left_tail, right_head)
+                except JobCancelledError:
+                    raise
                 except Exception as exc:
                     warnings.append(
                         f"LLM arbiter failed at {left_batch_id} -> {right_batch.batch_id} "

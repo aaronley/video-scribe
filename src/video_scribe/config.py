@@ -15,83 +15,28 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from video_scribe.presets import (
+    PRESETS_BY_ID,
+    PROVIDER_NAMES,
+    PROVIDER_OR_PRESET_NAMES,
+    PROVIDER_PRESETS,
+    STUDIO_PRESETS,
+    PresetResolution,
+    ProviderName,
+    resolve_provider_or_preset,
+)
 from video_scribe.schemas.export import ExportOptions
 
-ProviderName = Literal[
-    "openai_compatible", "ollama", "lmstudio", "vllm", "llama_cpp", "sidecar"
+__all__ = [
+    "PRESETS_BY_ID",
+    "PROVIDER_NAMES",
+    "PROVIDER_OR_PRESET_NAMES",
+    "PROVIDER_PRESETS",
+    "STUDIO_PRESETS",
+    "PresetResolution",
+    "ProviderName",
+    "resolve_provider_or_preset",
 ]
-
-PROVIDER_NAMES: tuple[str, ...] = (
-    "openai_compatible",
-    "ollama",
-    "lmstudio",
-    "vllm",
-    "llama_cpp",
-    "sidecar",
-)
-
-PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
-    "openai_compatible": {
-        "base_url": "https://api.openai.com/v1",
-        "model": "gpt-4o-mini",
-        "batch_size_scroll": 4,
-        "batch_size_page": 6,
-        "concurrency": 4,
-        "use_sequential_anchor": False,
-        "request_timeout_sec": 120.0,
-        "image_detail": "high",
-    },
-    "ollama": {
-        "base_url": "http://127.0.0.1:11434/v1",
-        "model": "qwen2.5vl:7b",
-        "batch_size_scroll": 1,
-        "batch_size_page": 2,
-        "concurrency": 1,
-        "use_sequential_anchor": True,
-        "request_timeout_sec": 300.0,
-        "image_detail": "auto",
-    },
-    "lmstudio": {
-        "base_url": "http://127.0.0.1:1234/v1",
-        "model": "qwen2.5-vl-7b-instruct",
-        "batch_size_scroll": 1,
-        "batch_size_page": 2,
-        "concurrency": 1,
-        "use_sequential_anchor": True,
-        "request_timeout_sec": 300.0,
-        "image_detail": "auto",
-    },
-    "vllm": {
-        "base_url": "http://127.0.0.1:8000/v1",
-        "model": "Qwen/Qwen2.5-VL-7B-Instruct",
-        "batch_size_scroll": 2,
-        "batch_size_page": 2,
-        "concurrency": 2,
-        "use_sequential_anchor": False,
-        "request_timeout_sec": 300.0,
-        "image_detail": "auto",
-    },
-    "llama_cpp": {
-        "base_url": "http://127.0.0.1:8080/v1",
-        "model": "local-vlm",
-        "batch_size_scroll": 1,
-        "batch_size_page": 2,
-        "concurrency": 1,
-        "use_sequential_anchor": True,
-        "request_timeout_sec": 300.0,
-        "image_detail": "omit",
-    },
-    "sidecar": {
-        "base_url": "http://127.0.0.1:8100",
-        "model": "sidecar-ocr",
-        "batch_size_scroll": 1,
-        "batch_size_page": 2,
-        "concurrency": 1,
-        "use_sequential_anchor": True,
-        "request_timeout_sec": 300.0,
-        "image_detail": "omit",
-    },
-}
 
 
 def _normalize_provider(value: Any) -> str:
@@ -371,6 +316,33 @@ class RecognitionConfig(BaseModel):
     image_detail: Literal["high", "low", "auto", "omit"] = "high"
     photo_enhance: Literal["auto", "on", "off"] = "auto"
 
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_provider_alias(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        raw = data.get("provider")
+        if not isinstance(raw, str):
+            return data
+        resolved = resolve_provider_or_preset(raw)
+        updated = dict(data)
+        updated["provider"] = resolved.provider
+        if (
+            resolved.preset_id is not None
+            and resolved.preset_id not in PROVIDER_PRESETS
+        ):
+            existing_base = updated.get("base_url")
+            if resolved.base_url and not (
+                isinstance(existing_base, str) and existing_base.strip()
+            ):
+                updated["base_url"] = resolved.base_url
+            existing_model = updated.get("model")
+            if resolved.model and not (
+                isinstance(existing_model, str) and existing_model.strip()
+            ):
+                updated["model"] = resolved.model
+        return updated
+
     @field_validator("provider", mode="before")
     @classmethod
     def _provider_values(cls, value: Any) -> str:
@@ -545,17 +517,38 @@ def load_config(
         or default_rec.get("provider")
         or "openai_compatible"
     )
-    final_provider = _normalize_provider(candidate_provider)
+    resolved = resolve_provider_or_preset(candidate_provider)
+    final_provider = resolved.provider
 
     recognition: dict[str, Any] = dict(default_rec)
     if final_provider != "openai_compatible":
         recognition.update(PROVIDER_PRESETS[final_provider])
+    if resolved.preset_id is not None and resolved.preset_id not in PROVIDER_PRESETS:
+        if resolved.base_url:
+            recognition["base_url"] = resolved.base_url
+        if resolved.model:
+            recognition["model"] = resolved.model
 
     # Apply Studio defaults only when the effective provider still matches the
-    # provider Studio saved. This prevents a cloud preset's base_url/model/key
-    # from leaking onto e.g. `--provider ollama`.
+    # provider Studio saved, and only when no higher-precedence source explicitly
+    # switched to a different cloud preset. This prevents a cloud preset's
+    # base_url/model/key from leaking onto e.g. `--provider ollama`.
     studio_provider = str(studio_rec.get("provider") or "openai_compatible")
-    if studio_rec and studio_provider == final_provider:
+    studio_base = str(studio_rec.get("base_url") or "").strip().rstrip("/").lower()
+    resolved_base = (resolved.base_url or "").strip().rstrip("/").lower()
+    explicit_provider_raw = (
+        cli_rec.get("provider") or env.vlm_provider or user_rec.get("provider")
+    )
+    allow_studio = (
+        bool(studio_rec)
+        and studio_provider == final_provider
+        and (
+            explicit_provider_raw is None
+            or resolved.preset_id is None
+            or (bool(studio_base) and studio_base == resolved_base)
+        )
+    )
+    if allow_studio:
         recognition.update(
             {key: value for key, value in studio_rec.items() if key != "api_key"}
         )
@@ -568,38 +561,41 @@ def load_config(
     # Inherit Studio's API key for the same cloud-compatible endpoint only, and
     # only when no higher-precedence source supplied a key of its own.
     studio_api_key = str(studio_rec.get("api_key") or "").strip()
+    explicit_keys = [
+        str(value).strip()
+        for value in (
+            cli_rec.get("api_key"),
+            env_rec.get("api_key"),
+            user_rec.get("api_key"),
+        )
+        if isinstance(value, str) and value.strip()
+    ]
     if (
         studio_api_key
+        and not explicit_keys
         and final_provider == "openai_compatible"
         and studio_provider == "openai_compatible"
     ):
-        explicit_keys = [
-            str(value).strip()
-            for value in (
-                cli_rec.get("api_key"),
-                env_rec.get("api_key"),
-                user_rec.get("api_key"),
-            )
-            if isinstance(value, str) and value.strip()
-        ]
-        studio_base = str(studio_rec.get("base_url") or "").strip()
-        endpoint_overrides = [
-            str(value).strip()
-            for value in (
-                cli_rec.get("base_url"),
-                env_rec.get("base_url"),
-                user_rec.get("base_url"),
-            )
-            if isinstance(value, str) and value.strip()
-        ]
+        effective_base = (
+            str(recognition.get("base_url") or "").strip().rstrip("/").lower()
+        )
         if studio_base:
-            changed_endpoint = any(
-                item.rstrip("/").lower() != studio_base.rstrip("/").lower()
-                for item in endpoint_overrides
-            )
+            inherit_key = effective_base == studio_base
         else:
-            changed_endpoint = bool(endpoint_overrides)
-        if not explicit_keys and not changed_endpoint:
+            endpoint_overrides = [
+                str(value).strip()
+                for value in (
+                    cli_rec.get("base_url"),
+                    env_rec.get("base_url"),
+                    user_rec.get("base_url"),
+                )
+                if isinstance(value, str) and value.strip()
+            ]
+            switched_cloud_alias = (
+                explicit_provider_raw is not None and resolved.preset_id is not None
+            )
+            inherit_key = not endpoint_overrides and not switched_cloud_alias
+        if inherit_key:
             recognition["api_key"] = studio_api_key
 
     data: dict[str, Any] = {
