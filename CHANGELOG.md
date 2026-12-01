@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
+Reliability, maintainability, security, and 10x-scale hardening release (Phase 14 & Phase 14.5) with zero breaking changes to existing `state.db` jobs, CLI flags, Web Studio v3 APIs, or MCP tools.
+
+### Added
+
+- **Unified 22-Preset SSOT & Cross-Entry `studio.env` Discovery**:
+  - Consolidated all 22 cloud/local/sidecar presets into `video_scribe.presets`, making presets such as `qwen`, `zhipu`, `opencode_zen`, `opencode_go`, etc. available consistently across CLI, MCP, and Web Studio.
+  - Extended `load_config()` and `video-scribe mcp` with automatic discovery of Web Studio's `studio_settings.json` and secret-isolated `studio.env` (`CLI > explicit env > .env > YAML > Studio config > defaults`), so configuring an API key once in Web Studio immediately powers CLI and MCP without embedding keys in client configs.
+- **Declarative Exporter Registry (`video_scribe.export.registry`)**:
+  - Centralized format ordering, Mermaid PNG requirements, artifact allowlists, MIME types, and availability checks across exporters and Web Studio downloads.
+- **End-to-End Cooperative Cancellation (`video_scribe.cancellation`)**:
+  - Added `CancelToken`, `JobCancelledError`, and `run_cancellable_subprocess` with full process-tree termination (`taskkill /F /T` on Windows / `killpg` on POSIX), graceful in-flight VLM batch checkpointing, generation-guarded `StudioJobManager` unwind, and immediate UI disable/status feedback on Pause and Cancel Scan.
+- **SQLite Schema Migration Framework & Re-Entrant Connection Reuse (`video_scribe.state.store`)**:
+  - Added forward-only atomic `PRAGMA user_version` (v2) migrations with `schema_migrations` audit table, thread-isolated re-entrant `JobStore.session()` connection reuse with savepoints and deferred `post_commit` JSON mirror writes, and Windows handle-safe cleanup.
+- **8-Dimension VLM Batch & Collection Cache Fingerprinting**:
+  - Added deterministic, secret-free `cache_fingerprint` validation across `BatchRecognitionResult`, `BatchRecognizer`, `pipeline_scan_extract`, and `batch.py` (`batch_extract`), automatically invalidating stale caches when switching model/provider/enhance/prompt/anchor settings without double-counting budget, while remaining 100% backward-compatible with legacy unfingerprinted caches.
+- **Web Studio Dual-Lane Queue & Container-Aware Capabilities**:
+  - Split `StudioJobManager` into non-head-of-line-blocking **light** (`scan` / `revise`) and **heavy** (`extract` / `batch_collection`) lanes with strict per-`job_id` mutual exclusion; added `lane` badges in Web Studio UI and `capabilities.can_open_folder` / `dual_lane_queue` / `cooperative_cancel` (auto-hiding local folder buttons in Docker/headless environments).
+- **10x-Scale Export & Large-Report Performance Guardrails**:
+  - Defaulted photo ingestion to high-quality WebP (`q=92`) with batched SQLite `upsert_keyframes()`, chunked offline Chromium Mermaid rendering (16 diagrams/chunk, non-C temp dir), dynamic PDF print timeouts, auto-degrade protection for `embed_keyframes=True` above 200 frames (`EMBED_KEYFRAMES_AUTO_DEGRADE_THRESHOLD = 200`), and progressive 200-item block/film rendering in `inspection_report.html` with full-dataset filtering and `ensureBlockVisible` / `ensureFrameVisible` jump expansion.
+
+### Changed
+
+- **Modular Refactoring & Core Static Typing CI**:
+  - Decomposed `web/server.py` (`< 400L`) and `pipeline.py` (`≤ 900L`) into focused modules (`web/http_security.py`, `web/job_{models,store_views,execution,manager}.py`, `web/routes_{config,storage_mcp,jobs}.py`, `pipeline_{common,import_export,revision,scan_extract}.py`), extracted `batch_merge.py` (`batch.py ≤ 900L`) and `cli_helpers.py` with 100% re-export compatibility, added `docs/architecture/00-current-system-map.md`, and enforced core-package `mypy` + `ruff check src tests packaging` + inline HTML JS syntax/i18n checks in CI.
+
+### Fixed
+
+- **Security (`http_security`)**: Enforced strict symlink boundary containment for allowlisted static subdirectories and files in `resolve_allowlisted_static_path`.
+- **Windows Concurrent SQLite WAL Initialization (`state/store.py`)**: Added per-path module-level initialization serialization, idempotent WAL detection with bounded exponential+jitter backoff retry (and `BEGIN IMMEDIATE` retry), and guaranteed connection close on any PRAGMA failure.
+- **Windows 8.3 Short-Path TOCTOU Race (`web/job_models.py`)**: Fixed concurrent `work_dir` creation causing `RUNNER~1` vs long-path `is_relative_to()` mismatches in `resolve_job_dirs()` via two-pass containment re-resolution without weakening symlink/traversal confinement.
+- **Web Studio & Inspection Report Edge Cases**: Fixed `cancelPending` reset across non-throwing 4xx/5xx `api()` responses, 404/job switches/discard/awaiting_pick transitions, stale `textarea` blur protection for unmounted blocks, `.is-active` restoration on block re-mount, and `video_scribe.cli` console monkeypatch forwarding in `cli_helpers.py`.
+
 ## [0.4.0] - 2026-11-29
 
 Major usability, export, and ecosystem release introducing the zero-tutorial Web Studio v3 (co-designed with Opus 5.5 High), user-controlled storage with C-drive protection, scan-first visual frame picker & ROI cropper, offline PDF / Obsidian / Notion exporters, and one-click MCP client installation.

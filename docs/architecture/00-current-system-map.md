@@ -1,6 +1,6 @@
 # 00 · Current System Map（Video-Scribe 当前架构全景与新会话首读导航）
 
-> **当前基线**：`v0.4.0` + Phase 14 可维护性收敛全部完成（Stage 1 + Stage 2 M1/M2/M3）  
+> **当前基线**：`v0.4.1`（Phase 14 Stage 1/M1/M2/M3 + Phase 14.5 CI 双根因根治与 P2 清尾全部完成）  
 > **受众**：新接入的开发者与全新 AI Agent 会话（开始任何任务前，先读本页 + `AGENTS.md`，再按需精读对应历史 Phase 契约）  
 > **审计与重构基线**：[docs/governance/03-maintainability-audit-v0.4.0.md](../governance/03-maintainability-audit-v0.4.0.md)
 
@@ -38,9 +38,9 @@
 | **流式采集与图像增强** | `src/video_scribe/ingest/` | `probe.py`、`stream.py`（FFmpeg 管道）、`roi.py`、`motion.py`、`extractor.py`、`images.py`（照片/HEIC 序列，默认 WebP q=92 + 批量 SQLite 提交）、`dewarp.py`、`enhance.py`、`subtitles.py`。 |
 | **识别后端** | `src/video_scribe/recognition/` | `base.py`、`batcher.py`（异步并发 + 防双计预算守卫 + 8 维确定性 `cache_fingerprint` 校验，兼容旧无指纹缓存）、`openai_vlm.py`、`sidecar.py`（RapidOCR / PaddleOCR / Surya / MinerU）、`prompts.py`。 |
 | **拼接与跨页愈合** | `src/video_scribe/stitching/` | `dedup.py`、`merger.py`、`arbiter.py`、`heading.py`、`table_heal.py`、`latex_heal.py`、`reading_order.py`、`cross_doc.py`。 |
-| **主控编排与批量** | `src/video_scribe/pipeline.py`、`src/video_scribe/pipeline_{common,import_export,revision,scan_extract}.py`、`src/video_scribe/batch.py`、`src/video_scribe/revision.py` | `VideoScribePipeline` 薄外观层（`≤ 900L`）+ 阶段协调子模块（扫描/识别/缝合、导入导出、审校回修），多课程混合批处理与局部级联重算。 |
-| **多格式导出与审校** | `src/video_scribe/export/`（含 `registry.py`、`review_server.py`） | `__init__.py`（注册表编排 + 单格式错误隔离 + 取消不吞错）、`markdown.py`、`docx.py`、`pdf.py`（离线 Chromium 打印）、`knowledge_base.py`（Obsidian/Notion ZIP）、`mermaid_render.py`（分块离线 Chromium 渲染）、`report.py`、`review_server.py`（复用 `web/http_security.py`）、`templates/inspection_report.html`。 |
-| **多入口适配壳** | `src/video_scribe/cli.py`、`src/video_scribe/web/`、`src/video_scribe/mcp/` | **CLI**（Typer）、**Web Studio v3**（`http_security.py` + `job_{models,store_views,execution,manager}.py` + `routes_{config,storage_mcp,jobs}.py` + 薄组装层 `server.py < 400L` + `launcher.py` + `settings_store.py` + `templates/studio.html`）、**MCP Server**（零依赖 stdio JSON-RPC 2.0 + `installer.py`）。 |
+| **主控编排与批量** | `src/video_scribe/pipeline.py`、`src/video_scribe/pipeline_{common,import_export,revision,scan_extract}.py`、`src/video_scribe/batch.py`、`src/video_scribe/batch_merge.py`、`src/video_scribe/revision.py` | `VideoScribePipeline` 薄外观层（`≤ 900L`）+ 阶段协调子模块、`batch.py`（`≤ 900L`，纳入 8 维 VLM 缓存指纹）+ `batch_merge.py` 跨文档合并/发现拆分、局部级联重算。 |
+| **多格式导出与审校** | `src/video_scribe/export/`（含 `registry.py`、`review_server.py`） | `__init__.py`（注册表编排 + 单格式错误隔离 + 取消不吞错）、`markdown.py`、`docx.py`、`pdf.py`（离线 Chromium 打印）、`knowledge_base.py`（Obsidian/Notion ZIP）、`mermaid_render.py`（分块离线 Chromium 渲染）、`report.py`（`>200` 帧自动降级侧车）、`review_server.py`（复用 `web/http_security.py`）、`templates/inspection_report.html`（200 项渐进分段渲染）。 |
+| **多入口适配壳** | `src/video_scribe/cli.py`、`src/video_scribe/cli_helpers.py`、`src/video_scribe/web/`、`src/video_scribe/mcp/` | **CLI**（Typer + `cli_helpers.py` 无状态辅助与显式异常分类）、**Web Studio v3**（`http_security.py` + `job_{models,store_views,execution,manager}.py` + `routes_{config,storage_mcp,jobs}.py` + 薄组装层 `server.py < 400L` + `launcher.py` + `settings_store.py` + `templates/studio.html` 双车道/取消反馈/容器目录感知）、**MCP Server**（零依赖 stdio JSON-RPC 2.0 + `installer.py`）。 |
 | **质量门禁与打包基准** | `.github/workflows/ci.yml`、`packaging/`、`scripts/`、`src/video_scribe/benchmark/` | `ruff check src tests packaging` + 核心包 `mypy`（`win32`/`linux` × `3.11`/`3.12` 零错误）+ PyInstaller 6 Windows 便携包 spec 与入口、Docker 镜像、合成录屏回归基准。 |
 
 ---
@@ -76,12 +76,14 @@
 | 15 | [15-phase14-m1-contracts-and-cancellation.md](15-phase14-m1-contracts-and-cancellation.md) | Phase 14 · M1：22 预设 SSOT、声明式导出注册表、全链路协作式取消与进程树回收 | 已实现（Phase 14 M1） |
 | 16 | [16-phase14-m2-modularization-and-typing.md](16-phase14-m2-modularization-and-typing.md) | Phase 14 · M2：模块化拆分 `web/server.py` 与 `pipeline.py`、共享 `web/http_security.py` 与核心包 `mypy` CI | 已实现（Phase 14 M2） |
 | 17 | [17-phase14-m3-sqlite-migration-and-dual-lane.md](17-phase14-m3-sqlite-migration-and-dual-lane.md) | Phase 14 · M3：SQLite `PRAGMA user_version` 迁移与 `session()` 复用、VLM 缓存指纹、Web Studio 轻/重双车道队列与同 `job_id` 互斥 | 已实现（Phase 14 M3） |
+| 18 | [18-phase14-5-ci-hardening-and-cleanup.md](18-phase14-5-ci-hardening-and-cleanup.md) | Phase 14.5：Windows CI 双并发根因根治（路径级 WAL 锁 + 8.3 短路径两遍校验）、`batch.py` 指纹与拆分、离线报告 P2-3 大文档保护、Web Studio 双车道/取消/容器感知与 `v0.4.1` 收口 | 已实现（`v0.4.1`） |
 
 ---
 
-## 5. Phase 14 可维护性优化路线（已全部落地）
+## 5. Phase 14 / 14.5 可维护性优化路线（已全部落地）
 
 - **Stage 1 · Quick Wins**（已完成）：`studio.env` 跨入口统一发现 + CI/PyInstaller/内联 JS 三重静态护栏 + 照片 WebP q=92 / 批量 SQLite / Mermaid 分块 / 动态 PDF 超时 + 本系统总图。
 - **Stage 2 · M1**（已完成）：统一 `presets.py` SSOT + `ExporterSpec` 注册表 + 协作式 `CancelToken`（进程树即时终止 + 在途单次 VLM 请求优雅落盘缓存 + `StudioJobManager` 代际隔离）。
 - **Stage 2 · M2**（已完成）：提取共用 `web/http_security.py` + `web/__init__.py` 惰性导出断环 + 模块化拆分 `web/server.py`（`< 400L`）与 `pipeline.py`（`841L`）+ 核心包 `mypy`（`win32`/`linux` × `3.11`/`3.12`）进 CI。
 - **Stage 2 · M3**（已完成）：SQLite `PRAGMA user_version` v2 迁移框架与线程隔离 `session()` 连接复用 + 8 维确定性 VLM 缓存指纹（兼容旧无指纹缓存、防陈旧 `merged_document` 复用、预算不双计）+ Web Studio 轻/重双车道非 HOL 队列与同 `job_id` 互斥。
+- **Phase 14.5 · `v0.4.1`**（已完成）：Windows CI 并发 WAL 锁与 8.3 短路径 TOCTOU 根治 + `batch.py` 接入 VLM 缓存指纹并拆出 `batch_merge.py` + `cli_helpers.py` 抽离 + 离线报告 `>200` 帧降级保护与大文档 200 项渐进渲染 + Web Studio 双车道/取消反馈/容器目录隐藏。

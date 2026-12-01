@@ -57,6 +57,8 @@ a = Analysis(
         "video_scribe.pipeline_import_export",
         "video_scribe.pipeline_revision",
         "video_scribe.pipeline_scan_extract",
+        "video_scribe.batch_merge",
+        "video_scribe.cli_helpers",
     ],
     hookspath=[],
     hooksconfig={},

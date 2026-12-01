@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：Phase 12（内置零依赖 MCP Server `video-scribe mcp`、开箱即用 Docker 全栈镜像、Web Studio v2 批量合集与审阅回修闭环、CI/Release Node 24 动作升级）已全部推进落地。
+> 最近更新：`v0.4.1`（Phase 13 零教程 Web Studio v3 / PDF·Obsidian·Notion 导出 / MCP 一键安装 + Phase 14/14.5 架构收敛、协作取消、SQLite 迁移、VLM 缓存指纹、双车道队列、大报告渐进渲染与 Windows CI 并发加固）已全部落地。
 
 ---
 
@@ -29,12 +29,14 @@
 - **Phase 10（已完成）**：多视频 / 多照片集合集批量处理与字幕/ASR 脚注对齐（[11-batch-collection-contract.md](architecture/11-batch-collection-contract.md)）— 新增 `video-scribe batch-extract <dir>` 混合目录自然排序发现（防递归自摄入、位置无关 `child_job_id` 抗插章重排）、`batch_manifest.json` 队列原子断点续传（零重复 VLM/FFmpeg/ASR 调用、`--continue-on-error` 单项容错）、无冲突跨来源合并（`s001_` 命名空间、图资产防覆写重映射、跨章脚注偏移、Markdown/Word 统一无重复目录、`collection_provenance.json` 全局溯源与统一离线抽检报告）、以及 `.srt`/`.vtt`/Whisper JSON 字幕解析与可选 OpenAI-Compatible 音轨 ASR 缓存对齐为讲师补充脚注。
 - **Phase 11（已完成）**：零命令行轻量 Web Studio、HEIC 与 4K 批量抓帧、纯离线 Sidecar 适配器（[12-phase11-evolution-contract.md](architecture/12-phase11-evolution-contract.md)）— 新增零外部依赖回环 Web UI（`video-scribe ui`，支持拖拽流式上传/本地路径选择、实时进度日志、Markdown 预览、请求头令牌下载与直达离线抽检报告）、完善 `video-scribe[heic]` 可选懒加载与 O(1) 内存分块 FFmpeg `select` 批量抓帧加速（全异常安全逐帧回退）、以及独立进程离线 OCR/版面 Sidecar 适配器（`--provider sidecar`、`config/local_sidecar.yaml`，原生 IR / MinerU / PaddleOCR-VL 三格式归一化与 `check-vlm` 探针）。
 - **Phase 12（已完成）**：MCP Server、Docker 全栈镜像、Web Studio v2 闭环与 CI 现代升级（[13-phase12-mcp-docker-studio-contract.md](architecture/13-phase12-mcp-docker-studio-contract.md)）— 新增零外部依赖内置 MCP Server（`video-scribe mcp`，JSON-RPC 2.0 双帧 stdio + 8 个核心工具 + `--allowed-root` 沙箱与 `stdout` 零污染）、开箱即用 `Dockerfile` / `docker-compose.yml`（预装 FFmpeg/Pandoc/Chromium/Noto CJK 字体与容器沙箱自动适配）、Web Studio v2（补齐 `batch_collection` 批量合集提交、`inspection_report.html` 内存注入实时写回 `review.json` 与一键 `plan_only`/`apply_patch`/`vlm` 回修闭环）、以及 GitHub Actions CI/Release 升级至原生 Node 24 精确版本标签。
+- **Phase 13（已完成 · `v0.4.0`）**：零教程 Web Studio v3、C 盘保护与生态导出（[14-phase13-studio-v3-export-mcp-contract.md](architecture/14-phase13-studio-v3-export-mcp-contract.md)）— 5 阶段小白工作流（扫描先选帧 + ROI 拖框裁切 + 15 秒视觉诊断）、离线 Chromium PDF / Obsidian ZIP / Notion ZIP 导出、`video-scribe mcp install` 四大 AI 客户端一键接入与 MCP Resources/Progress。
+- **Phase 14 & 14.5（已完成 · `v0.4.1`）**：长期可维护性收敛与 10x 规模稳定性加固（[15](architecture/15-phase14-m1-contracts-and-cancellation.md) / [16](architecture/16-phase14-m2-modularization-and-typing.md) / [17](architecture/17-phase14-m3-sqlite-migration-and-dual-lane.md) / [18](architecture/18-phase14-5-ci-hardening-and-cleanup.md)）— 22 预设单一真源与 `studio.env` 跨入口统一发现、声明式导出注册表、全链路协作取消与进程树即时回收、`web/server.py`·`pipeline.py`·`batch.py`·`cli.py` 模块化拆分与核心包四矩阵 `mypy` CI、SQLite `PRAGMA user_version` v2 原子迁移与路径级并发 WAL 加固、8 维确定性 VLM/合集缓存指纹、Web Studio 轻/重双车道队列与容器目录感知、以及离线报告 200 帧自动降级保护与大文档渐进渲染。
 
 ---
 
 ## 下一阶段排期（Planned Roadmap）
 
-> 原定 Phase 1–12 核心里程碑已全部完成，后续演进按社区真实使用反馈按需排期。
+> 原定 Phase 1–14.5 核心能力与可维护性里程碑已全部完成并收敛至 `v0.4.1`，后续 Phase 15 按真实使用反馈与社区需求排期（候选：EPUB/Anki/LaTeX 导出扩展、复杂科学文档低置信度块定向重识、讲师口播与正文深度结构化融合）。
 
 ---
 
