@@ -415,7 +415,11 @@ def test_launch_scripts_exist_and_have_expected_content(tmp_path: Path) -> None:
     assert "curl -LsSf https://astral.sh/uv/install.sh | sh" in cmd_text
 
     bash_exe = shutil.which("bash")
-    if bash_exe and "system32" not in bash_exe.lower():
+    if (
+        bash_exe
+        and "system32" not in bash_exe.lower()
+        and "windowsapps" not in bash_exe.lower()
+    ):
         proc = subprocess.run(
             [bash_exe, "-n", str(COMMAND_PATH)],
             capture_output=True,

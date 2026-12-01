@@ -468,6 +468,7 @@ def test_headless_browser_progressive_rendering(tmp_path: Path) -> None:
             "--no-sandbox",
             "--no-first-run",
             "--no-default-browser-check",
+            "--window-size=1440,900",
             f"--user-data-dir={profile_dir}",
             "--virtual-time-budget=9000",
             "--dump-dom",

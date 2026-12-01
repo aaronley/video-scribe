@@ -2218,6 +2218,7 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
   }
   function applyFilters() {
     flushPendingNotes();
+    if (BL.length > BLOCK_PAGE_SIZE) visibleBlockLimit = BLOCK_PAGE_SIZE;
     computeVisible();
     syncMountedBlocks();
     $("#docCount").textContent = visible.length === BL.length
@@ -2468,6 +2469,24 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
      navigates to them via ensureBlockVisible(). */
   function syncMountedBlocks() {
     flushPendingNotes();
+    if (BL.length <= BLOCK_PAGE_SIZE) {
+      const visSet = new Set(visible);
+      if (blockEls.size < BL.length) {
+        const frag = document.createDocumentFragment();
+        for (const b of BL) {
+          const el = blockEls.get(b.block_id) || mountBlock(b);
+          el.hidden = !visSet.has(b.block_id);
+          frag.append(el);
+        }
+        $("#blocks").replaceChildren(frag);
+      } else {
+        for (const b of BL) {
+          const el = blockEls.get(b.block_id);
+          if (el) el.hidden = !visSet.has(b.block_id);
+        }
+      }
+      return;
+    }
     const targets = visible.slice(0, visibleBlockLimit);
     const wanted = new Set(targets);
     for (const id of [...blockEls.keys()]) {
@@ -2479,7 +2498,9 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
     for (const id of targets) {
       const b = blockById.get(id);
       if (!b) continue;
-      frag.append(blockEls.get(id) || mountBlock(b));
+      const el = blockEls.get(id) || mountBlock(b);
+      el.hidden = false;
+      frag.append(el);
     }
     $("#blocks").replaceChildren(frag);
   }
@@ -3275,8 +3296,8 @@ dialog.lightbox::backdrop { background: rgba(12,10,8,.78); backdrop-filter: blur
       const moreWrap = $("#blocksMore");
       if (moreWrap) {
         const io = new IntersectionObserver((entries) => {
-          if (entries.some((en) => en.isIntersecting)) growBlockPage();
-        }, { root: $("#docScroll"), rootMargin: "320px 0px" });
+          if (!moreWrap.hidden && entries.some((en) => en.isIntersecting)) growBlockPage();
+        }, { root: null, rootMargin: "320px 0px" });
         io.observe(moreWrap);
       }
     }
