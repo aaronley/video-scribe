@@ -137,6 +137,7 @@ class BatchRecognitionResult(BaseModel):
     cost_usd: float = Field(default=0.0, ge=0.0)
     raw_response_excerpt: str = ""
     warnings: list[str] = Field(default_factory=list)
+    cache_fingerprint: str | None = None
 
     @model_validator(mode="after")
     def _validate_timestamps(self) -> BatchRecognitionResult:

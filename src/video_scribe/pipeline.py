@@ -714,8 +714,14 @@ class VideoScribePipeline:
             api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         return config.model_copy(update={"api_key": api_key, "base_url": base_url})
 
-    def _build_recognizer(self) -> RecognizerBackend:
+    def _build_recognizer(
+        self, *, photo_enhance: str | None = None
+    ) -> RecognizerBackend:
         effective = self._effective_recognition_config()
+        if photo_enhance is not None:
+            effective = effective.model_copy(
+                update={"photo_enhance": str(photo_enhance).strip().lower()}
+            )
         if not recognition_is_configured(effective):
             raise RecognitionNotConfiguredError(
                 "No VLM API key configured; set VIDEO_SCRIBE_VLM_API_KEY in the "

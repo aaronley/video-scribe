@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from http import HTTPStatus
@@ -45,16 +46,23 @@ from video_scribe.web.job_models import (
     MAX_JOB_LOGS,
     MAX_TOTAL_UPLOADS,
     JobBusyError,
+    JobLane,
     RevisionNotFoundError,
     StudioJobRecord,
     _collect_known_secrets,
     _declares_keyword,
-    _redact_text,
     _utc_now_iso,
     apply_recognition_overrides,
     choose_unique_upload_target,
+    classify_job_lane,
+    drain_queued_jobs_for_shutdown,
+    handle_worker_cancelled,
+    handle_worker_completed,
+    handle_worker_failed,
     parse_common_job_options,
     parse_export_formats_list,
+    pop_next_runnable_job_id,
+    remove_all_from_queue,
     resolve_job_dirs,
 )
 from video_scribe.web.job_store_views import (
@@ -62,7 +70,6 @@ from video_scribe.web.job_store_views import (
     build_job_detail_payload,
     build_job_frames_payload,
     check_source_payload,
-    collect_artifacts_and_preview,
     format_frame_label,
     merge_job_summaries,
     read_report_status_payload,
@@ -105,11 +112,14 @@ class StudioJobManager:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._jobs: dict[str, StudioJobRecord] = {}
-        self._queue: deque[str] = deque()
+        self._heavy_queue: deque[str] = deque()
+        self._queue = self._heavy_queue
+        self._light_queue: deque[str] = deque()
         self._active_tokens: dict[str, tuple[str, CancelToken]] = {}
-        self._stopping = False
-        self._stopped = False
-        self._worker: threading.Thread | None = None
+        self._running_job_ids: set[str] = set()
+        self._stopping = self._stopped = False
+        self._heavy_worker: threading.Thread | None = None
+        self._light_worker: threading.Thread | None = None
 
         self._upload_lock = threading.Lock()
         self._review_io_lock = threading.Lock()
@@ -130,14 +140,23 @@ class StudioJobManager:
 
     def active_job_ids(self) -> set[str]:
         with self._lock:
-            return {
+            active = {
                 jid
                 for jid, rec in self._jobs.items()
                 if rec.status in {"queued", "running", "scanning", "extracting"}
             }
+            return active | self._running_job_ids
 
     def has_active_jobs(self) -> bool:
         return bool(self.active_job_ids())
+
+    def _is_job_busy_locked(self, job_id: str) -> bool:
+        record = self._jobs.get(job_id)
+        return (
+            (record is not None and record.status in {"queued", "running"})
+            or job_id in self._active_tokens
+            or job_id in self._running_job_ids
+        )
 
     def _effective_recognition_config_for_check(
         self, overrides: dict[str, Any] | None = None
@@ -174,43 +193,57 @@ class StudioJobManager:
         with self._lock:
             return self._stopping or self._stopped
 
-    def _ensure_worker_locked(self) -> None:
-        if self._worker is None or not self._worker.is_alive():
-            self._worker = threading.Thread(
-                target=self._worker_loop, name="vs-studio-worker", daemon=True
+    @property
+    def _worker(self) -> threading.Thread | None:
+        return self._heavy_worker
+
+    @_worker.setter
+    def _worker(self, value: threading.Thread | None) -> None:
+        self._heavy_worker = value
+
+    def _ensure_worker_locked(self, lane: JobLane = "heavy") -> None:
+        worker = self._light_worker if lane == "light" else self._heavy_worker
+        if worker is None or not worker.is_alive():
+            worker = threading.Thread(
+                target=self._worker_loop,
+                args=(lane,),
+                name=f"vs-studio-worker-{lane}",
+                daemon=True,
             )
-            self._worker.start()
+            if lane == "light":
+                self._light_worker = worker
+            else:
+                self._heavy_worker = worker
+            worker.start()
 
     def begin_shutdown(self) -> list[str]:
         """Enter shutdown mode, reject future jobs, and cancel queued unstarted jobs."""
-        cancelled: list[str] = []
-        patch_paths: list[Path] = []
         with self._cond:
             self._stopping = True
+            cancelled, patch_paths = drain_queued_jobs_for_shutdown(
+                (self._heavy_queue, self._light_queue), self._jobs
+            )
             active_tokens = [token for _run_id, token in self._active_tokens.values()]
-            while self._queue:
-                job_id = self._queue.popleft()
-                record = self._jobs.get(job_id)
-                if record is not None and record.status == "queued":
-                    record.status, record.stage = "cancelled", "cancelled"
-                    record.updated_at = _utc_now_iso()
-                    record.logs.append("Cancelled during server shutdown")
-                    raw_patch = record.options.get("patch_path")
-                    if raw_patch:
-                        patch_paths.append(Path(raw_patch))
-                    cancelled.append(job_id)
             self._cond.notify_all()
         cancel_tokens_and_cleanup_patches(active_tokens, patch_paths)
         return cancelled
 
     def stop(self, timeout: float = 5.0) -> None:
-        """Stop accepting jobs, cancel queued jobs, and join the worker thread."""
+        """Stop accepting jobs, cancel queued jobs, and join both lane workers."""
         self.begin_shutdown()
+        deadline = time.monotonic() + max(0.0, float(timeout))
         with self._lock:
-            worker = self._worker
+            workers = (self._heavy_worker, self._light_worker)
             self._stopped = True
-        if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=max(0.0, float(timeout)))
+        current = threading.current_thread()
+        for worker in workers:
+            if worker is None or worker is current:
+                continue
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self._cond:
+            self._active_tokens.clear()
+            self._running_job_ids.clear()
+            self._cond.notify_all()
 
     def validate_upload_id(self, raw_upload_id: str | None) -> str:
         if raw_upload_id is None or not raw_upload_id.strip():
@@ -278,11 +311,6 @@ class StudioJobManager:
             historical, active_records, self._work_root, self._output_root
         )
 
-    def _collect_artifacts_and_preview(
-        self, job_id: str, output_dir: Path | None
-    ) -> tuple[list[dict[str, Any]], str | None, str]:
-        return collect_artifacts_and_preview(job_id, output_dir)
-
     def _summarize_review(self, work_dir: Path, validated_id: str) -> dict[str, Any]:
         return summarize_review(work_dir, validated_id, self._review_io_lock)
 
@@ -341,11 +369,20 @@ class StudioJobManager:
         with self._cond:
             if self._stopping or self._stopped:
                 raise RuntimeError("Server is shutting down")
-            if record.job_id in self._jobs:
+            if (
+                record.job_id in self._jobs
+                or record.job_id in self._active_tokens
+                or record.job_id in self._running_job_ids
+            ):
                 raise FileExistsError(f"Job {record.job_id!r} already exists in this session")
+            lane = classify_job_lane(record.source_kind, record.options)
+            record.lane = lane
             self._jobs[record.job_id] = record
-            self._queue.append(record.job_id)
-            self._ensure_worker_locked()
+            if lane == "light":
+                self._light_queue.append(record.job_id)
+            else:
+                self._heavy_queue.append(record.job_id)
+            self._ensure_worker_locked(lane)
             self._cond.notify_all()
         return record
 
@@ -354,6 +391,8 @@ class StudioJobManager:
         validated_id = work_dir.name
         with self._lock:
             existing = self._jobs.get(validated_id)
+            if self._is_job_busy_locked(validated_id):
+                raise JobBusyError(f"Job {validated_id!r} is currently busy")
         validate_revision_target_state(work_dir, validated_id, existing)
         return work_dir, studio_out, eff_out, validated_id
 
@@ -414,12 +453,16 @@ class StudioJobManager:
         known_secrets: tuple[str, ...],
         options: dict[str, Any],
         log_message: str,
+        allow_paused_unwind: bool = False,
     ) -> StudioJobRecord:
         if self._stopping or self._stopped:
             raise RuntimeError("Server is shutting down")
         record = self._jobs.get(validated_id)
         if record is not None and record.status in {"queued", "running"}:
             raise JobBusyError(f"Job {validated_id!r} is currently {record.status}")
+        if not (allow_paused_unwind and record is not None and record.status == "paused"):
+            if validated_id in self._active_tokens or validated_id in self._running_job_ids:
+                raise JobBusyError(f"Job {validated_id!r} is still unwinding")
         if record is None:
             hist = self._scan_historical_jobs().get(validated_id)
             record = StudioJobRecord(
@@ -442,9 +485,14 @@ class StudioJobManager:
             record.updated_at = _utc_now_iso()
             record.known_secrets = tuple(dict.fromkeys((*record.known_secrets, *known_secrets)))
             record.options = options
+        lane = classify_job_lane(record.source_kind, record.options)
+        record.lane = lane
         record.append_log(log_message)
-        self._queue.append(validated_id)
-        self._ensure_worker_locked()
+        if lane == "light":
+            self._light_queue.append(validated_id)
+        else:
+            self._heavy_queue.append(validated_id)
+        self._ensure_worker_locked(lane)
         self._cond.notify_all()
         return record
 
@@ -459,6 +507,7 @@ class StudioJobManager:
         formats: list[ExportFormat] | None,
         known_secrets: tuple[str, ...],
         log_message: str,
+        allow_paused_unwind: bool = False,
     ) -> None:
         with self._cond:
             opts = build_extract_from_scan_options(
@@ -477,6 +526,7 @@ class StudioJobManager:
                 known_secrets=known_secrets,
                 options=opts,
                 log_message=log_message,
+                allow_paused_unwind=allow_paused_unwind,
             )
 
     def _build_job_config(self, opts: dict[str, Any]) -> AppConfig:
@@ -532,21 +582,21 @@ class StudioJobManager:
             cancel_token=cancel_token,
         )
 
-    def _reconcile_cancelled_manifest(self, record: StudioJobRecord) -> None:
-        reconcile_cancelled_manifest(record)
-
-    def _worker_loop(self) -> None:
+    def _worker_loop(self, lane: JobLane = "heavy") -> None:
+        queue = self._light_queue if lane == "light" else self._heavy_queue
         while True:
             with self._cond:
-                while not self._queue and not self._stopping:
+                job_id = pop_next_runnable_job_id(queue, self._jobs, self._running_job_ids)
+                while job_id is None:
+                    if self._stopping and not queue:
+                        return
                     self._cond.wait(timeout=0.5)
-                if not self._queue and self._stopping:
-                    return
-                job_id = self._queue.popleft()
-                record = self._jobs.get(job_id)
-                if record is None or record.status != "queued":
-                    continue
+                    job_id = pop_next_runnable_job_id(
+                        queue, self._jobs, self._running_job_ids
+                    )
+                record = self._jobs[job_id]
                 run_id, cancel_token = secrets.token_hex(8), CancelToken()
+                self._running_job_ids.add(job_id)
                 record.status, record.stage, record.active_run_id = "running", "init", run_id
                 self._active_tokens[job_id] = (run_id, cancel_token)
                 record.updated_at = _utc_now_iso()
@@ -554,59 +604,24 @@ class StudioJobManager:
             try:
                 self._execute_job(record, cancel_token=cancel_token)
             except JobCancelledError as exc:
-                self._handle_worker_cancelled(record, run_id, exc)
+                handle_worker_cancelled(
+                    record, run_id, exc, self._lock, reconcile_cancelled_manifest
+                )
             except Exception as exc:
-                self._handle_worker_failed(record, run_id, exc)
+                handle_worker_failed(record, run_id, exc, self._lock)
             else:
-                self._handle_worker_completed(record, run_id)
+                handle_worker_completed(
+                    record, run_id, self._lock, reconcile_cancelled_manifest
+                )
             finally:
-                with self._lock:
+                with self._cond:
+                    self._running_job_ids.discard(job_id)
                     current = self._active_tokens.get(job_id)
                     if current is not None and current[0] == run_id:
                         self._active_tokens.pop(job_id, None)
                     if record.active_run_id == run_id:
                         record.active_run_id = None
-
-    def _handle_worker_cancelled(
-        self, record: StudioJobRecord, run_id: str, exc: JobCancelledError
-    ) -> None:
-        reconcile_cancelled = False
-        with self._lock:
-            if record.active_run_id == run_id:
-                if record.status != "cancelled":
-                    record.status = "paused" if exc.reason == "paused" else "cancelled"
-                record.stage, record.error, record.updated_at = record.status, None, _utc_now_iso()
-                reconcile_cancelled = record.status == "cancelled"
-        if reconcile_cancelled:
-            self._reconcile_cancelled_manifest(record)
-        record.append_log(f"Job {record.status}: {exc}")
-
-    def _handle_worker_failed(
-        self, record: StudioJobRecord, run_id: str, exc: Exception
-    ) -> None:
-        safe_err = (
-            _redact_text(f"{exc.__class__.__name__}: {exc}", record.known_secrets)
-            or exc.__class__.__name__
-        )
-        with self._lock:
-            if record.active_run_id == run_id:
-                record.status, record.stage = "failed", "failed"
-                record.error, record.updated_at = safe_err[:2000], _utc_now_iso()
-        record.append_log(f"Failed: {safe_err[:500]}")
-
-    def _handle_worker_completed(self, record: StudioJobRecord, run_id: str) -> None:
-        reconcile_cancelled, completed_msg = False, False
-        with self._lock:
-            if record.active_run_id == run_id and record.status == "cancelled":
-                record.stage, record.updated_at = "cancelled", _utc_now_iso()
-                reconcile_cancelled = True
-            elif record.active_run_id == run_id and record.status == "running":
-                record.status, record.stage, record.error = "completed", "done", None
-                record.updated_at, completed_msg = _utc_now_iso(), True
-        if reconcile_cancelled:
-            self._reconcile_cancelled_manifest(record)
-        if completed_msg:
-            record.append_log(f"Completed job {record.job_id}")
+                    self._cond.notify_all()
 
     @staticmethod
     def _format_frame_label(kf: KeyframeRecord, is_images: bool) -> str:
@@ -669,8 +684,7 @@ class StudioJobManager:
                 return self._err_resp(HTTPStatus.CONFLICT, "idempotency_conflict", "err.generic")
 
         with self._lock:
-            existing = self._jobs.get(validated_id)
-            if existing is not None and existing.status in {"queued", "running"}:
+            if self._is_job_busy_locked(validated_id):
                 return self._err_resp(HTTPStatus.CONFLICT, "already_running", "err.generic")
 
         err, keep_ids, norm_roi, parsed_formats = validate_confirm_selection_and_formats(
@@ -722,29 +736,36 @@ class StudioJobManager:
             raise ValueError("Export payload must be a JSON object")
         work_dir, studio_out, eff_out = self.resolve_job_dirs(job_id)
         validated_id = work_dir.name
-        with self._lock:
-            existing = self._jobs.get(validated_id)
-            if existing is not None and existing.status in {"queued", "running"}:
-                raise JobBusyError(f"Job {validated_id!r} is currently {existing.status}")
-            if validated_id in self._active_tokens:
-                raise JobBusyError(f"Job {validated_id!r} is still unwinding")
-        if not work_dir.is_dir() or not (work_dir / "merged_document.json").is_file():
-            raise RevisionNotFoundError(f"No merged_document.json found for job {validated_id!r}")
+        with self._cond:
+            if self._stopping or self._stopped:
+                raise RuntimeError("Server is shutting down")
+            if self._is_job_busy_locked(validated_id):
+                raise JobBusyError(f"Job {validated_id!r} is currently busy")
+            self._running_job_ids.add(validated_id)
+        try:
+            if not work_dir.is_dir() or not (work_dir / "merged_document.json").is_file():
+                raise RevisionNotFoundError(
+                    f"No merged_document.json found for job {validated_id!r}"
+                )
 
-        parsed_formats = parse_export_formats_list(payload.get("formats"))
-        pipeline = self._instantiate_pipeline(self._base_config, lambda _m: None)
-        pipeline.reexport_job(
-            validated_id,
-            work_dir=work_dir,
-            output_dir=eff_out if eff_out is not None else studio_out,
-            formats=parsed_formats,
-            isolate_format_errors=True,
-        )
-        return {
-            "ok": True,
-            "job_id": validated_id,
-            "artifacts": self.get_job_artifacts(validated_id)["artifacts"],
-        }
+            parsed_formats = parse_export_formats_list(payload.get("formats"))
+            pipeline = self._instantiate_pipeline(self._base_config, lambda _m: None)
+            pipeline.reexport_job(
+                validated_id,
+                work_dir=work_dir,
+                output_dir=eff_out if eff_out is not None else studio_out,
+                formats=parsed_formats,
+                isolate_format_errors=True,
+            )
+            return {
+                "ok": True,
+                "job_id": validated_id,
+                "artifacts": self.get_job_artifacts(validated_id)["artifacts"],
+            }
+        finally:
+            with self._cond:
+                self._running_job_ids.discard(validated_id)
+                self._cond.notify_all()
 
     def get_job_artifacts(self, job_id: str) -> dict[str, Any]:
         return build_job_artifacts_payload(self._work_root, self._output_root, job_id)
@@ -770,10 +791,8 @@ class StudioJobManager:
                 record.status, record.stage, record.updated_at = status, status, _utc_now_iso()
                 if log_msg:
                     record.append_log(log_msg)
-                try:
-                    self._queue.remove(validated_id)
-                except ValueError:
-                    pass
+            remove_all_from_queue(self._heavy_queue, validated_id)
+            remove_all_from_queue(self._light_queue, validated_id)
             active = self._active_tokens.get(validated_id)
             if active is not None:
                 token = active[1]
@@ -839,6 +858,7 @@ class StudioJobManager:
                 formats=None,
                 known_secrets=known_secrets,
                 log_message=f"Resumed job from cache ({len(keep_ids)} frames)",
+                allow_paused_unwind=True,
             )
         except JobBusyError:
             return self._err_resp(HTTPStatus.CONFLICT, "already_running")
@@ -860,11 +880,9 @@ class StudioJobManager:
         with self._cond:
             if self._stopping or self._stopped:
                 return HTTPStatus.SERVICE_UNAVAILABLE, {"error": "server_shutting_down"}
-            record = self._jobs.get(validated_id)
-            if (record is not None and record.status in {"queued", "running"}) or (
-                validated_id in self._active_tokens
-            ):
+            if self._is_job_busy_locked(validated_id):
                 return self._err_resp(HTTPStatus.CONFLICT, "already_running")
+            record = self._jobs.get(validated_id)
             apply_rescan_roi_selection(work_dir, norm_roi)
             if record is not None:
                 record.status, record.stage, record.error = (

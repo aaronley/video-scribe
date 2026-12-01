@@ -5,14 +5,16 @@ from __future__ import annotations
 import inspect
 import os
 import re
+import threading
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from video_scribe.batch import SUPPORTED_VIDEO_EXTENSIONS
+from video_scribe.cancellation import JobCancelledError
 from video_scribe.config import (
     PROVIDER_PRESETS,
     RecognitionConfig,
@@ -75,6 +77,8 @@ _SUPPORTED_SUBTITLE_MODES: frozenset[str] = frozenset({"off", "auto"})
 _SUPPORTED_REVISION_MODES: frozenset[str] = frozenset(
     {"plan_only", "apply_patch", "vlm"}
 )
+
+JobLane = Literal["light", "heavy"]
 
 
 class JobBusyError(RuntimeError):
@@ -666,6 +670,7 @@ class StudioJobRecord:
     options: dict[str, Any] = field(default_factory=dict)
     known_secrets: tuple[str, ...] = ()
     active_run_id: str | None = None
+    lane: JobLane = "heavy"
 
     def append_log(self, message: str) -> None:
         safe = _redact_text(message, self.known_secrets) or ""
@@ -684,6 +689,7 @@ class StudioJobRecord:
             "updated_at": self.updated_at,
             "error": _redact_text(self.error, self.known_secrets),
             "historical": False,
+            "lane": self.lane,
         }
 
     def to_detail_snapshot(self) -> dict[str, Any]:
@@ -697,7 +703,135 @@ class StudioJobRecord:
             "updated_at": self.updated_at,
             "logs": list(self.logs),
             "error": _redact_text(self.error, self.known_secrets),
+            "lane": self.lane,
         }
+
+
+def classify_job_lane(source_kind: str, options: Mapping[str, Any]) -> JobLane:
+    """Route fast interactive work to the light lane and heavy extractions to the heavy lane."""
+    if source_kind == "batch_collection":
+        return "heavy"
+    operation = str(options.get("operation") or "extract")
+    if operation in {"revise_patch", "revise_vlm"}:
+        return "light"
+    if operation == "extract" and options.get("action") == "scan":
+        return "light"
+    return "heavy"
+
+
+def pop_next_runnable_job_id(
+    queue: deque[str],
+    jobs: Mapping[str, StudioJobRecord],
+    running_job_ids: set[str],
+) -> str | None:
+    """Pop the first queued id not already running (non head-of-line blocking)."""
+    index = 0
+    while index < len(queue):
+        job_id = queue[index]
+        record = jobs.get(job_id)
+        if record is None or record.status != "queued":
+            del queue[index]
+            continue
+        if job_id in running_job_ids:
+            index += 1
+            continue
+        del queue[index]
+        return job_id
+    return None
+
+
+def remove_all_from_queue(queue: deque[str], job_id: str) -> int:
+    """Remove every occurrence of ``job_id`` from ``queue`` and return the count."""
+    removed = 0
+    for _ in range(len(queue)):
+        item = queue.popleft()
+        if item == job_id:
+            removed += 1
+        else:
+            queue.append(item)
+    return removed
+
+
+def drain_queued_jobs_for_shutdown(
+    queues: Sequence[deque[str]],
+    jobs: Mapping[str, StudioJobRecord],
+) -> tuple[list[str], list[Path]]:
+    """Cancel every unstarted queued job across all lanes for a bounded shutdown."""
+    cancelled: list[str] = []
+    patch_paths: list[Path] = []
+    for queue in queues:
+        while queue:
+            job_id = queue.popleft()
+            record = jobs.get(job_id)
+            if record is None or record.status != "queued":
+                continue
+            record.status, record.stage = "cancelled", "cancelled"
+            record.updated_at = _utc_now_iso()
+            record.logs.append("Cancelled during server shutdown")
+            raw_patch = record.options.get("patch_path")
+            if raw_patch:
+                patch_paths.append(Path(raw_patch))
+            cancelled.append(job_id)
+    return cancelled, patch_paths
+
+
+def handle_worker_cancelled(
+    record: StudioJobRecord,
+    run_id: str,
+    exc: JobCancelledError,
+    lock: threading.Lock,
+    reconcile: Callable[[StudioJobRecord], None],
+) -> None:
+    """Apply a paused/cancelled terminal transition guarded by the run generation."""
+    reconcile_cancelled = False
+    with lock:
+        if record.active_run_id == run_id:
+            if record.status != "cancelled":
+                record.status = "paused" if exc.reason == "paused" else "cancelled"
+            record.stage, record.error, record.updated_at = record.status, None, _utc_now_iso()
+            reconcile_cancelled = record.status == "cancelled"
+    if reconcile_cancelled:
+        reconcile(record)
+    record.append_log(f"Job {record.status}: {exc}")
+
+
+def handle_worker_failed(
+    record: StudioJobRecord,
+    run_id: str,
+    exc: Exception,
+    lock: threading.Lock,
+) -> None:
+    """Apply a redacted failure transition guarded by the run generation."""
+    safe_err = (
+        _redact_text(f"{exc.__class__.__name__}: {exc}", record.known_secrets)
+        or exc.__class__.__name__
+    )
+    with lock:
+        if record.active_run_id == run_id:
+            record.status, record.stage = "failed", "failed"
+            record.error, record.updated_at = safe_err[:2000], _utc_now_iso()
+    record.append_log(f"Failed: {safe_err[:500]}")
+
+
+def handle_worker_completed(
+    record: StudioJobRecord,
+    run_id: str,
+    lock: threading.Lock,
+    reconcile: Callable[[StudioJobRecord], None],
+) -> None:
+    """Apply a completed transition guarded by the run generation."""
+    reconcile_cancelled, completed_msg = False, False
+    with lock:
+        if record.active_run_id == run_id and record.status == "cancelled":
+            record.stage, record.updated_at = "cancelled", _utc_now_iso()
+            reconcile_cancelled = True
+        elif record.active_run_id == run_id and record.status == "running":
+            record.status, record.stage, record.error = "completed", "done", None
+            record.updated_at, completed_msg = _utc_now_iso(), True
+    if reconcile_cancelled:
+        reconcile(record)
+    if completed_msg:
+        record.append_log(f"Completed job {record.job_id}")
 
 
 __all__ = [
@@ -705,6 +839,7 @@ __all__ = [
     "FormatUnavailableError",
     "IdempotencyConflictError",
     "JobBusyError",
+    "JobLane",
     "MAX_FILENAME_STEM_LEN",
     "MAX_FILES_PER_UPLOAD",
     "MAX_JOB_LOGS",
@@ -738,9 +873,13 @@ __all__ = [
     "_validate_studio_job_id",
     "apply_recognition_overrides",
     "choose_unique_upload_target",
+    "classify_job_lane",
+    "drain_queued_jobs_for_shutdown",
     "parse_common_job_options",
     "parse_export_formats_list",
     "parse_sort_mode",
+    "pop_next_runnable_job_id",
+    "remove_all_from_queue",
     "resolve_job_dirs",
     "resolve_submission_source",
 ]

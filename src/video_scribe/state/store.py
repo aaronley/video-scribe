@@ -1,60 +1,161 @@
-"""Atomic SQLite checkpoint store with human-inspectable JSON mirrors."""
+"""Atomic SQLite checkpoint store with versioned migrations and JSON mirrors."""
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+from pydantic import BaseModel
 
 from video_scribe.schemas.document_ir import BatchRecognitionResult, MergedDocument
 from video_scribe.schemas.pipeline import JobManifest, JobStatus, StageName
 from video_scribe.schemas.video import DetectorCheckpoint, KeyframeRecord, MotionMode
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS job_manifest (
-    job_id TEXT PRIMARY KEY,
-    payload TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS detector_checkpoint (
-    segment_index INTEGER PRIMARY KEY,
-    payload TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS keyframes (
-    frame_id TEXT PRIMARY KEY,
-    seq_index INTEGER NOT NULL,
-    segment_index INTEGER NOT NULL DEFAULT 0,
-    payload TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_keyframes_seq ON keyframes (seq_index);
-CREATE TABLE IF NOT EXISTS batches (
-    batch_id TEXT PRIMARY KEY,
-    batch_index INTEGER NOT NULL,
-    payload TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_batches_index ON batches (batch_index);
-CREATE TABLE IF NOT EXISTS merged_document (
-    job_id TEXT PRIMARY KEY,
-    payload TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-"""
+SCHEMA_VERSION: int = 2
+
+_BASELINE_DDL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS job_manifest (
+        job_id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS detector_checkpoint (
+        segment_index INTEGER PRIMARY KEY,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS keyframes (
+        frame_id TEXT PRIMARY KEY,
+        seq_index INTEGER NOT NULL,
+        segment_index INTEGER NOT NULL DEFAULT 0,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS batches (
+        batch_id TEXT PRIMARY KEY,
+        batch_index INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS merged_document (
+        job_id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+    )
+    """,
+)
+
+_BASELINE_INDEXES: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_keyframes_seq ON keyframes (seq_index)",
+    "CREATE INDEX IF NOT EXISTS idx_batches_index ON batches (batch_index)",
+)
 
 
 class StateStoreError(RuntimeError):
     """Raised when persisted state cannot be read back or validated."""
 
 
+@dataclass(frozen=True, slots=True)
+class SchemaMigration:
+    version: int
+    name: str
+    apply: Callable[[sqlite3.Connection], None]
+
+
+def _apply_baseline_core_tables(connection: sqlite3.Connection) -> None:
+    """v1: create the five core tables, their indexes, and the audit table."""
+    for statement in _BASELINE_DDL:
+        connection.execute(statement)
+    for statement in _BASELINE_INDEXES:
+        connection.execute(statement)
+
+
+def _apply_batches_cache_fingerprint(connection: sqlite3.Connection) -> None:
+    """v2: add ``batches.cache_fingerprint`` and its lookup index idempotently."""
+    columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(batches)").fetchall()
+    }
+    if "cache_fingerprint" not in columns:
+        connection.execute("ALTER TABLE batches ADD COLUMN cache_fingerprint TEXT")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_batches_fingerprint "
+        "ON batches (cache_fingerprint)"
+    )
+
+
+MIGRATIONS: tuple[SchemaMigration, ...] = (
+    SchemaMigration(
+        version=1,
+        name="baseline_core_tables",
+        apply=_apply_baseline_core_tables,
+    ),
+    SchemaMigration(
+        version=2,
+        name="batches_cache_fingerprint",
+        apply=_apply_batches_cache_fingerprint,
+    ),
+)
+
+PayloadMigrator = Callable[[dict[str, Any]], dict[str, Any]]
+_PAYLOAD_MIGRATORS: dict[str, tuple[PayloadMigrator, ...]] = {
+    "job_manifest": (),
+    "detector_checkpoint": (),
+    "keyframes": (),
+    "batches": (),
+    "merged_document": (),
+}
+
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+def migrate_table_payload(table_name: str, payload_json: str) -> dict[str, Any]:
+    """Apply any registered payload migrators for ``table_name`` in order."""
+    payload: dict[str, Any] = json.loads(payload_json)
+    for migrator in _PAYLOAD_MIGRATORS.get(table_name) or ():
+        payload = migrator(payload)
+    return payload
+
+
+def _load_payload(  # noqa: UP047 - PEP 695 syntax is unavailable on Python 3.11
+    model: type[_ModelT], table_name: str, payload_json: str
+) -> _ModelT:
+    """Validate a row payload, using the zero-cost fast path without migrators."""
+    if not _PAYLOAD_MIGRATORS.get(table_name):
+        return model.model_validate_json(payload_json)
+    return model.model_validate(migrate_table_payload(table_name, payload_json))
+
+
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _unlink_missing(path: Path) -> None:
+    path.unlink(missing_ok=True)
 
 
 def _write_json_atomic(path: Path, text: str) -> None:
@@ -68,12 +169,26 @@ def _write_json_atomic(path: Path, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
+@dataclass(slots=True)
+class _SessionState:
+    """Per-thread connection, savepoint, and deferred mirror-write state."""
+
+    conn: sqlite3.Connection | None = None
+    depth: int = 0
+    savepoint_seq: int = 0
+    in_tx: bool = False
+    post_commit: list[Callable[[], None]] = field(default_factory=list)
+    enter_stack: list[Any] = field(default_factory=list)
+
+
 class JobStore:
     """SQLite-backed job state for a single ``work/<job_id>`` directory.
 
     Every mutation is an idempotent upsert guarded by an explicit transaction,
     so a crash at any point can be resumed without duplicate VLM calls or
-    duplicate keyframe records.
+    duplicate keyframe records. Connections are cached per thread for the
+    duration of ``session()``, keeping nested writes cheap while still closing
+    every handle before a bare call returns (Windows file-handle safety).
     """
 
     def __init__(self, work_dir: Path) -> None:
@@ -88,42 +203,203 @@ class JobStore:
         self.manifest_json_path = self.work_dir / "manifest.json"
         self.merged_document_json_path = self.work_dir / "merged_document.json"
         self._lock = threading.RLock()
+        self._thread_local = threading.local()
         self._initialize()
 
     # ------------------------------------------------------------------ plumbing
-    def _initialize(self) -> None:
-        with self._connect() as connection:
+    def _thread_state(self) -> _SessionState:
+        state = getattr(self._thread_local, "state", None)
+        if state is None:
+            state = _SessionState()
+            self._thread_local.state = state
+        return state
+
+    def _open_connection(self, *, set_wal: bool = False) -> sqlite3.Connection:
+        connection = sqlite3.connect(
+            str(self.state_db_path), timeout=30.0, isolation_level=None
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 30000")
+        if set_wal:
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(_SCHEMA)
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA synchronous = NORMAL")
+        return connection
+
+    def _initialize(self) -> None:
+        with self._lock:
+            connection = self._open_connection(set_wal=True)
+            try:
+                self._migrate(connection)
+            finally:
+                connection.close()
+
+    @staticmethod
+    def _read_user_version(connection: sqlite3.Connection) -> int:
+        row = connection.execute("PRAGMA user_version").fetchone()
+        return int(row[0])
+
+    def _validate_version(self, current: int) -> None:
+        if current > SCHEMA_VERSION:
+            raise StateStoreError(
+                f"Database {SCHEMA_VERSION=} is older than the file's "
+                f"user_version={current}; upgrade video-scribe to open it"
+            )
+        if current < 0:
+            raise StateStoreError(f"Illegal user_version={current} in state database")
+
+    def _migrate(self, connection: sqlite3.Connection) -> None:
+        current = self._read_user_version(connection)
+        self._validate_version(current)
+        if current == SCHEMA_VERSION:
+            return
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error as exc:  # pragma: no cover - lock acquisition failure
+            raise StateStoreError(
+                f"Could not acquire a migration lock on {self.state_db_path}"
+            ) from exc
+        try:
+            current = self._read_user_version(connection)
+            self._validate_version(current)
+            for migration in MIGRATIONS:
+                if migration.version <= current:
+                    continue
+                migration.apply(connection)
+                connection.execute(
+                    "INSERT OR REPLACE INTO schema_migrations "
+                    "(version, name, applied_at) VALUES (?, ?, ?)",
+                    (int(migration.version), migration.name, utc_now_iso()),
+                )
+                connection.execute(f"PRAGMA user_version = {int(migration.version)}")
+            connection.execute("COMMIT")
+        except BaseException as exc:
+            try:
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:  # pragma: no cover - rollback is best effort
+                pass
+            if isinstance(exc, StateStoreError):
+                raise
+            raise StateStoreError(
+                f"Schema migration failed for {self.state_db_path}: {exc}"
+            ) from exc
+
+    def schema_version(self) -> int:
+        """Return the database's current ``PRAGMA user_version``."""
+        with self._connect() as connection:
+            return self._read_user_version(connection)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(str(self.state_db_path), timeout=30.0)
+        """Yield a connection, reusing this thread's session or a fresh one."""
+        state = self._thread_state()
+        if state.conn is not None:
+            savepoint = f"vs_sp_{state.savepoint_seq}"
+            state.savepoint_seq += 1
+            state.depth += 1
+            mark = len(state.post_commit)
+            connection = state.conn
+            connection.execute(f"SAVEPOINT {savepoint}")
+            try:
+                yield connection
+            except BaseException:
+                del state.post_commit[mark:]
+                connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+                raise
+            else:
+                connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            finally:
+                state.depth -= 1
+            return
+
+        connection = self._open_connection()
+        state.conn = connection
+        state.depth = 1
+        state.savepoint_seq = 0
+        state.in_tx = True
+        state.post_commit = []
         try:
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute("PRAGMA busy_timeout = 30000")
-            connection.execute("PRAGMA synchronous = NORMAL")
+            connection.execute("BEGIN")
             yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
+        except BaseException:
+            state.post_commit = []
+            if state.in_tx:
+                state.in_tx = False
+                try:
+                    connection.execute("ROLLBACK")
+                except sqlite3.Error:  # pragma: no cover - rollback is best effort
+                    pass
             raise
+        else:
+            if state.in_tx:
+                state.in_tx = False
+                connection.execute("COMMIT")
+            callbacks = state.post_commit
+            state.post_commit = []
+            for callback in callbacks:
+                callback()
         finally:
-            connection.close()
+            try:
+                connection.close()
+            finally:
+                state.conn = None
+                state.depth = 0
+                state.savepoint_seq = 0
+                state.in_tx = False
+                state.post_commit = []
+
+    @contextmanager
+    def session(self) -> Iterator[sqlite3.Connection]:
+        """Open a reentrant transaction scope for compound read/write work."""
+        with self._connect() as connection:
+            yield connection
+
+    def _defer_post_commit(self, callback: Callable[[], None]) -> None:
+        state = self._thread_state()
+        if state.conn is None:  # pragma: no cover - always called inside a scope
+            callback()
+            return
+        state.post_commit.append(callback)
 
     def close(self) -> None:
-        """Connections are opened per operation; provided for API symmetry."""
+        """Close any connection still held by this thread (idempotent)."""
+        state = getattr(self._thread_local, "state", None)
+        if state is None or state.conn is None:
+            return
+        connection = state.conn
+        try:
+            if state.in_tx:
+                connection.execute("ROLLBACK")
+        except sqlite3.Error:  # pragma: no cover - close is best effort
+            pass
+        finally:
+            state.in_tx = False
+            state.post_commit = []
+            state.enter_stack.clear()
+            state.conn = None
+            state.depth = 0
+            connection.close()
 
     def __enter__(self) -> JobStore:
+        scope = self.session()
+        scope.__enter__()
+        self._thread_state().enter_stack.append(scope)
         return self
 
     def __exit__(self, *exc_info: object) -> None:
-        self.close()
+        state = self._thread_state()
+        if not state.enter_stack:
+            self.close()
+            return
+        scope = state.enter_stack.pop()
+        exc_type, exc, tb = (tuple(exc_info) + (None, None, None))[:3]
+        scope.__exit__(exc_type, exc, tb)
 
     # ------------------------------------------------------------------ manifest
     def save_manifest(self, manifest: JobManifest) -> None:
         payload = manifest.model_dump_json()
+        mirror_text = manifest.model_dump_json(indent=2)
         with self._lock:
             with self._connect() as connection:
                 connection.execute(
@@ -136,10 +412,9 @@ class JobStore:
                     """,
                     (manifest.job_id, payload, utc_now_iso()),
                 )
-            _write_json_atomic(
-                self.manifest_json_path,
-                manifest.model_dump_json(indent=2),
-            )
+                self._defer_post_commit(
+                    lambda: _write_json_atomic(self.manifest_json_path, mirror_text)
+                )
 
     def load_manifest(self) -> JobManifest | None:
         with self._connect() as connection:
@@ -149,7 +424,7 @@ class JobStore:
         if row is None:
             return None
         try:
-            return JobManifest.model_validate_json(row["payload"])
+            return _load_payload(JobManifest, "job_manifest", row["payload"])
         except Exception as exc:  # pragma: no cover - corrupt state is exceptional
             raise StateStoreError(f"Corrupt job manifest in {self.state_db_path}") from exc
 
@@ -239,7 +514,7 @@ class JobStore:
         if row is None:
             return None
         try:
-            return DetectorCheckpoint.model_validate_json(row["payload"])
+            return _load_payload(DetectorCheckpoint, "detector_checkpoint", row["payload"])
         except Exception as exc:  # pragma: no cover - corrupt state is exceptional
             raise StateStoreError(f"Corrupt detector checkpoint in {self.state_db_path}") from exc
 
@@ -256,7 +531,7 @@ class JobStore:
         if row is None:
             return None
         try:
-            return DetectorCheckpoint.model_validate_json(row["payload"])
+            return _load_payload(DetectorCheckpoint, "detector_checkpoint", row["payload"])
         except Exception as exc:  # pragma: no cover - corrupt state is exceptional
             raise StateStoreError(f"Corrupt detector checkpoint in {self.state_db_path}") from exc
 
@@ -299,7 +574,7 @@ class JobStore:
         records: list[KeyframeRecord] = []
         for row in rows:
             try:
-                records.append(KeyframeRecord.model_validate_json(row["payload"]))
+                records.append(_load_payload(KeyframeRecord, "keyframes", row["payload"]))
             except Exception as exc:  # pragma: no cover - corrupt state is exceptional
                 raise StateStoreError("Corrupt keyframe record in state.db") from exc
         return records
@@ -322,7 +597,7 @@ class JobStore:
             deleted = int(cursor.rowcount)
         for row in rows:
             try:
-                record = KeyframeRecord.model_validate_json(row["payload"])
+                record = _load_payload(KeyframeRecord, "keyframes", row["payload"])
             except Exception:  # pragma: no cover - corrupt state is exceptional
                 continue
             Path(record.image_path).unlink(missing_ok=True)
@@ -331,39 +606,60 @@ class JobStore:
     # ------------------------------------------------------------------ batches
     def save_batch(self, result: BatchRecognitionResult) -> None:
         payload = result.model_dump_json()
+        mirror_text = result.model_dump_json(indent=2)
+        mirror = self.batches_dir / f"batch_{result.batch_index:04d}.json"
         with self._lock:
             with self._connect() as connection:
                 connection.execute(
                     """
-                    INSERT INTO batches (batch_id, batch_index, payload, updated_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO batches
+                        (batch_id, batch_index, payload, cache_fingerprint, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(batch_id) DO UPDATE SET
                         batch_index = excluded.batch_index,
                         payload = excluded.payload,
+                        cache_fingerprint = excluded.cache_fingerprint,
                         updated_at = excluded.updated_at
                     """,
-                    (result.batch_id, result.batch_index, payload, utc_now_iso()),
+                    (
+                        result.batch_id,
+                        result.batch_index,
+                        payload,
+                        result.cache_fingerprint,
+                        utc_now_iso(),
+                    ),
                 )
-            mirror = self.batches_dir / f"batch_{result.batch_index:04d}.json"
-            _write_json_atomic(mirror, result.model_dump_json(indent=2))
-            self._refresh_batch_aggregates()
+                self._defer_post_commit(
+                    lambda: _write_json_atomic(mirror, mirror_text)
+                )
+                self._refresh_batch_aggregates()
+
+    def _decode_batch(self, row: sqlite3.Row) -> BatchRecognitionResult:
+        try:
+            batch = _load_payload(BatchRecognitionResult, "batches", row["payload"])
+        except Exception as exc:  # pragma: no cover - corrupt state is exceptional
+            raise StateStoreError("Corrupt batch record in state.db") from exc
+        column_value = row["cache_fingerprint"]
+        if batch.cache_fingerprint is None and column_value:
+            batch = batch.model_copy(update={"cache_fingerprint": str(column_value)})
+        return batch
 
     def load_batch(self, batch_id: str) -> BatchRecognitionResult | None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT payload FROM batches WHERE batch_id = ?",
+                "SELECT payload, cache_fingerprint FROM batches WHERE batch_id = ?",
                 (batch_id,),
             ).fetchone()
         if row is None:
             return None
-        return BatchRecognitionResult.model_validate_json(row["payload"])
+        return self._decode_batch(row)
 
     def load_batches(self) -> list[BatchRecognitionResult]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT payload FROM batches ORDER BY batch_index ASC"
+                "SELECT payload, cache_fingerprint FROM batches ORDER BY batch_index ASC"
             ).fetchall()
-        return [BatchRecognitionResult.model_validate_json(row["payload"]) for row in rows]
+        return [self._decode_batch(row) for row in rows]
 
     def delete_batches_from_index(self, start_index: int) -> int:
         """Drop cached batches whose index is ``>= start_index`` (superseded re-plan).
@@ -372,21 +668,22 @@ class JobStore:
         stale rows behind; pruning them keeps cost/manifest aggregates and the
         disk cache consistent with the active batch plan.
         """
-        with self._lock, self._connect() as connection:
-            rows = connection.execute(
-                "SELECT batch_index FROM batches WHERE batch_index >= ?",
-                (int(start_index),),
-            ).fetchall()
-            cursor = connection.execute(
-                "DELETE FROM batches WHERE batch_index >= ?",
-                (int(start_index),),
-            )
-            deleted = int(cursor.rowcount)
-        for row in rows:
-            mirror = self.batches_dir / f"batch_{int(row['batch_index']):04d}.json"
-            mirror.unlink(missing_ok=True)
-        if deleted:
-            self._refresh_batch_aggregates()
+        with self._lock:
+            with self._connect() as connection:
+                rows = connection.execute(
+                    "SELECT batch_index FROM batches WHERE batch_index >= ?",
+                    (int(start_index),),
+                ).fetchall()
+                cursor = connection.execute(
+                    "DELETE FROM batches WHERE batch_index >= ?",
+                    (int(start_index),),
+                )
+                deleted = int(cursor.rowcount)
+                for row in rows:
+                    mirror = self.batches_dir / f"batch_{int(row['batch_index']):04d}.json"
+                    self._defer_post_commit(partial(_unlink_missing, mirror))
+                if deleted:
+                    self._refresh_batch_aggregates()
         return deleted
 
     def _refresh_batch_aggregates(self) -> None:
@@ -401,6 +698,7 @@ class JobStore:
 
     # ------------------------------------------------------------------ document
     def save_merged_document(self, document: MergedDocument) -> None:
+        mirror_text = document.model_dump_json(indent=2)
         with self._lock:
             with self._connect() as connection:
                 connection.execute(
@@ -413,10 +711,11 @@ class JobStore:
                     """,
                     (document.job_id, document.model_dump_json(), utc_now_iso()),
                 )
-            _write_json_atomic(
-                self.merged_document_json_path,
-                document.model_dump_json(indent=2),
-            )
+                self._defer_post_commit(
+                    lambda: _write_json_atomic(
+                        self.merged_document_json_path, mirror_text
+                    )
+                )
 
     def load_merged_document(self) -> MergedDocument | None:
         with self._connect() as connection:
@@ -426,7 +725,7 @@ class JobStore:
         if row is None:
             return None
         try:
-            return MergedDocument.model_validate_json(row["payload"])
+            return _load_payload(MergedDocument, "merged_document", row["payload"])
         except Exception as exc:  # pragma: no cover - corrupt state is exceptional
             raise StateStoreError("Corrupt merged document in state.db") from exc
 

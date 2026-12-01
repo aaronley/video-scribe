@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
@@ -11,10 +13,55 @@ from dataclasses import dataclass
 from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
 from video_scribe.config import RecognitionConfig
 from video_scribe.recognition.base import RecognizerBackend
-from video_scribe.recognition.prompts import build_anchor_context
+from video_scribe.recognition.prompts import SYSTEM_PROMPT, build_anchor_context
 from video_scribe.schemas.document_ir import BatchRecognitionResult
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
 from video_scribe.state.store import JobStore
+
+CACHE_FINGERPRINT_VERSION = "v1"
+
+
+def _effective_photo_enhance(
+    config: RecognitionConfig,
+    photo_enhance: str | None,
+) -> str:
+    value = config.photo_enhance if photo_enhance is None else photo_enhance
+    return str(value).strip().lower()
+
+
+def compute_recognition_cache_fingerprint(
+    config: RecognitionConfig,
+    *,
+    prompt_text: str | None = None,
+    photo_enhance: str | None = None,
+) -> str:
+    """Hash every input that changes batch semantics, excluding secrets/endpoints."""
+    prompt = SYSTEM_PROMPT if prompt_text is None else prompt_text
+    payload = {
+        "provider": str(config.provider).strip().lower(),
+        "model": config.model.strip(),
+        "photo_enhance": _effective_photo_enhance(config, photo_enhance),
+        "prompt_hash": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
+        "image_detail": str(config.image_detail).strip().lower(),
+        "max_image_long_edge": int(config.max_image_long_edge),
+        "temperature": round(float(config.temperature), 4),
+        "anchor_mode": bool(config.use_sequential_anchor or config.concurrency == 1),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    return f"{CACHE_FINGERPRINT_VERSION}:{digest}"
+
+
+def cache_fingerprint_matches(
+    cached: str | None,
+    expected: str,
+    *,
+    allow_legacy_unfingerprinted: bool = True,
+) -> bool:
+    """Compare fingerprints, treating ``None``/blank as reusable legacy cache."""
+    if cached is None or not str(cached).strip():
+        return allow_legacy_unfingerprinted
+    return cached == expected
 
 
 class BudgetExceededError(RuntimeError):
@@ -72,6 +119,7 @@ class BatchRecognizer:
         detected_mode: MotionMode = MotionMode.AUTO,
         progress: Callable[[str], None] | None = None,
         cancel_token: CancelToken | None = None,
+        cache_fingerprint: str | None = None,
     ) -> None:
         self.backend = backend
         self.store = store
@@ -80,6 +128,11 @@ class BatchRecognizer:
         self._progress = progress or (lambda _message: None)
         self.cancel_token = cancel_token
         self._backend_closed = False
+        self.cache_fingerprint = (
+            cache_fingerprint.strip()
+            if cache_fingerprint is not None and cache_fingerprint.strip()
+            else compute_recognition_cache_fingerprint(config)
+        )
 
     def batch_size(self) -> int:
         if self.detected_mode == MotionMode.PAGE_FLIP:
@@ -97,7 +150,18 @@ class BatchRecognizer:
         expected_frames = [record.frame_id for record in plan.keyframes]
         if cached.frame_ids != expected_frames:
             return None
+        if not cache_fingerprint_matches(cached.cache_fingerprint, self.cache_fingerprint):
+            self._progress(
+                f"{plan.batch_id}: recognition settings changed; re-running this batch"
+            )
+            return None
         return cached
+
+    @staticmethod
+    def _cache_label(result: BatchRecognitionResult) -> str:
+        if not (result.cache_fingerprint or "").strip():
+            return f"cached (legacy, {len(result.blocks)} blocks)"
+        return f"cached ({len(result.blocks)} blocks)"
 
     @staticmethod
     def _guard_budget(spent_usd: float, limit_usd: float) -> None:
@@ -105,9 +169,6 @@ class BatchRecognizer:
             raise BudgetExceededError(
                 f"VLM budget exhausted: spent ${spent_usd:.4f} of max_cost_usd ${limit_usd:.4f}"
             )
-
-    def _already_spent(self) -> float:
-        return round(sum(batch.cost_usd for batch in self.store.load_batches()), 6)
 
     async def _close_backend(self) -> None:
         """Best-effort async teardown so pooled sockets never outlive ``asyncio.run``."""
@@ -180,12 +241,11 @@ class BatchRecognizer:
             await self._close_backend()
             self.cancel_token.raise_if_cancelled()
         raise_if_cancelled(self.cancel_token)
-        spent = self._already_spent()
-        self._guard_budget(spent, self.config.max_cost_usd)
         results: dict[int, BatchRecognitionResult] = {}
 
         if self.config.use_sequential_anchor or self.config.concurrency == 1:
             previous: BatchRecognitionResult | None = None
+            spent = 0.0
             with (
                 self.cancel_token.async_waiter()
                 if self.cancel_token is not None
@@ -198,10 +258,10 @@ class BatchRecognizer:
                     cached = self._cached(plan)
                     if cached is not None:
                         result = cached
-                        self._progress(
-                            f"{plan.batch_id}: cached ({len(result.blocks)} blocks)"
-                        )
+                        spent = round(spent + result.cost_usd, 6)
+                        self._progress(f"{plan.batch_id}: {self._cache_label(result)}")
                     else:
+                        self._guard_budget(spent, self.config.max_cost_usd)
                         anchor = (
                             build_anchor_context(previous)
                             if previous is not None
@@ -209,6 +269,9 @@ class BatchRecognizer:
                         )
                         result = await self._await_sequential_batch(
                             plan, anchor, cancel_ev
+                        )
+                        result = result.model_copy(
+                            update={"cache_fingerprint": self.cache_fingerprint}
                         )
                         spent = round(spent + result.cost_usd, 6)
                         self.store.save_batch(result)
@@ -231,18 +294,27 @@ class BatchRecognizer:
             raise_if_cancelled(self.cancel_token)
             return [results[index] for index in sorted(results)]
 
+        await self._run_concurrent(plans, results)
+        return [results[index] for index in sorted(results)]
+
+    async def _run_concurrent(
+        self,
+        plans: list[BatchPlan],
+        results: dict[int, BatchRecognitionResult],
+    ) -> None:
         pending: list[BatchPlan] = []
+        spent = 0.0
         for plan in plans:
             cached = self._cached(plan)
             if cached is not None:
                 results[plan.batch_index] = cached
-                self._progress(f"{plan.batch_id}: cached ({len(cached.blocks)} blocks)")
+                spent = round(spent + cached.cost_usd, 6)
+                self._progress(f"{plan.batch_id}: {self._cache_label(cached)}")
             else:
                 pending.append(plan)
 
         if not pending:
-            self._guard_budget(spent, self.config.max_cost_usd)
-            return [results[index] for index in sorted(results)]
+            return
 
         semaphore = asyncio.Semaphore(self.config.concurrency)
         budget_lock = asyncio.Lock()
@@ -265,6 +337,9 @@ class BatchRecognizer:
                         plan.batch_index,
                         plan.keyframes,
                         None,
+                    )
+                    result = result.model_copy(
+                        update={"cache_fingerprint": self.cache_fingerprint}
                     )
                     async with budget_lock:
                         spent_total = round(spent_total + result.cost_usd, 6)
@@ -319,7 +394,6 @@ class BatchRecognizer:
             first = failures[0]
             raise first
         self._guard_budget(spent_total, self.config.max_cost_usd)
-        return [results[index] for index in sorted(results)]
 
     async def _stop_in_flight(
         self,

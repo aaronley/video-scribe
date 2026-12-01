@@ -25,6 +25,7 @@ from video_scribe.ingest.images import (
 )
 from video_scribe.pipeline_common import (
     _PRE_EXTRACT_STAGES,
+    _REVISABLE_STAGES,
     PipelineError,
     PipelineHost,
     PipelineResult,
@@ -38,7 +39,12 @@ from video_scribe.pipeline_common import (
     make_job_id,
     normalize_roi_norm,
 )
-from video_scribe.recognition.batcher import BatchRecognizer, plan_batches
+from video_scribe.recognition.batcher import (
+    BatchRecognizer,
+    cache_fingerprint_matches,
+    compute_recognition_cache_fingerprint,
+    plan_batches,
+)
 from video_scribe.schemas.document_ir import (
     BatchRecognitionResult,
     DiagramMode,
@@ -431,7 +437,7 @@ def effective_keyframes_for_roi(
     return cropped_records
 
 
-def run_recognition_stage(
+def run_recognition_stage_with_reuse_flag(
     host: PipelineHost,
     store: JobStore,
     manifest: JobManifest,
@@ -439,36 +445,56 @@ def run_recognition_stage(
     *,
     invalidate_cache: bool = False,
     stage_label: str = "Stage 3: preparing keyframe batches",
+    photo_enhance: str | None = None,
     cancel_token: CancelToken | None = None,
-) -> tuple[list[BatchRecognitionResult], JobManifest]:
-    """Run or reuse Stage 3 keyframe batch recognition."""
+) -> tuple[list[BatchRecognitionResult], JobManifest, bool]:
+    """Run or reuse Stage 3, also reporting whether every batch was cached."""
     host._progress(stage_label)
-    cached_batches = sorted(store.load_batches(), key=lambda batch: batch.batch_index)
-    covered_frame_ids = [
-        frame_id for batch in cached_batches for frame_id in batch.frame_ids
-    ]
-    expected_frame_ids = [record.frame_id for record in keyframes]
+    config = host._effective_recognition_config()
+    if photo_enhance is not None:
+        config = config.model_copy(
+            update={"photo_enhance": str(photo_enhance).strip().lower()}
+        )
+    expected_fingerprint = compute_recognition_cache_fingerprint(config)
+    batch_size = (
+        config.batch_size_page
+        if manifest.detected_mode == MotionMode.PAGE_FLIP
+        else config.batch_size_scroll
+    )
+    plans = plan_batches(keyframes, batch_size=batch_size)
+    cached_by_id = {batch.batch_id: batch for batch in store.load_batches()}
     fully_cached = (
         not invalidate_cache
-        and bool(cached_batches)
-        and covered_frame_ids == expected_frame_ids
-        and [batch.batch_index for batch in cached_batches]
-        == list(range(len(cached_batches)))
+        and bool(plans)
+        and len(cached_by_id) == len(plans)
+        and all(
+            (cached := cached_by_id.get(plan.batch_id)) is not None
+            and cached.batch_index == plan.batch_index
+            and cached.frame_ids == [record.frame_id for record in plan.keyframes]
+            and cache_fingerprint_matches(
+                cached.cache_fingerprint, expected_fingerprint
+            )
+            for plan in plans
+        )
     )
     if fully_cached:
-        batches = cached_batches
+        batches = [cached_by_id[plan.batch_id] for plan in plans]
         host._progress(f"Stage 3: reusing {len(batches)} cached batches (no VLM calls)")
     else:
-        backend = (
-            host.recognizer if host.recognizer is not None else host._build_recognizer()
-        )
+        if host.recognizer is not None:
+            backend = host.recognizer
+        elif _accepts_keyword(host._build_recognizer, "photo_enhance"):
+            backend = host._build_recognizer(photo_enhance=photo_enhance)
+        else:
+            backend = host._build_recognizer()
         batcher = BatchRecognizer(
             backend,
             store,
-            host.config.recognition,
+            config,
             detected_mode=manifest.detected_mode,
             progress=host._progress,
             cancel_token=cancel_token,
+            cache_fingerprint=expected_fingerprint,
         )
         batches = batcher.run(keyframes)
     raise_if_cancelled(cancel_token)
@@ -479,6 +505,31 @@ def run_recognition_stage(
     )
     if refreshed is not None:
         manifest = refreshed
+    return batches, manifest, fully_cached
+
+
+def run_recognition_stage(
+    host: PipelineHost,
+    store: JobStore,
+    manifest: JobManifest,
+    keyframes: list[KeyframeRecord],
+    *,
+    invalidate_cache: bool = False,
+    stage_label: str = "Stage 3: preparing keyframe batches",
+    photo_enhance: str | None = None,
+    cancel_token: CancelToken | None = None,
+) -> tuple[list[BatchRecognitionResult], JobManifest]:
+    """Run or reuse Stage 3 keyframe batch recognition."""
+    batches, manifest, _reused_all = run_recognition_stage_with_reuse_flag(
+        host,
+        store,
+        manifest,
+        keyframes,
+        invalidate_cache=invalidate_cache,
+        stage_label=stage_label,
+        photo_enhance=photo_enhance,
+        cancel_token=cancel_token,
+    )
     return batches, manifest
 
 
@@ -548,13 +599,19 @@ def continue_job(
     enhance_mode = (
         photo_enhance if photo_enhance is not None else host.config.ingest.photo_enhance
     )
+    prior_stage = manifest.current_stage
     try:
         keyframes, manifest = host._ensure_keyframes(
             store, manifest, video_path, cancel_token=cancel_token
         )
         raise_if_cancelled(cancel_token)
-        batches, manifest = run_recognition_stage(
-            host, store, manifest, keyframes, cancel_token=cancel_token
+        batches, manifest, reused_all = run_recognition_stage_with_reuse_flag(
+            host,
+            store,
+            manifest,
+            keyframes,
+            photo_enhance=photo_enhance,
+            cancel_token=cancel_token,
         )
         document, manifest = run_stitching_stage(
             host,
@@ -565,7 +622,9 @@ def continue_job(
             source_video=str(video_path),
             diagram_mode=host.config.export.diagram_mode,
             enhance_mode=enhance_mode,
-            reuse_stored_document=True,
+            reuse_stored_document=(
+                prior_stage in _REVISABLE_STAGES and reused_all
+            ),
             cancel_token=cancel_token,
         )
         host._progress("Stage 5: exporting Markdown/Word/JSON")
@@ -712,6 +771,7 @@ def extract_from_scan(
             effective_keyframes,
             invalidate_cache=invalidate_batches,
             stage_label="Stage 3: preparing selected keyframe batches",
+            photo_enhance=photo_enhance,
             cancel_token=cancel_token,
         )
         document, manifest = run_stitching_stage(
