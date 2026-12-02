@@ -1,5 +1,5 @@
 # Video-Scribe 3+1 Agent 长期运行时路由配置（Single Source of Truth）
-# 借鉴 v-loop 3+1 编组，对齐规范: docs/governance/01-multi-agent-collaboration.md
+# 对齐规范: docs/governance/01-multi-agent-collaboration.md
 
 schema_version: "1.0.0"
 

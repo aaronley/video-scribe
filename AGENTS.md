@@ -64,11 +64,11 @@
 
 本仓库已接入本地 `xerj` MCP，作为所有 Agent（**Neon**、**Hydrogen**、**DeepSeek/OpenCode**、**Opus**）进行代码与文档检索、符号定位及项目记忆管理的首选工作流：
 
-- **索引与路径约束**：项目索引前缀为 `--prefix video-scribe`；数据目录位于 `E:\Tools\xerj\data`，Query-1 模型位于 `E:\Tools\xerj\model`，参考语料库目录位于 `E:\Tools\xerj\code-home`（含 `typer` 等参考库）；**严禁将任何 XERJ 数据、模型或索引存储在 `C:\`**。
+- **索引与路径约束**：项目索引前缀为 `--prefix video-scribe`；数据目录位于 `<XERJ_ROOT>/data`，Query-1 模型位于 `<XERJ_ROOT>/model`，参考语料库目录位于 `<XERJ_ROOT>/code-home`（含 `typer` 等参考库）；**严禁将任何 XERJ 数据、模型或索引存储在 `C:\`**。
 - **检索与记忆优先**：查询符号定义、执行跨文件代码/文档查找或核查参考库时，优先使用 `xerj_def` / `xerj_search` / `xerj_code_search`（替代无差别递归 grep），并可按需通过 `xerj_memory_store` / `xerj_memory_recall` 存取项目级持久记忆。
 - **索引刷新**：完成重大代码或文档更新后，执行以下命令刷新本地索引：
   ```powershell
-  xerj autoindex "E:\agent-proj\video-scribe" --prefix video-scribe --yes --disable-feedback
+  xerj autoindex "<REPO_ROOT>" --prefix video-scribe --yes --disable-feedback
   ```
 
 ---

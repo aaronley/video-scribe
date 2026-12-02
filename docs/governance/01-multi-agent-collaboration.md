@@ -1,7 +1,6 @@
 # 01 · 3+1 Agent 分工与协同操作手册（Multi-Agent Collaboration Playbook）
 
 > 文档状态：Active Baseline (v1.0)
-> 借鉴来源：`E:\agent-proj\t3-code\v-loop\docs\governance\01-multi-agent-collaboration.md`
 > 维护责任人：Neon（Lead Orchestrator）
 
 ---
