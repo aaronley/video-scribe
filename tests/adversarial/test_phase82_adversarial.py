@@ -9,10 +9,10 @@ import os
 import re
 import socket
 import subprocess
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -564,28 +564,28 @@ window.addEventListener("DOMContentLoaded", () => {
         report_path=harness_report,
         poll_ms=500,
     ) as server:
-        # Touch harness_report as soon as the browser's POST /api/review lands on disk
-        import threading
+        # Synchronously bump harness_report mtime inside the POST /api/review handler
+        # before returning HTTP 200 so Chromium --virtual-time-budget fast-forward
+        # cannot outrun a wall-clock polling thread on Windows CI.
+        original_save = server._save_review_payload
+        touched = False
 
-        stop_watch = threading.Event()
+        def _save_and_touch(payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal touched
+            result = original_save(payload)
+            if not touched and any(
+                isinstance(item, dict) and item.get("note") == "Live browser sync note"
+                for item in payload.get("items", [])
+            ):
+                touched = True
+                st = harness_report.stat()
+                os.utime(
+                    harness_report,
+                    ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000),
+                )
+            return result
 
-        def _touch_after_save() -> None:
-            deadline = time.monotonic() + 10.0
-            while not stop_watch.is_set() and time.monotonic() < deadline:
-                try:
-                    if "Live browser sync note" in review_path.read_text(encoding="utf-8"):
-                        st = harness_report.stat()
-                        os.utime(
-                            harness_report,
-                            ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000),
-                        )
-                        return
-                except OSError:
-                    pass
-                time.sleep(0.02)
-
-        toucher = threading.Thread(target=_touch_after_save, daemon=True)
-        toucher.start()
+        server._save_review_payload = _save_and_touch  # type: ignore[method-assign]
 
         completed = subprocess.run(
             [
@@ -609,8 +609,6 @@ window.addEventListener("DOMContentLoaded", () => {
             timeout=120,
             check=False,
         )
-        stop_watch.set()
-        toucher.join(timeout=5.0)
 
     match = re.search(r'<pre id="vs-results">(.*?)</pre>', completed.stdout, re.DOTALL)
     assert match is not None, completed.stdout[-2000:]
