@@ -1,0 +1,45 @@
+# Video-Scribe Privacy Shield — strict default policy (Phase 15 / P1)
+#
+# This file is the fail-closed baseline used by every explicit Privacy Shield
+# entry point (--privacy-mode / --privacy-policy / `privacy` subcommands /
+# Studio Privacy Center). It is NOT read by the legacy `config/default.yaml`
+# path, which keeps `privacy.enabled: false` for backward compatibility.
+#
+# Organization-locked policy always outranks this file and cannot be lowered
+# from the CLI, API, Studio, user YAML, or `.env`.
+schema_version: 1
+enabled: true
+mode: strict
+default_decision: LOCAL_ONLY
+fail_closed: true
+require_authorization: true
+require_independent_validation: true
+allow_original_upload: false
+allow_raw_audio_upload: false
+allow_external_tools: false
+allow_unapproved_destinations: false
+approved_destinations: []
+
+checks:
+  credentials: true
+  protected_marks: true
+  metadata: true
+  local_paths: true
+  canaries: true
+  embedded_images: true
+  raw_audio: true
+
+pseudonymization:
+  enabled: false
+  allow_persistent: false
+  mapping_scope: job
+
+audit:
+  enabled: true
+  redact_secrets: true
+  max_text_chars: 500
+
+retention:
+  z0_retention_days: 30
+  z1_retention_days: 7
+  keep_audit_events: true

@@ -164,6 +164,7 @@ def test_video_scribe_studio_spec_ast_and_bundled_assets() -> None:
         ),
         ("../LICENSE", "."),
         ("../config/default.yaml", "config"),
+        ("../config/privacy_default.yaml", "config"),
         ("../config/local_ollama.yaml", "config"),
         ("../config/local_sidecar.yaml", "config"),
     }

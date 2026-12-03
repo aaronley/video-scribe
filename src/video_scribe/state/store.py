@@ -8,7 +8,8 @@ import random
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+import uuid
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,9 +21,24 @@ from pydantic import BaseModel
 
 from video_scribe.schemas.document_ir import BatchRecognitionResult, MergedDocument
 from video_scribe.schemas.pipeline import JobManifest, JobStatus, StageName
+from video_scribe.schemas.privacy import (
+    ApprovalDispatchState,
+    ApprovedRequest,
+    AuthorizationRecord,
+    MarkCategory,
+    PrivacyDecision,
+    PrivacyFinding,
+    PrivacyMode,
+    ReasonCode,
+    RequestPurpose,
+    SanitizedArtifactRef,
+    SourceClassification,
+    SourceRef,
+    ValidationResult,
+)
 from video_scribe.schemas.video import DetectorCheckpoint, KeyframeRecord, MotionMode
 
-SCHEMA_VERSION: int = 2
+SCHEMA_VERSION: int = 3
 
 _BASELINE_DDL: tuple[str, ...] = (
     """
@@ -146,6 +162,146 @@ def _apply_batches_cache_fingerprint(connection: sqlite3.Connection) -> None:
     )
 
 
+_PRIVACY_TABLE_DDL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS privacy_jobs (
+        job_id TEXT PRIMARY KEY,
+        privacy_mode TEXT NOT NULL CHECK (privacy_mode IN ('standard', 'strict', 'offline')),
+        state TEXT NOT NULL,
+        source_classification TEXT NOT NULL,
+        policy_fingerprint TEXT NOT NULL,
+        policy_snapshot_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS privacy_authorizations (
+        authorization_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        source_classification TEXT NOT NULL,
+        grantor_role TEXT NOT NULL CHECK (grantor_role IN ('owner', 'org_admin', 'user_confirmed')),
+        payload_json TEXT NOT NULL,
+        issued_at_utc TEXT NOT NULL,
+        expires_at_utc TEXT NOT NULL,
+        revoked_at_utc TEXT,
+        FOREIGN KEY (job_id) REFERENCES privacy_jobs(job_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS privacy_artifact_refs (
+        artifact_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        frame_id TEXT,
+        zone TEXT NOT NULL CHECK (zone IN ('Z0', 'Z1', 'Z2')),
+        content_type TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+        policy_fingerprint TEXT NOT NULL,
+        transform_id TEXT,
+        rel_path TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (job_id) REFERENCES privacy_jobs(job_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS privacy_findings (
+        finding_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        frame_id TEXT,
+        category TEXT NOT NULL,
+        confidence REAL,
+        detector_id TEXT NOT NULL,
+        detector_version TEXT NOT NULL,
+        bbox_json TEXT,
+        text_span_json TEXT,
+        policy_reason TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (job_id) REFERENCES privacy_jobs(job_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS privacy_validations (
+        validation_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        decision TEXT NOT NULL CHECK (decision IN ('ALLOW', 'REVIEW', 'LOCAL_ONLY', 'BLOCK')),
+        policy_fingerprint TEXT NOT NULL,
+        request_sha256 TEXT NOT NULL,
+        reason_codes_json TEXT NOT NULL,
+        validator_version TEXT NOT NULL,
+        checked_at_utc TEXT NOT NULL,
+        FOREIGN KEY (job_id) REFERENCES privacy_jobs(job_id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS privacy_approvals (
+        approval_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        destination_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        request_sha256 TEXT NOT NULL,
+        policy_fingerprint TEXT NOT NULL,
+        authorization_id TEXT NOT NULL,
+        validation_id TEXT NOT NULL,
+        dispatch_state TEXT NOT NULL DEFAULT 'ISSUED'
+            CHECK (dispatch_state IN (
+                'ISSUED', 'DISPATCHING', 'COMMITTED', 'UNKNOWN_REQUEST_OUTCOME',
+                'DENIED', 'REVOKED', 'EXPIRED'
+            )),
+        issued_at_utc TEXT NOT NULL,
+        expires_at_utc TEXT NOT NULL,
+        consumed_at_utc TEXT,
+        mac_hex TEXT NOT NULL,
+        FOREIGN KEY (job_id) REFERENCES privacy_jobs(job_id) ON DELETE CASCADE,
+        FOREIGN KEY (authorization_id) REFERENCES privacy_authorizations(authorization_id),
+        FOREIGN KEY (validation_id) REFERENCES privacy_validations(validation_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS privacy_audit_events (
+        event_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        event_type TEXT NOT NULL CHECK (event_type IN (
+            'INSPECT', 'VALIDATE', 'APPROVE', 'DISPATCH', 'COMMITTED',
+            'DENY', 'REVOKE', 'RESTORE', 'UNKNOWN_REQUEST_OUTCOME'
+        )),
+        decision TEXT,
+        purpose TEXT,
+        destination_id TEXT,
+        policy_fingerprint TEXT NOT NULL,
+        request_sha256 TEXT,
+        approval_id TEXT,
+        reason_codes_json TEXT NOT NULL,
+        created_at_utc TEXT NOT NULL,
+        FOREIGN KEY (job_id) REFERENCES privacy_jobs(job_id) ON DELETE CASCADE
+    )
+    """,
+)
+
+_PRIVACY_INDEXES: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_privacy_auth_job "
+    "ON privacy_authorizations (job_id)",
+    "CREATE INDEX IF NOT EXISTS idx_privacy_artifacts_job "
+    "ON privacy_artifact_refs (job_id)",
+    "CREATE INDEX IF NOT EXISTS idx_privacy_findings_job_frame "
+    "ON privacy_findings (job_id, frame_id)",
+    "CREATE INDEX IF NOT EXISTS idx_privacy_approvals_job_hash "
+    "ON privacy_approvals (job_id, request_sha256)",
+    "CREATE INDEX IF NOT EXISTS idx_privacy_audit_job_time "
+    "ON privacy_audit_events (job_id, created_at_utc)",
+)
+
+
+def _apply_privacy_shield_tables(connection: sqlite3.Connection) -> None:
+    """v3: create the seven Privacy Shield tables and their five indexes."""
+    for statement in _PRIVACY_TABLE_DDL:
+        connection.execute(statement)
+    for statement in _PRIVACY_INDEXES:
+        connection.execute(statement)
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -156,6 +312,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version=2,
         name="batches_cache_fingerprint",
         apply=_apply_batches_cache_fingerprint,
+    ),
+    SchemaMigration(
+        version=3,
+        name="privacy_shield_tables",
+        apply=_apply_privacy_shield_tables,
     ),
 )
 
@@ -765,6 +926,15 @@ class JobStore:
 
     # ------------------------------------------------------------------ document
     def save_merged_document(self, document: MergedDocument) -> None:
+        # ADR-06: never persist a full/restored local view into state.db or the mirror.
+        privacy_view = document.privacy_view
+        if privacy_view is not None and (
+            privacy_view.view_kind == "local_full" or privacy_view.restored
+        ):
+            raise ValueError(
+                "refusing to persist local_full/restored privacy view; "
+                "only sanitized views may be written to state.db"
+            )
         mirror_text = document.model_dump_json(indent=2)
         with self._lock:
             with self._connect() as connection:
@@ -795,6 +965,529 @@ class JobStore:
             return _load_payload(MergedDocument, "merged_document", row["payload"])
         except Exception as exc:  # pragma: no cover - corrupt state is exceptional
             raise StateStoreError("Corrupt merged document in state.db") from exc
+
+    # ------------------------------------------------------------------ privacy
+    def upsert_privacy_job(
+        self,
+        job_id: str,
+        *,
+        privacy_mode: PrivacyMode | str,
+        state: str,
+        source_classification: SourceClassification | str,
+        policy_fingerprint: str,
+        policy_snapshot: dict[str, Any] | str | None = None,
+    ) -> None:
+        mode = privacy_mode.value if isinstance(privacy_mode, PrivacyMode) else str(privacy_mode)
+        classification = (
+            source_classification.value
+            if isinstance(source_classification, SourceClassification)
+            else str(source_classification)
+        )
+        if isinstance(policy_snapshot, str):
+            snapshot_json = policy_snapshot
+        else:
+            snapshot_json = json.dumps(
+                policy_snapshot or {}, sort_keys=True, separators=(",", ":")
+            )
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO privacy_jobs
+                    (job_id, privacy_mode, state, source_classification,
+                     policy_fingerprint, policy_snapshot_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    privacy_mode = excluded.privacy_mode,
+                    state = excluded.state,
+                    source_classification = excluded.source_classification,
+                    policy_fingerprint = excluded.policy_fingerprint,
+                    policy_snapshot_json = excluded.policy_snapshot_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    job_id,
+                    mode,
+                    str(state),
+                    classification,
+                    policy_fingerprint,
+                    snapshot_json,
+                    utc_now_iso(),
+                ),
+            )
+
+    def load_privacy_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM privacy_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        try:
+            record["policy_snapshot"] = json.loads(record.pop("policy_snapshot_json"))
+        except (TypeError, ValueError):
+            record["policy_snapshot"] = {}
+            record.pop("policy_snapshot_json", None)
+        return record
+
+    def save_privacy_authorization(self, authorization: AuthorizationRecord) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO privacy_authorizations
+                    (authorization_id, job_id, source_classification, grantor_role,
+                     payload_json, issued_at_utc, expires_at_utc, revoked_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(authorization_id) DO UPDATE SET
+                    job_id = excluded.job_id,
+                    source_classification = excluded.source_classification,
+                    grantor_role = excluded.grantor_role,
+                    payload_json = CASE
+                        WHEN privacy_authorizations.revoked_at_utc IS NOT NULL
+                        THEN privacy_authorizations.payload_json
+                        ELSE excluded.payload_json
+                    END,
+                    issued_at_utc = excluded.issued_at_utc,
+                    expires_at_utc = excluded.expires_at_utc,
+                    revoked_at_utc = COALESCE(
+                        privacy_authorizations.revoked_at_utc,
+                        excluded.revoked_at_utc
+                    )
+                """,
+                (
+                    authorization.authorization_id,
+                    authorization.job_id,
+                    authorization.source_classification.value,
+                    authorization.grantor_role,
+                    authorization.model_dump_json(),
+                    authorization.issued_at_utc,
+                    authorization.expires_at_utc,
+                    authorization.revoked_at_utc,
+                ),
+            )
+
+    def load_privacy_authorization(
+        self, authorization_id: str
+    ) -> AuthorizationRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT payload_json, revoked_at_utc FROM privacy_authorizations "
+                "WHERE authorization_id = ?",
+                (authorization_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            record = AuthorizationRecord.model_validate_json(row["payload_json"])
+        except Exception as exc:  # pragma: no cover - corrupt state is exceptional
+            raise StateStoreError(
+                f"Corrupt privacy authorization {authorization_id}"
+            ) from exc
+        revoked = row["revoked_at_utc"]
+        if revoked and record.revoked_at_utc != revoked:
+            record = record.model_copy(update={"revoked_at_utc": str(revoked)})
+        return record
+
+    def revoke_privacy_authorization(
+        self, authorization_id: str, *, revoked_at_utc: str | None = None
+    ) -> bool:
+        timestamp = revoked_at_utc or utc_now_iso()
+        with self._lock, self._connect() as connection:
+            record = self.load_privacy_authorization(authorization_id)
+            if record is None:
+                return False
+            updated = record.model_copy(update={"revoked_at_utc": timestamp})
+            connection.execute(
+                "UPDATE privacy_authorizations SET revoked_at_utc = ?, payload_json = ? "
+                "WHERE authorization_id = ?",
+                (timestamp, updated.model_dump_json(), authorization_id),
+            )
+            return True
+
+    def save_privacy_artifact_ref(
+        self,
+        artifact: SanitizedArtifactRef,
+        *,
+        job_id: str,
+        zone: str = "Z1",
+        rel_path: str,
+    ) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO privacy_artifact_refs
+                    (artifact_id, job_id, source_id, frame_id, zone, content_type,
+                     sha256, size_bytes, policy_fingerprint, transform_id, rel_path,
+                     created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(artifact_id) DO UPDATE SET
+                    job_id = excluded.job_id,
+                    source_id = excluded.source_id,
+                    frame_id = excluded.frame_id,
+                    zone = excluded.zone,
+                    content_type = excluded.content_type,
+                    sha256 = excluded.sha256,
+                    size_bytes = excluded.size_bytes,
+                    policy_fingerprint = excluded.policy_fingerprint,
+                    transform_id = excluded.transform_id,
+                    rel_path = excluded.rel_path,
+                    created_at = excluded.created_at
+                """,
+                (
+                    artifact.artifact_id,
+                    job_id,
+                    artifact.source_id,
+                    artifact.frame_id,
+                    zone,
+                    artifact.content_type,
+                    artifact.sha256,
+                    artifact.size_bytes,
+                    artifact.policy_fingerprint,
+                    artifact.transform_id,
+                    rel_path,
+                    utc_now_iso(),
+                ),
+            )
+
+    def list_privacy_artifact_refs(self, job_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM privacy_artifact_refs WHERE job_id = ? "
+                "ORDER BY created_at ASC, artifact_id ASC",
+                (job_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_privacy_findings(
+        self, job_id: str, findings: Sequence[PrivacyFinding]
+    ) -> None:
+        rows = []
+        now = utc_now_iso()
+        for finding in findings:
+            bbox_json = (
+                json.dumps(
+                    [
+                        finding.bbox_norm.x1,
+                        finding.bbox_norm.y1,
+                        finding.bbox_norm.x2,
+                        finding.bbox_norm.y2,
+                    ]
+                )
+                if finding.bbox_norm is not None
+                else None
+            )
+            span_json = (
+                json.dumps(list(finding.text_span))
+                if finding.text_span is not None
+                else None
+            )
+            rows.append(
+                (
+                    finding.finding_id,
+                    job_id,
+                    finding.source.source_id,
+                    finding.source.frame_id,
+                    finding.category.value,
+                    finding.confidence,
+                    finding.detector_id,
+                    finding.detector_version,
+                    bbox_json,
+                    span_json,
+                    finding.policy_reason.value if finding.policy_reason else None,
+                    now,
+                )
+            )
+        if not rows:
+            return
+        with self._lock, self._connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO privacy_findings
+                    (finding_id, job_id, source_id, frame_id, category, confidence,
+                     detector_id, detector_version, bbox_json, text_span_json,
+                     policy_reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(finding_id) DO UPDATE SET
+                    job_id = excluded.job_id,
+                    source_id = excluded.source_id,
+                    frame_id = excluded.frame_id,
+                    category = excluded.category,
+                    confidence = excluded.confidence,
+                    detector_id = excluded.detector_id,
+                    detector_version = excluded.detector_version,
+                    bbox_json = excluded.bbox_json,
+                    text_span_json = excluded.text_span_json,
+                    policy_reason = excluded.policy_reason,
+                    created_at = excluded.created_at
+                """,
+                rows,
+            )
+
+    def list_privacy_findings(
+        self, job_id: str, *, frame_id: str | None = None
+    ) -> list[PrivacyFinding]:
+        query = "SELECT * FROM privacy_findings WHERE job_id = ?"
+        params: list[Any] = [job_id]
+        if frame_id is not None:
+            query += " AND frame_id = ?"
+            params.append(frame_id)
+        query += " ORDER BY created_at ASC, finding_id ASC"
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+        return [self._decode_privacy_finding(row) for row in rows]
+
+    @staticmethod
+    def _decode_privacy_finding(row: sqlite3.Row) -> PrivacyFinding:
+        from video_scribe.schemas.document_ir import NormBBox
+
+        bbox = None
+        if row["bbox_json"]:
+            try:
+                bbox = NormBBox.from_raw(*json.loads(row["bbox_json"]))
+            except (TypeError, ValueError):
+                bbox = None
+        span = tuple(json.loads(row["text_span_json"])) if row["text_span_json"] else None
+        return PrivacyFinding(
+            finding_id=str(row["finding_id"]),
+            source=SourceRef(
+                job_id=str(row["job_id"]),
+                source_id=str(row["source_id"]),
+                frame_id=row["frame_id"],
+            ),
+            category=MarkCategory(str(row["category"])),
+            confidence=None if row["confidence"] is None else float(row["confidence"]),
+            detector_id=str(row["detector_id"]),
+            detector_version=str(row["detector_version"]),
+            bbox_norm=bbox,
+            text_span=span,
+            policy_reason=(
+                ReasonCode(str(row["policy_reason"])) if row["policy_reason"] else None
+            ),
+        )
+
+    def save_privacy_validation(
+        self, validation: ValidationResult, *, job_id: str
+    ) -> None:
+        reasons = json.dumps([code.value for code in validation.reason_codes])
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO privacy_validations
+                    (validation_id, job_id, decision, policy_fingerprint,
+                     request_sha256, reason_codes_json, validator_version, checked_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(validation_id) DO UPDATE SET
+                    job_id = excluded.job_id,
+                    decision = excluded.decision,
+                    policy_fingerprint = excluded.policy_fingerprint,
+                    request_sha256 = excluded.request_sha256,
+                    reason_codes_json = excluded.reason_codes_json,
+                    validator_version = excluded.validator_version,
+                    checked_at_utc = excluded.checked_at_utc
+                """,
+                (
+                    validation.validation_id,
+                    job_id,
+                    validation.decision.value,
+                    validation.policy_fingerprint,
+                    validation.request_sha256,
+                    reasons,
+                    validation.validator_version,
+                    validation.checked_at_utc,
+                ),
+            )
+
+    def load_privacy_validation(self, validation_id: str) -> ValidationResult | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM privacy_validations WHERE validation_id = ?",
+                (validation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            reason_codes = tuple(
+                ReasonCode(code) for code in json.loads(row["reason_codes_json"])
+            )
+        except (TypeError, ValueError):
+            reason_codes = ()
+        return ValidationResult(
+            validation_id=str(row["validation_id"]),
+            decision=PrivacyDecision(str(row["decision"])),
+            policy_fingerprint=str(row["policy_fingerprint"]),
+            request_sha256=str(row["request_sha256"]),
+            reason_codes=reason_codes,
+            validator_version=str(row["validator_version"]),
+            checked_at_utc=str(row["checked_at_utc"]),
+        )
+
+    def save_privacy_approval(self, approval: ApprovedRequest) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO privacy_approvals
+                    (approval_id, job_id, purpose, destination_id, model_id,
+                     request_sha256, policy_fingerprint, authorization_id,
+                     validation_id, dispatch_state, issued_at_utc, expires_at_utc,
+                     consumed_at_utc, mac_hex)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(approval_id) DO UPDATE SET
+                    job_id = excluded.job_id,
+                    purpose = excluded.purpose,
+                    destination_id = excluded.destination_id,
+                    model_id = excluded.model_id,
+                    request_sha256 = excluded.request_sha256,
+                    policy_fingerprint = excluded.policy_fingerprint,
+                    authorization_id = excluded.authorization_id,
+                    validation_id = excluded.validation_id,
+                    dispatch_state = excluded.dispatch_state,
+                    issued_at_utc = excluded.issued_at_utc,
+                    expires_at_utc = excluded.expires_at_utc,
+                    consumed_at_utc = excluded.consumed_at_utc,
+                    mac_hex = excluded.mac_hex
+                """,
+                (
+                    approval.approval_id,
+                    approval.job_id,
+                    approval.purpose.value,
+                    approval.destination_id,
+                    approval.model_id,
+                    approval.request_sha256,
+                    approval.policy_fingerprint,
+                    approval.authorization_id,
+                    approval.validation_id,
+                    approval.dispatch_state.value,
+                    approval.issued_at_utc,
+                    approval.expires_at_utc,
+                    approval.consumed_at_utc,
+                    approval.mac_hex,
+                ),
+            )
+
+    def load_privacy_approval(self, approval_id: str) -> ApprovedRequest | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM privacy_approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return ApprovedRequest(
+            approval_id=str(row["approval_id"]),
+            job_id=str(row["job_id"]),
+            purpose=RequestPurpose(str(row["purpose"])),
+            destination_id=str(row["destination_id"]),
+            model_id=str(row["model_id"]),
+            request_sha256=str(row["request_sha256"]),
+            policy_fingerprint=str(row["policy_fingerprint"]),
+            authorization_id=str(row["authorization_id"]),
+            validation_id=str(row["validation_id"]),
+            dispatch_state=ApprovalDispatchState(str(row["dispatch_state"])),
+            issued_at_utc=str(row["issued_at_utc"]),
+            expires_at_utc=str(row["expires_at_utc"]),
+            consumed_at_utc=row["consumed_at_utc"],
+            mac_hex=str(row["mac_hex"]),
+        )
+
+    def transition_approval_state(
+        self,
+        approval_id: str,
+        expected: str,
+        new: str,
+        *,
+        consumed_at_utc: str | None = None,
+    ) -> bool:
+        """Atomic compare-and-swap on ``privacy_approvals.dispatch_state``."""
+        consumed = consumed_at_utc
+        if consumed is None and str(new) in {"DISPATCHING", "COMMITTED"}:
+            consumed = utc_now_iso()
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE privacy_approvals SET dispatch_state = ?, "
+                "consumed_at_utc = COALESCE(?, consumed_at_utc) "
+                "WHERE approval_id = ? AND dispatch_state = ?",
+                (str(new), consumed, approval_id, str(expected)),
+            )
+            return int(cursor.rowcount) == 1
+
+    def revoke_job_approvals(self, job_id: str, *, state: str = "REVOKED") -> int:
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE privacy_approvals SET dispatch_state = ? "
+                "WHERE job_id = ? AND dispatch_state IN ('ISSUED', 'DISPATCHING')",
+                (str(state), job_id),
+            )
+            return int(cursor.rowcount)
+
+    def append_privacy_audit_event(
+        self,
+        *,
+        job_id: str,
+        event_type: str,
+        policy_fingerprint: str,
+        decision: str | None = None,
+        purpose: str | None = None,
+        destination_id: str | None = None,
+        request_sha256: str | None = None,
+        approval_id: str | None = None,
+        reason_codes: Sequence[ReasonCode | str] = (),
+        created_at_utc: str | None = None,
+        event_id: str | None = None,
+    ) -> str:
+        identifier = event_id or uuid.uuid4().hex
+        reasons = json.dumps(
+            [code.value if isinstance(code, ReasonCode) else str(code) for code in reason_codes]
+        )
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO privacy_audit_events
+                    (event_id, job_id, event_type, decision, purpose, destination_id,
+                     policy_fingerprint, request_sha256, approval_id,
+                     reason_codes_json, created_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    identifier,
+                    job_id,
+                    str(event_type),
+                    decision,
+                    purpose,
+                    destination_id,
+                    policy_fingerprint,
+                    request_sha256,
+                    approval_id,
+                    reasons,
+                    created_at_utc or utc_now_iso(),
+                ),
+            )
+        return identifier
+
+    def list_privacy_audit_events(
+        self, job_id: str, *, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        query = (
+            "SELECT * FROM privacy_audit_events WHERE job_id = ? "
+            "ORDER BY created_at_utc ASC, event_id ASC"
+        )
+        params: list[Any] = [job_id]
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(int(limit))
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            record = dict(row)
+            try:
+                record["reason_codes"] = [
+                    ReasonCode(code) for code in json.loads(record["reason_codes_json"])
+                ]
+            except (TypeError, ValueError):
+                record["reason_codes"] = []
+            record.pop("reason_codes_json", None)
+            events.append(record)
+        return events
 
     # ------------------------------------------------------------------ helpers
     def summary(self) -> dict[str, int | float | str]:

@@ -62,10 +62,14 @@ _FORBIDDEN_JOB_FILES: frozenset[str] = frozenset(
         "merged_document.json",
         "stitch_decisions.json",
         "batches_plan.json",
+        "image_sources.json",
+        "asr_transcript.json",
         "revision_history.json",
         "revision_plan.json",
+        "revision_cache.json",
         "frame_selection.json",
         "export_artifacts.json",
+        "privacy",
     }
 )
 _ARTIFACT_MIME_OVERRIDES: dict[str, str] = dict(artifact_mime_map())

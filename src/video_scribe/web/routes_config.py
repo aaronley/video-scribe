@@ -3,22 +3,32 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import os
 import sys
+import tempfile
 from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Protocol
 
 from video_scribe import __version__
-from video_scribe.config import PROVIDER_NAMES, PROVIDER_PRESETS, AppConfig
+from video_scribe.config import (
+    PROVIDER_NAMES,
+    PROVIDER_PRESETS,
+    AppConfig,
+    PrivacyConfig,
+)
 from video_scribe.export.pdf import pdf_engine_available
 from video_scribe.presets import PRESETS_BY_ID, STUDIO_PRESETS, resolve_provider_or_preset
+from video_scribe.privacy import PrivacyGateway, PrivacyPolicyEngine
 from video_scribe.recognition.openai_vlm import (
     check_vlm_endpoint,
     is_local_endpoint,
     recognition_is_configured,
 )
+from video_scribe.schemas.privacy import PrivacyMode
+from video_scribe.state.store import JobStore
 from video_scribe.web.http_security import SecureLoopbackRequestHandler
 from video_scribe.web.job_manager import StudioJobManager
 from video_scribe.web.job_models import (
@@ -215,6 +225,39 @@ def update_vlm_config(
     }
 
 
+def _active_privacy_config(config: AppConfig) -> PrivacyConfig | None:
+    """Return the privacy policy when it must gate outbound diagnostics."""
+    privacy = config.privacy
+    if privacy.enabled or privacy.mode == PrivacyMode.OFFLINE:
+        return privacy
+    return None
+
+
+def _accepts_kwarg(func: Callable[..., Any], name: str) -> bool:
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _accepts_privacy_kwarg(func: Callable[..., Any]) -> bool:
+    return _accepts_kwarg(func, "privacy_config")
+
+
+def _scoped_privacy_gateway(privacy: PrivacyConfig) -> PrivacyGateway:
+    """Build an ephemeral probe gateway; the policy still governs every request."""
+    probe_root = Path(tempfile.mkdtemp(prefix="vs-privacy-probe-"))
+    return PrivacyGateway(
+        store=JobStore(probe_root),
+        config=privacy,
+        policy_engine=PrivacyPolicyEngine(privacy),
+    )
+
+
 def test_vlm_v3(
     body: dict[str, Any],
     *,
@@ -270,6 +313,7 @@ def test_vlm_v3(
         timeout_sec=15.0,
         known_secrets=secrets_list,
         fingerprint=fp,
+        privacy_config=_active_privacy_config(current_config),
     )
     settings_store.record_last_test(diag)
     return diag
@@ -280,6 +324,7 @@ def check_vlm_payload(
     *,
     current_config: AppConfig,
     check_vlm_fn: Callable[..., Any] = check_vlm_endpoint,
+    privacy_config: PrivacyConfig | None = None,
 ) -> dict[str, Any]:
     """Validate overrides and probe a VLM endpoint via ``check_vlm_fn``."""
     rec = current_config.recognition
@@ -319,7 +364,42 @@ def check_vlm_payload(
         apply_env_fallback=True,
     )
     secrets_list = _collect_known_secrets(rec.api_key, effective.api_key, req_api_key or "")
-    result = check_vlm_fn(effective, timeout_sec=timeout_sec)
+    privacy = (
+        privacy_config if privacy_config is not None else _active_privacy_config(current_config)
+    )
+    if privacy is not None:
+        if _accepts_privacy_kwarg(check_vlm_fn):
+            kwargs: dict[str, Any] = {"privacy_config": privacy}
+            if _accepts_kwarg(check_vlm_fn, "privacy_gateway"):
+                kwargs["privacy_gateway"] = _scoped_privacy_gateway(privacy)
+            result = check_vlm_fn(effective, timeout_sec=timeout_sec, **kwargs)
+        else:
+            diag = diagnose_vlm_connection(
+                group="local" if is_local_endpoint(effective.base_url) else "cloud",
+                preset="custom",
+                base_url=effective.base_url,
+                model=effective.model,
+                api_key=effective.api_key,
+                probe="vision",
+                timeout_sec=timeout_sec,
+                known_secrets=secrets_list,
+                privacy_config=privacy,
+            )
+            payload = dict(diag)
+            payload.update(
+                {
+                    "provider": effective.provider,
+                    "base_url": effective.base_url,
+                    "model": effective.model,
+                    "configured": bool(
+                        recognition_is_configured(effective) and diag.get("ok")
+                    ),
+                    "reachable": bool(diag.get("ok")),
+                }
+            )
+            return payload
+    else:
+        result = check_vlm_fn(effective, timeout_sec=timeout_sec)
     payload = dataclasses.asdict(result)
     payload["ok"] = bool(result.configured and result.reachable and result.model_found is not False)
     payload["configured"] = bool(recognition_is_configured(effective) and result.configured)

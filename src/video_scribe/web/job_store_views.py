@@ -30,6 +30,7 @@ from video_scribe.schemas.export import ExportFormat
 from video_scribe.schemas.pipeline import JobManifest
 from video_scribe.schemas.video import FrameTriggerKind, KeyframeRecord, MotionMode
 from video_scribe.state.store import JobStore
+from video_scribe.web import privacy_views as _privacy_views
 from video_scribe.web.http_security import (
     ALLOWED_STATIC_DIRS,
     PROTO_POLLUTION_KEYS,
@@ -51,6 +52,7 @@ from video_scribe.web.job_models import (
     _validate_studio_job_id,
     resolve_job_dirs,
 )
+from video_scribe.web.privacy_views import sanitize_job_source_name_if_private as _sanitize_source
 
 
 def _parse_single_manifest_summary(
@@ -125,7 +127,6 @@ def scan_historical_jobs(
         entries = sorted(work_root.iterdir(), key=lambda p: p.name)
     except OSError:
         return results
-
     for entry in entries:
         name = entry.name
         if name == "_uploads" or name.startswith(".") or not entry.is_dir():
@@ -140,12 +141,14 @@ def scan_historical_jobs(
             _wd, _so, eff_out = resolve_job_dirs(work_root, output_root, name)
             summary = _parse_single_manifest_summary(name, manifest_path, eff_out, secrets_list)
             if summary is not None:
+                summary["source_display"] = _sanitize_source(entry, summary["source_display"])
                 results[name] = summary
             continue
         if batch_manifest_path.is_file():
             _wd, _so, eff_out = resolve_job_dirs(work_root, output_root, name)
             summary = _parse_batch_manifest_summary(name, batch_manifest_path, eff_out)
             if summary is not None:
+                summary["source_display"] = _sanitize_source(entry, summary["source_display"])
                 results[name] = summary
     return results
 
@@ -186,7 +189,6 @@ def collect_artifacts_and_preview(
                 markdown_preview = _truncate_utf8_text(raw_md, MAX_PREVIEW_BYTES)
             except OSError:
                 markdown_preview = ""
-
     report_url = (
         f"/reports/{encoded_job}/inspection_report.html"
         if (output_dir / "inspection_report.html").is_file()
@@ -650,6 +652,9 @@ def build_job_frames_payload(
     keyframes = store.load_keyframes()
     is_images = bool(manifest and manifest.video_meta.codec == "image_sequence")
     all_items, rep_frame_id = _classify_keyframe_items(validated_id, keyframes, is_images)
+    if _privacy_views.is_private_job_dir(work_root, validated_id):
+        for item in all_items:
+            item["source_name"] = "privacy-protected-source"
     detected_mode = manifest.detected_mode if manifest else MotionMode.AUTO
     batch_size = (
         default_batch_page
@@ -866,6 +871,9 @@ def build_job_detail_payload(
     snapshot["markdown_preview"] = markdown_preview
     snapshot["is_batch_collection"] = bool(is_batch)
     snapshot["review_summary"] = summarize_review(work_dir, validated_id, review_io_lock)
+    if _privacy_views.should_hide_job_preview(work_root, validated_id):
+        snapshot["source_display"] = "privacy-protected-source"
+        snapshot.pop("markdown_preview", None)
     return snapshot
 
 
@@ -879,10 +887,9 @@ def merge_job_summaries(
     merged: dict[str, dict[str, Any]] = dict(historical)
     for record in active_records:
         summary = record.to_summary_dict()
-        _wd, _so, eff_out = resolve_job_dirs(work_root, output_root, record.job_id)
-        summary["has_report"] = bool(
-            eff_out and (eff_out / "inspection_report.html").is_file()
-        )
+        wd, _so, eff_out = resolve_job_dirs(work_root, output_root, record.job_id)
+        summary["source_display"] = _sanitize_source(wd, str(summary.get("source_display") or ""))
+        summary["has_report"] = bool(eff_out and (eff_out / "inspection_report.html").is_file())
         summary["is_batch_collection"] = record.source_kind == "batch_collection"
         merged[record.job_id] = summary
     return sorted(

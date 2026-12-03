@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from video_scribe.cancellation import JobCancelledError
 from video_scribe.config import StitchingConfig
+from video_scribe.privacy.models import PrivacyError
 from video_scribe.schemas.document_ir import (
     BatchRecognitionResult,
     BlockType,
     DiagramMode,
     DocumentBlock,
     MergedDocument,
+    PrivacyViewMetadata,
 )
 from video_scribe.schemas.pipeline import StitchDecision, StitchDecisionKind
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
@@ -51,10 +54,29 @@ class DocumentStitcher:
         assets_dir: Path | None = None,
         diagram_mode: DiagramMode = DiagramMode.HYBRID,
         photo_enhance: str = "auto",
+        z1_frame_paths: Mapping[str, Path] | None = None,
+        privacy_view: PrivacyViewMetadata | None = None,
+        opaque_source_id: str | None = None,
     ) -> tuple[MergedDocument, list[StitchDecision]]:
         """Run Level 1 Healing -> Level 2 Deterministic Suffix-Prefix Dedup ->
         Level 3 Optional Sync Arbiter -> Global Heading Normalization & Always-Crop Figures."""
         _ = diagram_mode  # Always crop when assets_dir is set; export chooses final mode.
+        sanitized = privacy_view is not None and privacy_view.view_kind == "sanitized"
+        crop_keyframes = keyframes_by_id
+        if sanitized:
+            z1_paths = z1_frame_paths or {}
+            crop_keyframes = {
+                frame_id: record.model_copy(
+                    update={"image_path": str(z1_paths[frame_id])}
+                )
+                for frame_id, record in (keyframes_by_id or {}).items()
+                if frame_id in z1_paths
+            }
+        effective_source = source_video
+        if sanitized:
+            effective_source = opaque_source_id or (
+                f"src_{hashlib.sha256(source_video.encode('utf-8')).hexdigest()[:16]}"
+            )
         sorted_batches = sorted(batches, key=lambda b: b.batch_index)
         unique_frame_ids = {fid for b in sorted_batches for fid in b.frame_ids}
         warnings: list[str] = []
@@ -65,11 +87,12 @@ class DocumentStitcher:
             return (
                 MergedDocument(
                     job_id=job_id,
-                    source_video=source_video,
+                    source_video=effective_source,
                     detected_mode=detected_mode,
                     total_keyframes=0,
                     total_batches=0,
                     warnings=warnings,
+                    privacy_view=privacy_view,
                 ),
                 [],
             )
@@ -160,6 +183,8 @@ class DocumentStitcher:
                     stitched_seam, arbiter_detail = self.arbiter_fn(left_tail, right_head)
                 except JobCancelledError:
                     raise
+                except PrivacyError:
+                    raise
                 except Exception as exc:
                     warnings.append(
                         f"LLM arbiter failed at {left_batch_id} -> {right_batch.batch_id} "
@@ -199,7 +224,7 @@ class DocumentStitcher:
             normalize_headings=self.config.normalize_headings,
             validate_latex=self.config.validate_latex,
             check_reading_order=self.config.check_reading_order,
-            keyframes_by_id=keyframes_by_id,
+            keyframes_by_id=crop_keyframes,
             assets_dir=assets_dir,
             warnings=warnings,
             photo_enhance=photo_enhance,
@@ -214,7 +239,7 @@ class DocumentStitcher:
         doc = MergedDocument(
             job_id=job_id,
             title=title,
-            source_video=source_video,
+            source_video=effective_source,
             detected_mode=detected_mode,
             blocks=merged_blocks,
             total_keyframes=len(unique_frame_ids),
@@ -223,5 +248,6 @@ class DocumentStitcher:
             healed_boundaries=healed_boundaries,
             llm_arbitrated_boundaries=llm_arbitrated_boundaries,
             warnings=warnings,
+            privacy_view=privacy_view,
         )
         return doc, decisions

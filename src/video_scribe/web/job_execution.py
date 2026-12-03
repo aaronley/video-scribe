@@ -17,7 +17,13 @@ from typing import Any
 from pydantic import ValidationError
 
 from video_scribe.cancellation import CancelToken
-from video_scribe.config import AppConfig, RecognitionConfig
+from video_scribe.config import (
+    AppConfig,
+    PrivacyConfig,
+    RecognitionConfig,
+    merge_privacy_configs,
+    tighten_with_org_policy,
+)
 from video_scribe.export.pdf import pdf_engine_available
 from video_scribe.ingest.dewarp import DEWARP_MODES
 from video_scribe.pipeline import SelectionValidationError, _accepts_keyword, normalize_roi_norm
@@ -25,6 +31,7 @@ from video_scribe.recognition.openai_vlm import recognition_is_configured
 from video_scribe.revision import RevisionPatch, default_review_path
 from video_scribe.schemas.export import ExportFormat
 from video_scribe.schemas.pipeline import JobStatus
+from video_scribe.schemas.privacy import PrivacyMode
 from video_scribe.schemas.video import MotionMode
 from video_scribe.state.store import JobStore
 from video_scribe.web.http_security import atomic_write_json, has_unsafe_json_keys, next_tmp_seq
@@ -64,8 +71,48 @@ def build_job_config(base_config: AppConfig, opts: dict[str, Any]) -> AppConfig:
         new_ingest = new_ingest.model_copy(update={"photo_enhance": enhance})
         new_export = new_export.model_copy(update={"photo_enhance": enhance})
 
+    new_privacy = base_config.privacy
+    privacy_mode = opts.get("privacy_mode")
+    privacy_policy = opts.get("privacy_policy")
+    privacy_requested = bool(
+        (isinstance(privacy_mode, str) and privacy_mode.strip())
+        or privacy_policy is not None
+    )
+    if privacy_requested:
+        from video_scribe.web.privacy_views import load_org_locked_policy
+
+        new_privacy = PrivacyConfig.strict_default()
+    if isinstance(privacy_mode, str) and privacy_mode.strip():
+        try:
+            new_privacy = new_privacy.model_copy(
+                update={"mode": PrivacyMode(privacy_mode.strip().lower())}
+            )
+        except ValueError as exc:
+            raise ValueError(f"Invalid privacy mode {privacy_mode!r}") from exc
+    if privacy_policy is not None:
+        if isinstance(privacy_policy, str):
+            raise ValueError(
+                "Arbitrary filesystem privacy_policy paths are forbidden over HTTP"
+            )
+        if not isinstance(privacy_policy, dict):
+            raise ValueError("privacy_policy must be an inline policy object")
+        inline = PrivacyConfig.model_validate(privacy_policy).model_copy(
+            update={"enabled": True}
+        )
+        new_privacy = merge_privacy_configs([new_privacy, inline])
+    if privacy_requested:
+        new_privacy = tighten_with_org_policy(new_privacy, base_config.privacy)
+        locked = load_org_locked_policy()
+        if locked is not None:
+            new_privacy = tighten_with_org_policy(new_privacy, locked)
+
     return base_config.model_copy(
-        update={"ingest": new_ingest, "recognition": new_rec, "export": new_export}
+        update={
+            "ingest": new_ingest,
+            "recognition": new_rec,
+            "export": new_export,
+            "privacy": new_privacy,
+        }
     )
 
 
@@ -175,6 +222,8 @@ def build_submission_record(
             "generate_report": bool(merged_payload.get("generate_report", True)),
             "dedup_burst": dedup_burst,
             "dewarp": dewarp,
+            "privacy_mode": merged_payload.get("privacy_mode"),
+            "privacy_policy": merged_payload.get("privacy_policy"),
             **common_opts,
         },
     )
@@ -812,6 +861,8 @@ def prepare_revision_enqueue(
     rev_options: dict[str, Any] = {
         "operation": "revise_patch" if mode == "apply_patch" else "revise_vlm",
         "patch_path": str(patch_path) if patch_path is not None else None,
+        "privacy_mode": payload.get("privacy_mode"),
+        "privacy_policy": payload.get("privacy_policy"),
         **common_opts,
     }
     return patch_path, known_secrets, rev_options

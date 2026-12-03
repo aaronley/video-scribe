@@ -445,6 +445,10 @@ _HARNESS_TEMPLATE = """<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'unsafe-inline';
+               style-src 'unsafe-inline'; img-src 'self' data:;
+               font-src 'self' data:; connect-src 'none';" />
 <title>video-scribe mermaid harness</title>
 <script src="mermaid.min.js"></script>
 <style>
@@ -701,6 +705,7 @@ def render_mermaid_batch(
                 f"--user-data-dir={profile}",
                 f"--virtual-time-budget={budget_ms}",
                 "--dump-dom",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
             ]
             if _should_disable_browser_sandbox():
                 command.extend(["--no-sandbox", "--disable-dev-shm-usage"])

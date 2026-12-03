@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -342,6 +343,35 @@ def _build_markdown_toc(
     return "\n".join(lines)
 
 
+def _privacy_source_id(document: MergedDocument) -> str:
+    digest = hashlib.sha256(
+        f"{document.job_id}|{document.source_video}".encode()
+    ).hexdigest()
+    return f"opaque_{digest[:16]}"
+
+
+def _privacy_frontmatter(document: MergedDocument) -> str:
+    view = document.privacy_view
+    if view is None:
+        return ""
+    source = (
+        _privacy_source_id(document)
+        if view.view_kind == "sanitized"
+        else document.source_video
+    )
+    shareable = "true" if view.shareable_external else "false"
+    return (
+        "---\n"
+        f"privacy_view: {view.view_kind}\n"
+        f"policy_fingerprint: {view.policy_fingerprint}\n"
+        f"shareable_external: {shareable}\n"
+        f"restored: {'true' if view.restored else 'false'}\n"
+        f"origin_kind: {view.origin_kind}\n"
+        f"source_id: {source}\n"
+        "---\n"
+    )
+
+
 def render_markdown(
     document: MergedDocument,
     options: ExportOptions,
@@ -358,6 +388,9 @@ def render_markdown(
     image_map = mermaid_image_map or {}
     warnings: list[str] = []
     sections: list[str] = []
+    frontmatter = _privacy_frontmatter(document)
+    if frontmatter:
+        sections.append(frontmatter)
 
     title = " ".join(document.title.split())
     prepended_title = should_prepend_title(document)
@@ -532,10 +565,27 @@ def write_provenance(doc: MergedDocument, output_dir: Path) -> Path:
     """Write a traceable ``provenance.json`` mapping blocks to source frames."""
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
+    view = doc.privacy_view
+    source_video = (
+        _privacy_source_id(doc)
+        if view is not None and view.view_kind == "sanitized"
+        else doc.source_video
+    )
     payload = {
         "job_id": doc.job_id,
         "title": doc.title,
-        "source_video": doc.source_video,
+        "source_video": source_video,
+        "privacy_view": (
+            {
+                "view_kind": view.view_kind,
+                "policy_fingerprint": view.policy_fingerprint,
+                "restored": view.restored,
+                "shareable_external": view.shareable_external,
+                "origin_kind": view.origin_kind,
+            }
+            if view is not None
+            else None
+        ),
         "detected_mode": str(doc.detected_mode),
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "stats": {

@@ -108,7 +108,6 @@ class StudioJobManager:
         self._max_logs = max(1, int(max_logs))
         self._strict_ai_check = strict_ai_check
         self._settings_store = settings_store
-
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._jobs: dict[str, StudioJobRecord] = {}
@@ -120,7 +119,6 @@ class StudioJobManager:
         self._stopping = self._stopped = False
         self._heavy_worker: threading.Thread | None = None
         self._light_worker: threading.Thread | None = None
-
         self._upload_lock = threading.Lock()
         self._review_io_lock = threading.Lock()
         self._idempotency_lock = threading.Lock()
@@ -264,7 +262,6 @@ class StudioJobManager:
         upload_dir = (self._uploads_root / upload_id).resolve()
         if not upload_dir.is_relative_to(self._uploads_root):
             raise ValueError("Upload directory escapes uploads root")
-
         with self._upload_lock:
             if self._total_uploaded_files >= MAX_TOTAL_UPLOADS:
                 raise OverflowError("Server lifetime upload file limit exceeded")
@@ -279,7 +276,6 @@ class StudioJobManager:
             inflight_in_dir = sum(1 for p in self._inflight_uploads if p.parent == upload_dir)
             if existing_count + inflight_in_dir >= MAX_FILES_PER_UPLOAD:
                 raise OverflowError("Per-upload file limit exceeded")
-
             target, candidate_name = choose_unique_upload_target(
                 upload_dir, sanitized_filename, self._inflight_uploads
             )
@@ -404,13 +400,13 @@ class StudioJobManager:
         mode = str(payload.get("mode") or "").strip().lower()
         if mode not in _SUPPORTED_REVISION_MODES:
             raise ValueError(f"Invalid revision mode {mode!r}; use plan_only, apply_patch, or vlm")
-
         if mode == "plan_only":
             if self.is_stopping:
                 raise RuntimeError("Server is shutting down")
-            pipeline = self._instantiate_pipeline(self._base_config, lambda _msg: None)
+            pipeline = self._instantiate_pipeline(
+                self._base_config, lambda _msg: None, job_id=validated_id
+            )
             return build_plan_only_response(pipeline, validated_id, work_dir)
-
         target_out = eff_out if eff_out is not None else studio_out
         patch_path, known_secrets, rev_options = prepare_revision_enqueue(
             payload,
@@ -537,11 +533,19 @@ class StudioJobManager:
         job_config: AppConfig,
         progress_cb: Callable[[str], None],
         cancel_token: CancelToken | None = None,
+        job_id: str | None = None,
     ) -> Any:
         factory = self._pipeline_factory
+        from video_scribe.web import privacy_views
+
+        privacy_kwargs = privacy_views.build_pipeline_privacy_kwargs(self._work_root, job_id)
         if factory is None:
-            return VideoScribePipeline(job_config, work_root=self._work_root, progress=progress_cb)
+            return VideoScribePipeline(
+                job_config, work_root=self._work_root, progress=progress_cb, **privacy_kwargs
+            )
         kwargs: dict[str, Any] = {}
+        if _accepts_keyword(factory, "privacy_authorization"):
+            kwargs.update(privacy_kwargs)
         if _accepts_keyword(factory, "work_root"):
             kwargs["work_root"] = self._work_root
         if _accepts_keyword(factory, "progress"):
@@ -556,7 +560,7 @@ class StudioJobManager:
         job_config = self._build_job_config(record.options)
         record.append_log("Starting pipeline execution")
         pipeline = self._instantiate_pipeline(
-            job_config, record.append_log, cancel_token=cancel_token
+            job_config, record.append_log, cancel_token=cancel_token, job_id=record.job_id
         )
 
         def _set_stage(stage: str) -> None:
@@ -565,11 +569,7 @@ class StudioJobManager:
 
         def _mark_awaiting_pick() -> None:
             with self._lock:
-                record.status, record.stage, record.error = (
-                    "awaiting_pick",
-                    "awaiting_pick",
-                    None,
-                )
+                record.status, record.stage, record.error = "awaiting_pick", "awaiting_pick", None
                 record.updated_at = _utc_now_iso()
 
         execute_job_operation(
@@ -670,23 +670,19 @@ class StudioJobManager:
         )
         if err is not None:
             return err
-
         work_dir, studio_out, eff_out = self.resolve_job_dirs(job_id)
         validated_id = work_dir.name
         if not work_dir.is_dir() or not (work_dir / "state.db").is_file():
             return self._err_resp(HTTPStatus.NOT_FOUND, "job_not_found")
-
         with self._idempotency_lock:
             prev = self._idempotency_records.get((validated_id, clean_key))
             if prev is not None:
                 if prev[0] == payload_hash:
                     return HTTPStatus.ACCEPTED, dict(prev[1])
                 return self._err_resp(HTTPStatus.CONFLICT, "idempotency_conflict", "err.generic")
-
         with self._lock:
             if self._is_job_busy_locked(validated_id):
                 return self._err_resp(HTTPStatus.CONFLICT, "already_running", "err.generic")
-
         err, keep_ids, norm_roi, parsed_formats = validate_confirm_selection_and_formats(
             work_dir, basis, req_ids, payload.get("roi_norm"), payload.get("formats"),
             self._base_config.export.formats,
@@ -749,7 +745,9 @@ class StudioJobManager:
                 )
 
             parsed_formats = parse_export_formats_list(payload.get("formats"))
-            pipeline = self._instantiate_pipeline(self._base_config, lambda _m: None)
+            pipeline = self._instantiate_pipeline(
+                self._base_config, lambda _m: None, job_id=validated_id
+            )
             pipeline.reexport_job(
                 validated_id,
                 work_dir=work_dir,

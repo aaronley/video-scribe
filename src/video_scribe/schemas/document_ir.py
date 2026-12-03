@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from video_scribe.schemas.video import MotionMode
 
@@ -104,6 +105,7 @@ class DocumentBlock(BaseModel):
     continued_from_prev: bool = False
     provenance: ProvenanceRef | None = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    redaction_uncertain: bool = False
 
     @model_validator(mode="after")
     def _normalize_block_fields(self) -> DocumentBlock:
@@ -146,6 +148,32 @@ class BatchRecognitionResult(BaseModel):
         return self
 
 
+class PrivacyViewMetadata(BaseModel):
+    """Privacy view classification attached to MergedDocument (zero circular imports)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    view_kind: Literal["sanitized", "local_full"]
+    policy_fingerprint: str = Field(min_length=1)
+    restored: bool = False
+    shareable_external: bool = False
+    mapping_scope: str | None = None
+    origin_kind: Literal[
+        "local_pipeline",
+        "cloud_sanitized",
+        "untrusted_external_import",
+    ] = "local_pipeline"
+    unverified_block_ids: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_view_safety(self) -> PrivacyViewMetadata:
+        if (self.view_kind == "local_full" or self.restored) and self.shareable_external:
+            raise ValueError(
+                "local_full or restored views must never be marked shareable_external=True"
+            )
+        return self
+
+
 class MergedDocument(BaseModel):
     job_id: str
     title: str = ""
@@ -158,3 +186,4 @@ class MergedDocument(BaseModel):
     healed_boundaries: int = Field(default=0, ge=0)
     llm_arbitrated_boundaries: int = Field(default=0, ge=0)
     warnings: list[str] = Field(default_factory=list)
+    privacy_view: PrivacyViewMetadata | None = None

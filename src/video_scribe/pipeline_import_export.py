@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,15 +27,21 @@ from video_scribe.pipeline_common import (
     _accepts_keyword,
     _coerce_batch_entries,
     _is_full_roi,
+    _opaque_source_id,
+    _z1_frame_paths_from_store,
 )
+from video_scribe.privacy.models import PrivacyDecision
+from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.revision import RevisionError, load_revision_history
 from video_scribe.schemas.document_ir import (
     BatchRecognitionResult,
     BlockType,
     MergedDocument,
+    PrivacyViewMetadata,
 )
 from video_scribe.schemas.export import ExportFormat, ExportOptions, ExportResult
 from video_scribe.schemas.pipeline import JobStatus, StageName, StitchDecision
+from video_scribe.schemas.privacy import ReasonCode, SourceClassification
 from video_scribe.schemas.video import KeyframeRecord
 from video_scribe.state.store import JobStore
 
@@ -104,6 +111,73 @@ def validate_batches(
     return ordered
 
 
+_IMPORT_CREDENTIAL_RE = re.compile(
+    r"(sk-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"(?:password|passwd|secret|api[_-]?key)\s*[:=]\s*\S+)",
+    re.IGNORECASE,
+)
+
+
+def _apply_import_privacy(
+    host: PipelineHost,
+    store: JobStore,
+    manifest: Any,
+    batches: Sequence[BatchRecognitionResult],
+    document: MergedDocument,
+) -> MergedDocument:
+    """Mark imported documents untrusted and flag credential-looking content."""
+    privacy_config = host.config.privacy
+    if not privacy_config.enabled:
+        return document
+    policy = PrivacyPolicyEngine(privacy_config)
+    fingerprint = policy.policy_fingerprint
+    store.upsert_privacy_job(
+        job_id=manifest.job_id,
+        privacy_mode=privacy_config.mode,
+        state="imported",
+        source_classification=SourceClassification.UNKNOWN,
+        policy_fingerprint=fingerprint,
+    )
+    flagged: list[str] = []
+    for batch in batches:
+        for block in batch.blocks:
+            corpus = " ".join(
+                part
+                for part in (
+                    block.text,
+                    " ".join(block.table_headers),
+                    *((" ".join(row)) for row in block.table_rows),
+                    block.mermaid_code or "",
+                )
+                if part
+            )
+            if _IMPORT_CREDENTIAL_RE.search(corpus):
+                flagged.append(block.block_id)
+    warnings = list(document.warnings)
+    if flagged:
+        warnings.append(
+            "Imported batches contain possible credentials in blocks: "
+            + ", ".join(flagged[:20])
+        )
+        store.append_privacy_audit_event(
+            job_id=manifest.job_id,
+            event_type="INSPECT",
+            policy_fingerprint=fingerprint,
+            decision=PrivacyDecision.BLOCK,
+            reason_codes=(str(ReasonCode.CREDENTIAL_DETECTED),),
+        )
+    view = PrivacyViewMetadata(
+        view_kind="sanitized",
+        policy_fingerprint=fingerprint,
+        restored=False,
+        shareable_external=False,
+        origin_kind="untrusted_external_import",
+        unverified_block_ids=tuple(dict.fromkeys(flagged)),
+    )
+    return document.model_copy(update={"privacy_view": view, "warnings": warnings})
+
+
 def _stitch_and_export_imported_batches(
     host: PipelineHost,
     store: JobStore,
@@ -132,6 +206,22 @@ def _stitch_and_export_imported_batches(
                 if photo_enhance is not None
                 else host.config.ingest.photo_enhance
             )
+        if host.config.privacy.enabled:
+            privacy_policy = PrivacyPolicyEngine(host.config.privacy)
+            privacy_fingerprint = privacy_policy.policy_fingerprint
+            stitch_kwargs["privacy_view"] = PrivacyViewMetadata(
+                view_kind="sanitized",
+                policy_fingerprint=privacy_fingerprint,
+                restored=False,
+                shareable_external=False,
+                origin_kind="untrusted_external_import",
+            )
+            stitch_kwargs["z1_frame_paths"] = _z1_frame_paths_from_store(
+                store, manifest.job_id
+            )
+            stitch_kwargs["opaque_source_id"] = _opaque_source_id(
+                manifest.job_id, str(manifest.video_meta.path)
+            )
         stitched = stitcher.stitch(batches, **stitch_kwargs)
     finally:
         if host._active_arbiter is not None:
@@ -142,6 +232,7 @@ def _stitch_and_export_imported_batches(
         document, decisions = stitched
     else:
         document = stitched
+    document = _apply_import_privacy(host, store, manifest, batches, document)
     store.save_merged_document(document)
     host._write_stitch_decisions(store, decisions)
     refreshed = store.update_manifest(current_stage=StageName.STITCH)
@@ -265,14 +356,23 @@ def recrop_figures_for_export(
     work_dir: Path,
     staging_dir: Path,
     mode: EnhanceMode,
+    z1_frame_paths: Mapping[str, Path] | None = None,
 ) -> int:
-    """Re-crop valid figure blocks from pristine keyframes into ``staging_dir``."""
+    """Re-crop valid figure blocks into ``staging_dir`` (Z1-only for sanitized docs)."""
     work = Path(work_dir).resolve()
     keyframes_dir = (work / "keyframes").resolve()
     selected_frames_dir = (work / "selected_frames").resolve()
     assets_root = (work / "assets").resolve()
     staging_root = Path(staging_dir).resolve()
     by_id = {record.frame_id: record for record in keyframes}
+    sanitized = (
+        document.privacy_view is not None
+        and document.privacy_view.view_kind == "sanitized"
+    )
+    if sanitized and z1_frame_paths is None:
+        z1_frame_paths = _z1_frame_paths_from_store(
+            JobStore(work), document.job_id
+        )
     recropped = 0
     for block in document.blocks:
         if (
@@ -298,18 +398,29 @@ def recrop_figures_for_export(
         frame_id = block.figure_frame_id
         if not frame_id and block.provenance and block.provenance.frame_ids:
             frame_id = block.provenance.frame_ids[0]
-        record = by_id.get(frame_id) if frame_id else None
-        if record is None or not record.image_path or "\x00" in record.image_path:
-            continue
-        try:
-            source = Path(record.image_path).resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if not source.is_file() or not (
-            source.is_relative_to(keyframes_dir)
-            or source.is_relative_to(selected_frames_dir)
-        ):
-            continue
+        if sanitized:
+            z1_source = (z1_frame_paths or {}).get(frame_id) if frame_id else None
+            if z1_source is None:
+                continue
+            try:
+                source = Path(z1_source).resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if not source.is_file():
+                continue
+        else:
+            record = by_id.get(frame_id) if frame_id else None
+            if record is None or not record.image_path or "\x00" in record.image_path:
+                continue
+            try:
+                source = Path(record.image_path).resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if not source.is_file() or not (
+                source.is_relative_to(keyframes_dir)
+                or source.is_relative_to(selected_frames_dir)
+            ):
+                continue
         bbox = block.figure_bbox
         try:
             with Image.open(source) as opened:
@@ -571,7 +682,12 @@ def reexport_job(
     )
 
     if explicit_enhance and keyframes:
-        keyframes = _apply_selected_roi_paths(resolved_dir, keyframes)
+        sanitized = (
+            document.privacy_view is not None
+            and document.privacy_view.view_kind == "sanitized"
+        )
+        if not sanitized:
+            keyframes = _apply_selected_roi_paths(resolved_dir, keyframes)
         mode = EnhanceMode(
             str(
                 effective_enhance

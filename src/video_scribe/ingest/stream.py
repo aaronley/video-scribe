@@ -21,7 +21,7 @@ from video_scribe.cancellation import (
     raise_if_cancelled,
     run_cancellable_subprocess,
 )
-from video_scribe.ingest.probe import probe_video
+from video_scribe.ingest.probe import probe_video, validate_local_media_path
 from video_scribe.schemas.video import ROIBox, VideoMeta
 
 _STDERR_CAP_BYTES = 128 * 1024
@@ -144,7 +144,7 @@ def stream_gray_frames(
         raise ValueError("start_sec must be non-negative")
     if duration_sec is not None and duration_sec <= 0.0:
         return
-    path = Path(video_path)
+    path = validate_local_media_path(video_path, require_exists=False)
     video_meta = meta or probe_video(path)
     out_w, out_h = scan_frame_size(video_meta, width)
     frame_bytes = out_w * out_h
@@ -233,6 +233,7 @@ def _grab_gray_frame(
     width: int,
     cancel_token: CancelToken | None = None,
 ) -> np.ndarray | None:
+    path = validate_local_media_path(video_path, require_exists=False)
     out_w, out_h = scan_frame_size(meta, width)
     frame_bytes = out_w * out_h
     command = [
@@ -244,7 +245,7 @@ def _grab_gray_frame(
         "-ss",
         f"{max(timestamp_sec, 0.0):.6f}",
         "-i",
-        str(video_path),
+        str(path),
         "-frames:v",
         "1",
         "-vf",
@@ -294,7 +295,7 @@ def sample_gray_frames(
     """
     if num_samples <= 0:
         raise ValueError("num_samples must be strictly positive")
-    path = Path(video_path)
+    path = validate_local_media_path(video_path, require_exists=False)
     end_sec = max(0.0, meta.duration_sec * 0.98)
     timestamps: list[float] = []
     if num_samples == 1:
@@ -336,7 +337,7 @@ def capture_full_res_frame(
     if timestamp_sec < 0.0:
         raise ValueError("timestamp_sec must be non-negative")
 
-    path = Path(video_path)
+    path = validate_local_media_path(video_path, require_exists=False)
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -477,7 +478,7 @@ def capture_full_res_frames_batch(
     if not normalized_items:
         return []
 
-    path = Path(video_path)
+    path = validate_local_media_path(video_path, require_exists=False)
     chunks: list[list[tuple[int, float, Path]]] = []
     current: list[tuple[int, float, Path]] = []
     for entry in normalized_items:

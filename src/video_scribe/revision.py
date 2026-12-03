@@ -23,7 +23,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-import httpx
 from PIL import Image, UnidentifiedImageError
 from pydantic import (
     BaseModel,
@@ -34,13 +33,27 @@ from pydantic import (
     model_validator,
 )
 
-from video_scribe.config import RecognitionConfig
+from video_scribe.config import PrivacyConfig, RecognitionConfig
 from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
+from video_scribe.privacy.gateway import (
+    PrivacyGateway,
+    create_passthrough_sync_client,
+)
+from video_scribe.privacy.models import (
+    PrivacyDecision,
+    PrivacyError,
+    PrivacyPolicyError,
+)
+from video_scribe.privacy.validator import PrivacyValidator
 from video_scribe.recognition.openai_vlm import (
     VLMResponseError,
     _decode_json_object,
     build_auth_headers,
+    canonical_json_bytes,
+    dispatch_privacy_sync,
     encode_image_data_uri,
+    frozen_bytes_to_data_uri,
+    prepare_privacy_payload,
     recognition_is_configured,
 )
 from video_scribe.schemas.document_ir import (
@@ -49,6 +62,12 @@ from video_scribe.schemas.document_ir import (
     FigureType,
     MergedDocument,
     NormBBox,
+)
+from video_scribe.schemas.privacy import (
+    AuthorizationRecord,
+    ReasonCode,
+    RequestPurpose,
+    SourceClassification,
 )
 from video_scribe.schemas.video import KeyframeRecord
 from video_scribe.stitching import validate_mermaid_syntax
@@ -655,6 +674,7 @@ def apply_patch_to_document(
     keyframes: Sequence[KeyframeRecord] | Mapping[str, KeyframeRecord] = (),
     dry_run: bool = False,
     photo_enhance: str = "auto",
+    z1_frame_paths: Mapping[str, Path] | None = None,
 ) -> PatchOutcome:
     """Validate every edit in memory, then atomically write recropped PNGs."""
     if patch.job_id is not None and patch.job_id != document.job_id:
@@ -781,19 +801,32 @@ def apply_patch_to_document(
                         f"Block {candidate.block_id}: cannot crop without a figure_frame_id"
                     )
                 record = kf_map.get(frame_id)
-                if record is None:
-                    raise RevisionError(
-                        f"Block {candidate.block_id}: unknown keyframe {frame_id!r}"
-                    )
-                source = Path(record.image_path)
+                sanitized = (
+                    document.privacy_view is not None
+                    and document.privacy_view.view_kind == "sanitized"
+                )
+                if sanitized:
+                    z1_source = (z1_frame_paths or {}).get(frame_id)
+                    if z1_source is None:
+                        raise RevisionError(
+                            f"Block {candidate.block_id}: sanitized documents require "
+                            f"a Z1 frame for {frame_id!r}; no Z0 fallback is permitted"
+                        )
+                    source = Path(z1_source)
+                else:
+                    if record is None:
+                        raise RevisionError(
+                            f"Block {candidate.block_id}: unknown keyframe {frame_id!r}"
+                        )
+                    source = Path(record.image_path)
+                    if not _contained(source, keyframes_dir):
+                        raise RevisionError(
+                            f"Block {candidate.block_id}: keyframe escapes the "
+                            f"keyframes directory: {source}"
+                        )
                 if not source.is_file():
                     raise RevisionError(
                         f"Block {candidate.block_id}: keyframe image missing: {source}"
-                    )
-                if not _contained(source, keyframes_dir):
-                    raise RevisionError(
-                        f"Block {candidate.block_id}: keyframe escapes the "
-                        f"keyframes directory: {source}"
                     )
                 png = _crop_png(source, bbox, photo_enhance=photo_enhance)
                 name = _allocate_asset_name(
@@ -944,6 +977,9 @@ def cache_key(
     model_name: str,
     current_block: Mapping[str, Any],
     frame_ids: Sequence[str],
+    policy_fingerprint: str = "",
+    privacy_mode: bool = False,
+    frame_digest: str = "",
 ) -> str:
     canonical = json.dumps(
         current_block, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -959,16 +995,29 @@ def cache_key(
             ",".join(frame_ids),
         )
     )
+    if privacy_mode:
+        material = "|".join(
+            (material, str(policy_fingerprint), "privacy", frame_digest)
+        )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 class RevisionCache:
     """Per-job ``revision_cache.json`` with atomic entry persistence."""
 
-    def __init__(self, work_dir: Path, *, job_id: str) -> None:
+    def __init__(
+        self,
+        work_dir: Path,
+        *,
+        job_id: str,
+        policy_fingerprint: str = "",
+        privacy_mode: bool = False,
+    ) -> None:
         self.work_dir = Path(work_dir)
         self.job_id = job_id
         self.path = self.work_dir / "revision_cache.json"
+        self.policy_fingerprint = policy_fingerprint
+        self.privacy_mode = privacy_mode
         self._entries: dict[str, Any] = {}
         self._loaded = False
 
@@ -983,6 +1032,11 @@ class RevisionCache:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return
         if not isinstance(raw, dict) or raw.get("job_id") != self.job_id:
+            return
+        if self.privacy_mode and (
+            raw.get("privacy_mode") is not True
+            or raw.get("policy_fingerprint") != self.policy_fingerprint
+        ):
             return
         entries = raw.get("entries")
         if isinstance(entries, dict):
@@ -1007,6 +1061,8 @@ class RevisionCache:
             {
                 "schema": REVISION_CACHE_SCHEMA,
                 "job_id": self.job_id,
+                "privacy_mode": self.privacy_mode,
+                "policy_fingerprint": self.policy_fingerprint,
                 "entries": self._entries,
             },
         )
@@ -1023,6 +1079,7 @@ class RevisionRequest:
     review_note: str
     block: DocumentBlock
     keyframe_paths: list[Path] = field(default_factory=list)
+    keyframe_ids: list[str] = field(default_factory=list)
     context_before: str = ""
     context_after: str = ""
     model_name: str = ""
@@ -1048,11 +1105,65 @@ def _parse_json_object(text: str) -> dict[str, Any]:
         raise RevisionError(f"Reviser response did not contain a valid JSON object: {exc}") from exc
 
 
+_REVISION_FIELD_ALLOWLIST: tuple[str, ...] = (
+    "block_type",
+    "text",
+    "table_headers",
+    "table_rows",
+    "equation_display",
+    "confidence",
+    "heading_level",
+    "heading_numbering",
+    "code_language",
+    "figure_type",
+    "figure_bbox",
+    "figure_frame_id",
+    "mermaid_code",
+)
+
+
+def _revision_block_dto(block: DocumentBlock) -> dict[str, Any]:
+    """Return the minimal whitelisted block payload (never provenance/local paths)."""
+    data = block.model_dump(mode="json")
+    dto: dict[str, Any] = {}
+    for field_name in _REVISION_FIELD_ALLOWLIST:
+        value = data.get(field_name)
+        if value in (None, "", [], {}):
+            continue
+        dto[field_name] = value
+    return dto
+
+
 class OpenAIBlockReviser:
     """Minimal vision chat block reviser (OpenAI-compatible endpoints)."""
 
-    def __init__(self, config: RecognitionConfig, *, client: httpx.Client | None = None) -> None:
-        if not recognition_is_configured(config):
+    def __init__(
+        self,
+        config: RecognitionConfig,
+        *,
+        client: Any | None = None,
+        transport: Any | None = None,
+        privacy_gateway: PrivacyGateway | None = None,
+        privacy_authorization: AuthorizationRecord | None = None,
+        privacy_config: PrivacyConfig | None = None,
+        privacy_validator: PrivacyValidator | None = None,
+        source_classification: SourceClassification = SourceClassification.UNKNOWN,
+        cancel_token: Any | None = None,
+        z1_frame_bytes_by_id: Mapping[str, bytes] | None = None,
+    ) -> None:
+        self.privacy_gateway = privacy_gateway
+        self.privacy_authorization = privacy_authorization
+        self.privacy_config = privacy_config
+        self.privacy_validator = privacy_validator
+        self.source_classification = source_classification
+        self.cancel_token = cancel_token
+        self.z1_frame_bytes_by_id: dict[str, bytes] = dict(z1_frame_bytes_by_id or {})
+        self._transport = transport
+        self._privacy_enabled = bool(
+            privacy_gateway is not None
+            or (privacy_config is not None and privacy_config.enabled)
+        )
+        if not self._privacy_enabled and not recognition_is_configured(config):
             raise RevisionError("No VLM API key configured for block revision")
         self.config = config
         self._client = client
@@ -1061,11 +1172,12 @@ class OpenAIBlockReviser:
     def model_name(self) -> str:
         return self.config.model
 
-    def _get_client(self) -> httpx.Client:
+    def _get_client(self) -> Any:
         if self._client is None:
-            self._client = httpx.Client(
-                timeout=httpx.Timeout(self.config.request_timeout_sec),
+            self._client = create_passthrough_sync_client(
+                timeout=self.config.request_timeout_sec,
                 headers=build_auth_headers(self.config),
+                transport=self._transport,
             )
         return self._client
 
@@ -1075,30 +1187,13 @@ class OpenAIBlockReviser:
             self._client = None
 
     def __call__(self, request: RevisionRequest) -> BlockPatch:
-        block_json = json.dumps(
-            request.block.model_dump(mode="json"), ensure_ascii=False
-        )
         content: list[dict[str, Any]] = [
             {
                 "type": "text",
-                "text": (
-                    f"Block id: {request.block_id}\n"
-                    f"Current block JSON: {block_json}\n"
-                    f"Reviewer status: {request.status or 'none'}\n"
-                    f"Reviewer note: {request.review_note or '(none)'}\n"
-                    f"Previous block: {request.context_before or '(none)'}\n"
-                    f"Next block: {request.context_after or '(none)'}"
-                ),
+                "text": self._build_prompt_text(request),
             }
         ]
-        for path in request.keyframe_paths[:4]:
-            if path.is_file():
-                image_url: dict[str, Any] = {
-                    "url": encode_image_data_uri(path, self.config),
-                }
-                if self.config.image_detail != "omit":
-                    image_url["detail"] = self.config.image_detail
-                content.append({"type": "image_url", "image_url": image_url})
+        content.extend(self._build_image_entries(request))
         payload = {
             "model": self.config.model,
             "temperature": self.config.temperature,
@@ -1108,17 +1203,11 @@ class OpenAIBlockReviser:
                 {"role": "user", "content": content},
             ],
         }
-        try:
-            response = self._get_client().post(
-                f"{self.config.base_url.rstrip('/')}/chat/completions", json=payload
-            )
-        except httpx.HTTPError as exc:
+        response = self._send(payload, request)
+        status = response.status_code
+        if status >= 400:
             raise RevisionError(
-                f"Block reviser request failed: {type(exc).__name__}"
-            ) from exc
-        if response.status_code >= 400:
-            raise RevisionError(
-                f"Block reviser request failed with HTTP {response.status_code}"
+                f"Block reviser request failed with HTTP {status}"
             )
         try:
             body = response.json()
@@ -1141,6 +1230,89 @@ class OpenAIBlockReviser:
             return BlockPatch.model_validate(parsed)
         except ValidationError as exc:
             raise RevisionError(f"Reviser returned an invalid patch: {exc}") from exc
+
+    def _build_prompt_text(self, request: RevisionRequest) -> str:
+        if self._privacy_enabled:
+            block_json = json.dumps(
+                _revision_block_dto(request.block), ensure_ascii=False
+            )
+        else:
+            block_json = json.dumps(
+                request.block.model_dump(mode="json"), ensure_ascii=False
+            )
+        return (
+            f"Block id: {request.block_id}\n"
+            f"Current block JSON: {block_json}\n"
+            f"Reviewer status: {request.status or 'none'}\n"
+            f"Reviewer note: {request.review_note or '(none)'}\n"
+            f"Previous block: {request.context_before or '(none)'}\n"
+            f"Next block: {request.context_after or '(none)'}"
+        )
+
+    def _build_image_entries(self, request: RevisionRequest) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        if self._privacy_enabled:
+            for frame_id in request.keyframe_ids[:4]:
+                frozen = self.z1_frame_bytes_by_id.get(frame_id)
+                if not frozen:
+                    raise PrivacyPolicyError(
+                        f"Missing frozen Z1 bytes for keyframe {frame_id}",
+                        reason_codes=(ReasonCode.RESIDUAL_SENSITIVE_CONTENT,),
+                        decision=PrivacyDecision.BLOCK,
+                    )
+                entries.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": frozen_bytes_to_data_uri(frozen)},
+                    }
+                )
+            return entries
+        for path in request.keyframe_paths[:4]:
+            if path.is_file():
+                image_url: dict[str, Any] = {
+                    "url": encode_image_data_uri(path, self.config),
+                }
+                if self.config.image_detail != "omit":
+                    image_url["detail"] = self.config.image_detail
+                entries.append({"type": "image_url", "image_url": image_url})
+        return entries
+
+    def _send(self, payload: dict[str, Any], request: RevisionRequest) -> Any:
+        endpoint = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        if not self._privacy_enabled:
+            try:
+                return self._get_client().post(endpoint, json=payload)
+            except PrivacyError:
+                raise
+            except Exception as exc:
+                raise RevisionError(
+                    f"Block reviser request failed: {type(exc).__name__}"
+                ) from exc
+        gateway = self.privacy_gateway
+        if gateway is None:
+            raise PrivacyPolicyError(
+                "Privacy mode requires a PrivacyGateway for block revision",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+        outbound = prepare_privacy_payload(
+            gateway=gateway,
+            url=endpoint,
+            model_id=self.config.model,
+            purpose=RequestPurpose.BLOCK_REVISION,
+            body_bytes=canonical_json_bytes(payload),
+            content_type="application/json",
+            api_key=(self.config.api_key or "").strip(),
+            job_id=request.job_id,
+        )
+        return dispatch_privacy_sync(
+            gateway=gateway,
+            validator=self.privacy_validator,
+            payload=outbound,
+            authorization=self.privacy_authorization,
+            source_classification=self.source_classification,
+            cancel_token=self.cancel_token,
+        )
 
 
 def default_review_path(work_dir: str | Path) -> Path:

@@ -9,8 +9,9 @@ import subprocess
 import time
 import zipfile
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from docx import Document as DocxDocument
@@ -519,6 +520,118 @@ def _pandoc_executable() -> str | None:
     return shutil.which("pandoc")
 
 
+@lru_cache(maxsize=4)
+def _pandoc_supports_sandbox(executable: str) -> bool:
+    try:
+        completed = subprocess.run(
+            [executable, "--help"],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    help_text = f"{completed.stdout or ''}\n{completed.stderr or ''}"
+    return "--sandbox" in help_text
+
+
+_REMOTE_URI_RE = re.compile(r"^(?:https?|ftp|file|data):", re.IGNORECASE)
+_MD_IMAGE_RE = re.compile(
+    r"!\[[^\]]*\]\(\s*(?:<(?P<angle>[^>\r\n]+)>|(?P<url>[^)\s]+))[^)]*\)",
+    re.IGNORECASE,
+)
+_MD_REF_DEF_RE = re.compile(
+    r"^[ \t]{0,3}\[[^\]]+\]:[ \t]*"
+    r"(?:<(?P<angle>[^>\r\n]+)>|(?P<url>\S+))[^\r\n]*",
+    re.MULTILINE,
+)
+_HTML_RESOURCE_TAG_RE = re.compile(
+    r"<(?:img|source|iframe|object|embed|video|audio)\b[^>]*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_RESOURCE_ATTR_RE = re.compile(
+    r"\b(?:src|href|data|poster)\s*=\s*"
+    r"(?:\"(?P<double>[^\"]*)\"|'(?P<single>[^']*)'|(?P<bare>[^\s>]+))",
+    re.IGNORECASE,
+)
+
+
+def _is_external_resource(url: str | None) -> bool:
+    value = (url or "").strip().strip("<>").strip()
+    if not value:
+        return False
+    if value.startswith("//") or value.startswith("\\\\"):
+        return True
+    return bool(_REMOTE_URI_RE.match(value))
+
+
+def _strip_external_resources(text: str) -> tuple[str, int]:
+    """Replace remote/absolute resource references with a safe plain-text placeholder."""
+    blocked = 0
+    output: list[str] = []
+    buffer: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_length = 0
+
+    def _md_repl(match: re.Match[str]) -> str:
+        nonlocal blocked
+        url = match.group("angle") or match.group("url")
+        if _is_external_resource(url):
+            blocked += 1
+            return "[blocked external resource]"
+        return match.group(0)
+
+    def _ref_repl(match: re.Match[str]) -> str:
+        nonlocal blocked
+        url = match.group("angle") or match.group("url")
+        if _is_external_resource(url):
+            blocked += 1
+            return "[blocked external resource]"
+        return match.group(0)
+
+    def _html_repl(match: re.Match[str]) -> str:
+        nonlocal blocked
+        tag = match.group(0)
+        for attr in _HTML_RESOURCE_ATTR_RE.finditer(tag):
+            url = attr.group("double") or attr.group("single") or attr.group("bare")
+            if _is_external_resource(url):
+                blocked += 1
+                return "[blocked external resource]"
+        return tag
+
+    def _flush() -> None:
+        if not buffer:
+            return
+        chunk = "".join(buffer)
+        buffer.clear()
+        chunk = _MD_IMAGE_RE.sub(_md_repl, chunk)
+        chunk = _MD_REF_DEF_RE.sub(_ref_repl, chunk)
+        chunk = _HTML_RESOURCE_TAG_RE.sub(_html_repl, chunk)
+        output.append(chunk)
+
+    for line in text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if in_fence:
+            output.append(line)
+            if _fence_closes(stripped, fence_char, fence_length):
+                in_fence = False
+            continue
+        opening = _fence_opening(stripped)
+        if opening is not None:
+            _flush()
+            in_fence = True
+            fence_char, fence_length = opening
+            output.append(line)
+            continue
+        buffer.append(line)
+    _flush()
+    return "".join(output), blocked
+
+
 def _write_pandoc_input(
     document: MergedDocument,
     options: ExportOptions,
@@ -527,6 +640,7 @@ def _write_pandoc_input(
     *,
     mermaid_png_map: Mapping[int, str] | None = None,
     render_mermaid: bool = False,
+    privacy_mode: bool = False,
 ) -> Path:
     asset_names = _assets_exist(output)
     text, markdown_warnings = render_markdown(
@@ -540,6 +654,12 @@ def _write_pandoc_input(
         include_toc=False,
     )
     warnings.extend(markdown_warnings)
+    if privacy_mode:
+        text, blocked = _strip_external_resources(text)
+        if blocked:
+            warnings.append(
+                f"Privacy Shield blocked {blocked} external resource reference(s)"
+            )
     prepared = _prepare_pandoc_markdown(text)
     path = output / f".{output_stem(document)}.pandoc-input.md"
     path.write_text(prepared, encoding="utf-8")
@@ -609,7 +729,14 @@ def _run_pandoc(
     *,
     include_toc: bool = False,
     cancel_token: CancelToken | None = None,
+    privacy_mode: bool = False,
 ) -> bool:
+    if privacy_mode and not _pandoc_supports_sandbox(pandoc):
+        warnings.append(
+            "Pandoc does not support --sandbox; refusing an unrestricted conversion "
+            "in Privacy Shield mode (offline python-docx fallback)"
+        )
+        return False
     resource_paths = [str(output), str(output / "assets"), str(markdown_path.parent)]
     command = [
         pandoc,
@@ -622,6 +749,8 @@ def _run_pandoc(
         str(target),
         f"--resource-path={os.pathsep.join(resource_paths)}",
     ]
+    if privacy_mode:
+        command.append("--sandbox")
     if include_toc:
         command += ["--toc", "--toc-depth=3"]
     if options.docx_reference_path:
@@ -1241,12 +1370,16 @@ def export_docx(
     mermaid_renderer: MermaidRendererFn | None = None,
     sync_source_assets: bool = True,
     include_toc: bool = False,
+    privacy_mode: bool | None = None,
     cancel_token: CancelToken | None = None,
 ) -> ExportArtifact:
     """Export Word, preferring Pandoc when available and falling back to python-docx."""
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     warnings: list[str] = []
+    effective_privacy_mode = (
+        doc.privacy_view is not None if privacy_mode is None else bool(privacy_mode)
+    )
     if sync_source_assets:
         _synced, asset_warnings = sync_assets(source_assets_dir, output)
         warnings.extend(asset_warnings)
@@ -1295,6 +1428,8 @@ def export_docx(
                 and Path(markdown_path).is_file()
             ):
                 raw_markdown = Path(markdown_path).read_text(encoding="utf-8")
+                if effective_privacy_mode:
+                    raw_markdown, _blocked = _strip_external_resources(raw_markdown)
                 prepared_markdown = _prepare_pandoc_markdown(raw_markdown)
                 if prepared_markdown != raw_markdown:
                     pandoc_input = output / f".{output_stem(doc)}.pandoc-input.md"
@@ -1310,28 +1445,20 @@ def export_docx(
                     warnings,
                     mermaid_png_map=png_map,
                     render_mermaid=effective_render_mermaid,
+                    privacy_mode=effective_privacy_mode,
                 )
                 temporary_input = pandoc_input
+            pandoc_kwargs: dict[str, Any] = {}
             if include_toc:
-                if cancel_token is not None:
-                    pandoc_ok = _run_pandoc(
-                        pandoc, pandoc_input, target, output, options, warnings,
-                        include_toc=True, cancel_token=cancel_token,
-                    )
-                else:
-                    pandoc_ok = _run_pandoc(
-                        pandoc, pandoc_input, target, output, options, warnings,
-                        include_toc=True,
-                    )
-            elif cancel_token is not None:
-                pandoc_ok = _run_pandoc(
-                    pandoc, pandoc_input, target, output, options, warnings,
-                    cancel_token=cancel_token,
-                )
-            else:
-                pandoc_ok = _run_pandoc(
-                    pandoc, pandoc_input, target, output, options, warnings,
-                )
+                pandoc_kwargs["include_toc"] = True
+            if cancel_token is not None:
+                pandoc_kwargs["cancel_token"] = cancel_token
+            if effective_privacy_mode:
+                pandoc_kwargs["privacy_mode"] = True
+            pandoc_ok = _run_pandoc(
+                pandoc, pandoc_input, target, output, options, warnings,
+                **pandoc_kwargs,
+            )
             if pandoc_ok:
                 custom_reference = bool(options.docx_reference_path) and Path(
                     str(options.docx_reference_path)

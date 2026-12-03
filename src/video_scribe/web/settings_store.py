@@ -16,19 +16,19 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx
 from PIL import Image
 
 from video_scribe.config import (
     PROVIDER_PRESETS,
     AppConfig,
+    PrivacyConfig,
     RecognitionConfig,
     parse_studio_env_key,
     studio_fallback_disabled,
@@ -36,6 +36,12 @@ from video_scribe.config import (
 )
 from video_scribe.ingest.subtitles import redact_secrets
 from video_scribe.presets import PRESETS_BY_ID, STUDIO_PRESETS
+from video_scribe.privacy import (
+    PrivacyError,
+    PrivacyGateway,
+    PrivacyPolicyEngine,
+    create_passthrough_sync_client,
+)
 from video_scribe.recognition.openai_vlm import (
     _model_is_available,
     build_auth_headers,
@@ -45,6 +51,7 @@ from video_scribe.recognition.sidecar import (
     _extract_models_from_payload,
     normalize_sidecar_root_url,
 )
+from video_scribe.schemas.privacy import RequestPurpose
 
 _is_studio_fallback_disabled = studio_fallback_disabled
 
@@ -1065,7 +1072,10 @@ def _classify_transport_error(
 ) -> tuple[str, str]:
     detail = _scrub_detail(f"{type(exc).__name__}: {exc}", secrets_list)
     lowered = detail.lower()
-    if isinstance(exc, httpx.TimeoutException) or _has_exception_in_chain(exc, TimeoutError):
+    if (
+        any(cls.__name__ == "TimeoutException" for cls in type(exc).__mro__)
+        or _has_exception_in_chain(exc, TimeoutError)
+    ):
         return "timeout", detail
     if _has_exception_in_chain(exc, ssl.SSLError) or any(
         tok in lowered for tok in ("ssl", "tls", "certificate verify", "wrong version number")
@@ -1089,7 +1099,7 @@ def _classify_transport_error(
     return "unknown", detail
 
 
-def _extract_error_message(response: httpx.Response) -> str:
+def _extract_error_message(response: Any) -> str:
     try:
         payload = response.json()
     except ValueError:
@@ -1108,7 +1118,7 @@ def _extract_error_message(response: httpx.Response) -> str:
 
 
 def _classify_http_failure(
-    response: httpx.Response,
+    response: Any,
     *,
     group: str,
     preset: str,
@@ -1167,6 +1177,170 @@ def _classify_http_failure(
     return "unknown", detail, None
 
 
+def _privacy_probe_gateway(config: PrivacyConfig) -> PrivacyGateway:
+    """Build a throwaway gateway for policy-checked connectivity probes."""
+    from video_scribe.state.store import JobStore
+
+    probe_root = Path(tempfile.mkdtemp(prefix="vs-privacy-probe-"))
+    return PrivacyGateway(
+        store=JobStore(probe_root),
+        config=config,
+        policy_engine=PrivacyPolicyEngine(config),
+    )
+
+
+def _diagnose_via_privacy_gateway(
+    gateway: PrivacyGateway,
+    *,
+    validated_url: str,
+    rec: RecognitionConfig,
+    provider: str,
+    preset_id: str,
+    resolved_group: str,
+    app_name: str,
+    probe: str,
+    headers: Mapping[str, str],
+    clamped_timeout: float,
+    secrets_list: Sequence[str],
+    fingerprint: str,
+    destination_id: str | None,
+) -> dict[str, Any]:
+    """Connectivity diagnostics routed through the privacy gateway.
+
+    Only GET probes are issued: a vision POST needs an approved outbound
+    payload, so privacy mode reports ``supports_vision=None`` instead of
+    guessing from an unapproved request.
+    """
+    started = time.perf_counter()
+    if provider == "sidecar":
+        root_url = normalize_sidecar_root_url(validated_url)
+        resp = gateway.probe(
+            f"{root_url}/health",
+            model_id=rec.model,
+            purpose=RequestPurpose.ENDPOINT_PROBE,
+            destination_id=destination_id,
+            timeout=clamped_timeout,
+            headers=headers,
+        )
+        if resp.status_code == 404:
+            resp = gateway.probe(
+                f"{root_url}/v1/models",
+                model_id=rec.model,
+                purpose=RequestPurpose.ENDPOINT_PROBE,
+                destination_id=destination_id,
+                timeout=clamped_timeout,
+                headers=headers,
+            )
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        if resp.status_code != 200:
+            code, detail, sup_vis = _classify_http_failure(
+                resp,
+                group=resolved_group,
+                preset=preset_id,
+                base_url=validated_url,
+                is_vision_step=False,
+                secrets_list=secrets_list,
+            )
+            return _diag_response(
+                ok=False,
+                code=code,
+                app_name=app_name,
+                model=rec.model,
+                latency_ms=latency_ms,
+                supports_vision=sup_vis,
+                fingerprint=fingerprint,
+                detail_safe=detail,
+            )
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = {}
+        if isinstance(payload, dict) and "status" in payload:
+            st = str(payload.get("status") or "").strip().lower()
+            if st not in {"ok", "healthy", "ready"}:
+                return _diag_response(
+                    ok=False,
+                    code="ocr_not_running",
+                    app_name=app_name,
+                    model=rec.model,
+                    latency_ms=latency_ms,
+                    fingerprint=fingerprint,
+                    detail_safe=_scrub_detail(f"Unhealthy sidecar status: {st}", secrets_list),
+                )
+        return _diag_response(
+            ok=True,
+            code="ok",
+            app_name=app_name,
+            model=rec.model,
+            latency_ms=latency_ms,
+            model_detected=rec.model,
+            models=_extract_models_from_payload(payload),
+            supports_vision=True,
+            fingerprint=fingerprint,
+        )
+
+    models_resp = gateway.probe(
+        f"{validated_url}/models",
+        model_id=rec.model,
+        purpose=RequestPurpose.ENDPOINT_PROBE,
+        destination_id=destination_id,
+        timeout=clamped_timeout,
+        headers=headers,
+    )
+    latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    if models_resp.status_code != 200:
+        code, detail, sup_vis = _classify_http_failure(
+            models_resp,
+            group=resolved_group,
+            preset=preset_id,
+            base_url=validated_url,
+            is_vision_step=False,
+            secrets_list=secrets_list,
+        )
+        return _diag_response(
+            ok=False,
+            code=code,
+            app_name=app_name,
+            model=rec.model,
+            latency_ms=latency_ms,
+            supports_vision=sup_vis,
+            fingerprint=fingerprint,
+            detail_safe=detail,
+        )
+    try:
+        models_payload = models_resp.json()
+    except ValueError:
+        models_payload = {}
+    models = _extract_models_from_payload(models_payload)
+    if rec.model and models and not _model_is_available(rec.model, models):
+        missing_code = (
+            "local_model_missing"
+            if (resolved_group == "local" or is_local_endpoint(validated_url))
+            else "model_not_found"
+        )
+        return _diag_response(
+            ok=False,
+            code=missing_code,
+            app_name=app_name,
+            model=rec.model,
+            latency_ms=latency_ms,
+            models=models,
+            fingerprint=fingerprint,
+            detail_safe=f"Model {rec.model!r} not in /models list",
+        )
+    return _diag_response(
+        ok=True,
+        code="ok",
+        app_name=app_name,
+        model=rec.model,
+        latency_ms=latency_ms,
+        model_detected=rec.model,
+        models=models,
+        supports_vision=None,
+        fingerprint=fingerprint,
+    )
+
+
 def diagnose_vlm_connection(
     *,
     group: str = "cloud",
@@ -1176,9 +1350,11 @@ def diagnose_vlm_connection(
     api_key: str = "",
     probe: str = "vision",
     timeout_sec: float = 15.0,
-    transport: httpx.BaseTransport | None = None,
+    transport: Any = None,
     known_secrets: Sequence[str] = (),
     fingerprint: str = "",
+    privacy_config: PrivacyConfig | None = None,
+    privacy_gateway: PrivacyGateway | None = None,
 ) -> dict[str, Any]:
     """Run plain-language 15s VLM connectivity (+ 32x32 PNG vision) diagnostics."""
     preset_id = (preset or "custom").strip().lower()
@@ -1205,6 +1381,21 @@ def diagnose_vlm_connection(
             detail_safe=_scrub_detail(str(exc), secrets_list),
         )
 
+    privacy_enabled = privacy_config is not None and (
+        bool(privacy_config.enabled) or privacy_config.mode.value == "offline"
+    )
+    if privacy_enabled:
+        assert privacy_config is not None
+        if privacy_config.mode.value == "offline":
+            return _diag_response(
+                ok=False,
+                code="OFFLINE_MODE",
+                app_name=app_name,
+                model=resolved_model,
+                latency_ms=None,
+                fingerprint=fingerprint,
+                detail_safe="Offline mode forbids all network connectivity checks.",
+            )
     requires_key = bool(preset_meta.get("requires_key", True))
     if preset_id == "custom" and is_local_endpoint(validated_url):
         requires_key = False
@@ -1227,12 +1418,64 @@ def diagnose_vlm_connection(
     )
     headers = build_auth_headers(rec)
     clamped_timeout = max(1.0, min(60.0, float(timeout_sec)))
+
+    probe_gateway: PrivacyGateway | None = None
+    destination_id: str | None = None
+    if privacy_enabled:
+        assert privacy_config is not None
+        probe_gateway = privacy_gateway or _privacy_probe_gateway(privacy_config)
+        if probe_gateway.policy_engine.is_offline:
+            return _diag_response(
+                ok=False,
+                code="OFFLINE_MODE",
+                app_name=app_name,
+                model=resolved_model,
+                latency_ms=None,
+                fingerprint=fingerprint,
+                detail_safe="Offline mode forbids all network connectivity checks.",
+            )
+        try:
+            _, destination = probe_gateway.policy_engine.normalize_and_check_destination(
+                validated_url,
+                model_id=rec.model or "default",
+                purpose=RequestPurpose.ENDPOINT_PROBE,
+            )
+        except PrivacyError as exc:
+            return _diag_response(
+                ok=False,
+                code="UNAPPROVED_DESTINATION",
+                app_name=app_name,
+                model=resolved_model,
+                latency_ms=None,
+                fingerprint=fingerprint,
+                detail_safe=_scrub_detail(str(exc), secrets_list),
+            )
+        destination_id = destination.destination_id
+        auth_header = headers.get("Authorization") or headers.get("authorization") or ""
+        if auth_header:
+            probe_gateway.bind_credential(destination_id, auth_header)
+
     started = time.perf_counter()
 
     try:
-        with httpx.Client(
-            timeout=httpx.Timeout(clamped_timeout),
-            follow_redirects=False,
+        if privacy_enabled and probe_gateway is not None:
+            return _diagnose_via_privacy_gateway(
+                probe_gateway,
+                validated_url=validated_url,
+                rec=rec,
+                provider=provider,
+                preset_id=preset_id,
+                resolved_group=resolved_group,
+                app_name=app_name,
+                probe=probe,
+                headers=headers,
+                clamped_timeout=clamped_timeout,
+                secrets_list=secrets_list,
+                fingerprint=fingerprint,
+                destination_id=destination_id,
+            )
+        with create_passthrough_sync_client(
+            timeout=clamped_timeout,
             headers=headers,
             transport=transport,
         ) as client:

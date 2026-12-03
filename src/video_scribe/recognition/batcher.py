@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
 from video_scribe.config import RecognitionConfig
+from video_scribe.privacy.models import PrivacyContext, PrivacyPolicyError
 from video_scribe.recognition.base import RecognizerBackend
 from video_scribe.recognition.prompts import SYSTEM_PROMPT, build_anchor_context
 from video_scribe.schemas.document_ir import BatchRecognitionResult
@@ -19,6 +20,7 @@ from video_scribe.schemas.video import KeyframeRecord, MotionMode
 from video_scribe.state.store import JobStore
 
 CACHE_FINGERPRINT_VERSION = "v1"
+PRIVACY_CACHE_FINGERPRINT_VERSION = "v2"
 
 
 def _effective_photo_enhance(
@@ -34,8 +36,15 @@ def compute_recognition_cache_fingerprint(
     *,
     prompt_text: str | None = None,
     photo_enhance: str | None = None,
+    privacy_context: PrivacyContext | None = None,
 ) -> str:
-    """Hash every input that changes batch semantics, excluding secrets/endpoints."""
+    """Hash every input that changes batch semantics, excluding secrets/endpoints.
+
+    With ``privacy_context.enabled`` the digest is versioned as ``v2`` and binds
+    the policy fingerprint, mode, authorization, and artifact hashes. A privacy
+    context with a blank policy fingerprint fails closed instead of silently
+    falling back to the legacy v1 digest.
+    """
     prompt = SYSTEM_PROMPT if prompt_text is None else prompt_text
     payload = {
         "provider": str(config.provider).strip().lower(),
@@ -47,9 +56,17 @@ def compute_recognition_cache_fingerprint(
         "temperature": round(float(config.temperature), 4),
         "anchor_mode": bool(config.use_sequential_anchor or config.concurrency == 1),
     }
+    version = CACHE_FINGERPRINT_VERSION
+    if privacy_context is not None and privacy_context.enabled:
+        if not privacy_context.policy_fingerprint.strip():
+            raise PrivacyPolicyError(
+                "privacy-enabled recognition requires a non-empty policy fingerprint"
+            )
+        payload["privacy"] = privacy_context.to_fingerprint_dict()
+        version = PRIVACY_CACHE_FINGERPRINT_VERSION
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-    return f"{CACHE_FINGERPRINT_VERSION}:{digest}"
+    return f"{version}:{digest}"
 
 
 def cache_fingerprint_matches(
@@ -120,6 +137,8 @@ class BatchRecognizer:
         progress: Callable[[str], None] | None = None,
         cancel_token: CancelToken | None = None,
         cache_fingerprint: str | None = None,
+        privacy_context: PrivacyContext | None = None,
+        privacy_enabled: bool = False,
     ) -> None:
         self.backend = backend
         self.store = store
@@ -128,11 +147,51 @@ class BatchRecognizer:
         self._progress = progress or (lambda _message: None)
         self.cancel_token = cancel_token
         self._backend_closed = False
-        self.cache_fingerprint = (
-            cache_fingerprint.strip()
-            if cache_fingerprint is not None and cache_fingerprint.strip()
-            else compute_recognition_cache_fingerprint(config)
+        if privacy_enabled and privacy_context is None:
+            raise PrivacyPolicyError(
+                "privacy_enabled=True requires a PrivacyContext; refusing to "
+                "fall back to an unbound recognition cache fingerprint"
+            )
+        self.privacy_context = privacy_context
+        privacy_on = bool(
+            privacy_enabled or (privacy_context is not None and privacy_context.enabled)
         )
+        self.privacy_enabled = privacy_on
+        if privacy_on:
+            if privacy_context is None or not privacy_context.enabled:
+                raise PrivacyPolicyError(
+                    "privacy enabled requires an enabled PrivacyContext; refusing "
+                    "to reuse a non-privacy recognition cache fingerprint"
+                )
+            if not privacy_context.policy_fingerprint.strip():
+                raise PrivacyPolicyError(
+                    "privacy enabled requires a non-empty policy_fingerprint"
+                )
+            expected = compute_recognition_cache_fingerprint(
+                config, privacy_context=privacy_context
+            )
+            if not expected.startswith(f"{PRIVACY_CACHE_FINGERPRINT_VERSION}:"):
+                raise PrivacyPolicyError(
+                    "privacy recognition cache fingerprint must use the v2 namespace"
+                )
+            if (
+                cache_fingerprint is not None
+                and cache_fingerprint.strip()
+                and cache_fingerprint.strip() != expected
+            ):
+                raise PrivacyPolicyError(
+                    "explicit cache_fingerprint cannot override the privacy-bound v2 "
+                    "fingerprint; refusing a forged or legacy fingerprint"
+                )
+            self.cache_fingerprint = expected
+        else:
+            self.cache_fingerprint = (
+                cache_fingerprint.strip()
+                if cache_fingerprint is not None and cache_fingerprint.strip()
+                else compute_recognition_cache_fingerprint(
+                    config, privacy_context=privacy_context
+                )
+            )
 
     def batch_size(self) -> int:
         if self.detected_mode == MotionMode.PAGE_FLIP:
@@ -150,7 +209,11 @@ class BatchRecognizer:
         expected_frames = [record.frame_id for record in plan.keyframes]
         if cached.frame_ids != expected_frames:
             return None
-        if not cache_fingerprint_matches(cached.cache_fingerprint, self.cache_fingerprint):
+        if not cache_fingerprint_matches(
+            cached.cache_fingerprint,
+            self.cache_fingerprint,
+            allow_legacy_unfingerprinted=not self.privacy_enabled,
+        ):
             self._progress(
                 f"{plan.batch_id}: recognition settings changed; re-running this batch"
             )

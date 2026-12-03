@@ -33,12 +33,16 @@ from video_scribe.pipeline_common import (
     SelectionValidationError,
     _accepts_keyword,
     _is_full_roi,
+    _opaque_source_id,
     _plain_job_dir_name,
+    _prepare_privacy_stage,
+    _PrivacyRuntime,
     _roi_equal,
     _write_json_atomic,
     make_job_id,
     normalize_roi_norm,
 )
+from video_scribe.privacy.models import PrivacyDecision, PrivacyPolicyError
 from video_scribe.recognition.batcher import (
     BatchRecognizer,
     cache_fingerprint_matches,
@@ -49,9 +53,11 @@ from video_scribe.schemas.document_ir import (
     BatchRecognitionResult,
     DiagramMode,
     MergedDocument,
+    PrivacyViewMetadata,
 )
 from video_scribe.schemas.export import ExportOptions
 from video_scribe.schemas.pipeline import JobManifest, JobStatus, StageName
+from video_scribe.schemas.privacy import ReasonCode
 from video_scribe.schemas.video import KeyframeRecord, MotionMode, VideoMeta
 from video_scribe.state.store import JobStore, utc_now_iso
 
@@ -60,7 +66,6 @@ _DEWARP_MODE_MAP: dict[str, DewarpMode] = {
     "on": "on",
     "off": "off",
 }
-
 
 def handle_job_error(
     store: JobStore,
@@ -85,7 +90,6 @@ def handle_job_error(
         error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
     )
 
-
 def image_keyframes_intact(keyframes: Sequence[KeyframeRecord], work_dir: Path) -> bool:
     if not keyframes:
         return False
@@ -100,7 +104,6 @@ def image_keyframes_intact(keyframes: Sequence[KeyframeRecord], work_dir: Path) 
         if not resolved.is_file() or not resolved.is_relative_to(keyframes_root):
             return False
     return True
-
 
 def validate_image_sequence_ready(
     store: JobStore, manifest: JobManifest
@@ -117,7 +120,6 @@ def validate_image_sequence_ready(
             "missing; re-run `video-scribe extract-images` or `scan-images`"
         )
     return keyframes
-
 
 def _resolve_image_ingest_options(
     host: PipelineHost, dedup_burst: bool | None, dewarp: str | None
@@ -141,7 +143,6 @@ def _resolve_image_ingest_options(
         host.config.ingest.photo_burst_dhash_threshold,
         host.config.ingest.photo_burst_ssim_threshold,
     )
-
 
 def _reuse_or_init_image_manifest(
     host: PipelineHost,
@@ -219,7 +220,6 @@ def _reuse_or_init_image_manifest(
     )
     store.save_manifest(manifest)
     return store, manifest, None
-
 
 def prepare_image_sequence_job(
     host: PipelineHost,
@@ -319,7 +319,6 @@ def prepare_image_sequence_job(
         handle_job_error(store, exc, include_type_on_cancel=False)
         raise
 
-
 def write_scan_batches_plan(
     host: PipelineHost,
     store: JobStore,
@@ -385,7 +384,6 @@ def write_scan_batches_plan(
         plan_path=plan_path,
     )
 
-
 def effective_keyframes_for_roi(
     store: JobStore,
     keyframes: Sequence[KeyframeRecord],
@@ -436,7 +434,6 @@ def effective_keyframes_for_roi(
         )
     return cropped_records
 
-
 def run_recognition_stage_with_reuse_flag(
     host: PipelineHost,
     store: JobStore,
@@ -447,6 +444,7 @@ def run_recognition_stage_with_reuse_flag(
     stage_label: str = "Stage 3: preparing keyframe batches",
     photo_enhance: str | None = None,
     cancel_token: CancelToken | None = None,
+    privacy_runtime: _PrivacyRuntime | None = None,
 ) -> tuple[list[BatchRecognitionResult], JobManifest, bool]:
     """Run or reuse Stage 3, also reporting whether every batch was cached."""
     host._progress(stage_label)
@@ -455,7 +453,14 @@ def run_recognition_stage_with_reuse_flag(
         config = config.model_copy(
             update={"photo_enhance": str(photo_enhance).strip().lower()}
         )
-    expected_fingerprint = compute_recognition_cache_fingerprint(config)
+    privacy_runtime = privacy_runtime or _prepare_privacy_stage(
+        host, store, manifest, keyframes, cancel_token=cancel_token
+    )
+    privacy_on = privacy_runtime is not None
+    expected_fingerprint = compute_recognition_cache_fingerprint(
+        config,
+        privacy_context=privacy_runtime.context if privacy_runtime is not None else None,
+    )
     batch_size = (
         config.batch_size_page
         if manifest.detected_mode == MotionMode.PAGE_FLIP
@@ -472,7 +477,9 @@ def run_recognition_stage_with_reuse_flag(
             and cached.batch_index == plan.batch_index
             and cached.frame_ids == [record.frame_id for record in plan.keyframes]
             and cache_fingerprint_matches(
-                cached.cache_fingerprint, expected_fingerprint
+                cached.cache_fingerprint,
+                expected_fingerprint,
+                allow_legacy_unfingerprinted=not privacy_on,
             )
             for plan in plans
         )
@@ -482,7 +489,25 @@ def run_recognition_stage_with_reuse_flag(
         host._progress(f"Stage 3: reusing {len(batches)} cached batches (no VLM calls)")
     else:
         if host.recognizer is not None:
+            if privacy_on:
+                raise PrivacyPolicyError(
+                    "Privacy mode refuses an injected, unverified recognizer backend",
+                    reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                    decision=PrivacyDecision.BLOCK,
+                )
             backend = host.recognizer
+        elif privacy_on:
+            assert privacy_runtime is not None
+            backend = host._build_recognizer(
+                photo_enhance=photo_enhance,
+                privacy_gateway=privacy_runtime.gateway,
+                privacy_authorization=privacy_runtime.authorization,
+                privacy_context=privacy_runtime.context,
+                privacy_validator=privacy_runtime.validator,
+                source_classification=privacy_runtime.source_classification,
+                sanitized_artifacts=privacy_runtime.artifacts,
+                cancel_token=cancel_token,
+            )
         elif _accepts_keyword(host._build_recognizer, "photo_enhance"):
             backend = host._build_recognizer(photo_enhance=photo_enhance)
         else:
@@ -495,6 +520,8 @@ def run_recognition_stage_with_reuse_flag(
             progress=host._progress,
             cancel_token=cancel_token,
             cache_fingerprint=expected_fingerprint,
+            privacy_context=privacy_runtime.context if privacy_runtime else None,
+            privacy_enabled=privacy_on,
         )
         batches = batcher.run(keyframes)
     raise_if_cancelled(cancel_token)
@@ -507,7 +534,6 @@ def run_recognition_stage_with_reuse_flag(
         manifest = refreshed
     return batches, manifest, fully_cached
 
-
 def run_recognition_stage(
     host: PipelineHost,
     store: JobStore,
@@ -518,6 +544,7 @@ def run_recognition_stage(
     stage_label: str = "Stage 3: preparing keyframe batches",
     photo_enhance: str | None = None,
     cancel_token: CancelToken | None = None,
+    privacy_runtime: _PrivacyRuntime | None = None,
 ) -> tuple[list[BatchRecognitionResult], JobManifest]:
     """Run or reuse Stage 3 keyframe batch recognition."""
     batches, manifest, _reused_all = run_recognition_stage_with_reuse_flag(
@@ -529,9 +556,9 @@ def run_recognition_stage(
         stage_label=stage_label,
         photo_enhance=photo_enhance,
         cancel_token=cancel_token,
+        privacy_runtime=privacy_runtime,
     )
     return batches, manifest
-
 
 def run_stitching_stage(
     host: PipelineHost,
@@ -546,6 +573,7 @@ def run_stitching_stage(
     reuse_stored_document: bool = False,
     stage_label: str = "Stage 4: stitching document blocks",
     cancel_token: CancelToken | None = None,
+    privacy_runtime: _PrivacyRuntime | None = None,
 ) -> tuple[MergedDocument, JobManifest]:
     """Run or reuse Stage 4 document stitching and save merged IR."""
     host._progress(stage_label)
@@ -555,8 +583,22 @@ def run_stitching_stage(
         if existing is not None:
             host._progress("Stage 4: reusing stored merged document")
             return existing, manifest
+    privacy_runtime = privacy_runtime or _prepare_privacy_stage(
+        host, store, manifest, keyframes, cancel_token=cancel_token
+    )
     try:
-        stitcher = host._build_stitcher(cancel_token=cancel_token)
+        stitcher_privacy: dict[str, Any] = {}
+        if privacy_runtime is not None:
+            stitcher_privacy = {
+                "privacy_gateway": privacy_runtime.gateway,
+                "privacy_authorization": privacy_runtime.authorization,
+                "privacy_context": privacy_runtime.context,
+                "privacy_validator": privacy_runtime.validator,
+                "source_classification": privacy_runtime.source_classification,
+            }
+        stitcher = host._build_stitcher(
+            cancel_token=cancel_token, **stitcher_privacy
+        )
         stitch_kwargs: dict[str, Any] = {
             "job_id": manifest.job_id,
             "source_video": source_video,
@@ -567,6 +609,18 @@ def run_stitching_stage(
         }
         if _accepts_keyword(stitcher.stitch, "photo_enhance"):
             stitch_kwargs["photo_enhance"] = enhance_mode
+        if privacy_runtime is not None:
+            stitch_kwargs["privacy_view"] = PrivacyViewMetadata(
+                view_kind="sanitized",
+                policy_fingerprint=privacy_runtime.policy_fingerprint,
+                restored=False,
+                shareable_external=True,
+                origin_kind="cloud_sanitized",
+            )
+            stitch_kwargs["z1_frame_paths"] = dict(privacy_runtime.z1_frame_paths)
+            stitch_kwargs["opaque_source_id"] = _opaque_source_id(
+                manifest.job_id, source_video
+            )
         stitched = stitcher.stitch(batches, **stitch_kwargs)
     finally:
         if host._active_arbiter is not None:
@@ -583,7 +637,6 @@ def run_stitching_stage(
     if refreshed is not None:
         manifest = refreshed
     return document, manifest
-
 
 def continue_job(
     host: PipelineHost,
@@ -605,6 +658,9 @@ def continue_job(
             store, manifest, video_path, cancel_token=cancel_token
         )
         raise_if_cancelled(cancel_token)
+        privacy_runtime = _prepare_privacy_stage(
+            host, store, manifest, keyframes, cancel_token=cancel_token
+        )
         batches, manifest, reused_all = run_recognition_stage_with_reuse_flag(
             host,
             store,
@@ -612,6 +668,7 @@ def continue_job(
             keyframes,
             photo_enhance=photo_enhance,
             cancel_token=cancel_token,
+            privacy_runtime=privacy_runtime,
         )
         document, manifest = run_stitching_stage(
             host,
@@ -626,6 +683,7 @@ def continue_job(
                 prior_stage in _REVISABLE_STAGES and reused_all
             ),
             cancel_token=cancel_token,
+            privacy_runtime=privacy_runtime,
         )
         host._progress("Stage 5: exporting Markdown/Word/JSON")
         raise_if_cancelled(cancel_token)
@@ -661,7 +719,6 @@ def continue_job(
     except Exception as exc:
         handle_job_error(store, exc, include_type_on_cancel=True)
         raise
-
 
 def _validate_and_persist_frame_selection(
     store: JobStore,
@@ -717,7 +774,6 @@ def _validate_and_persist_frame_selection(
         },
     )
     return selected_keyframes, norm_roi, invalidate_batches
-
 
 def extract_from_scan(
     host: PipelineHost,

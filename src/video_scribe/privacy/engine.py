@@ -1,0 +1,889 @@
+"""Local privacy preprocessing orchestration engine (Track 1B)."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from video_scribe.cancellation import CancelToken
+from video_scribe.ingest.enhance import EnhanceMode
+from video_scribe.privacy.metadata import _maybe_register_heif, inspect_image_metadata
+from video_scribe.privacy.models import (
+    AuditSinkProtocol,
+    CandidateValidatorProtocol,
+    EnginePrepareOutcome,
+    ImmutableOutboundPayload,
+    ManualRedactionBox,
+    PolicyEvaluation,
+    PolicyEvaluatorProtocol,
+    PreparedFrameArtifact,
+    PrivacyPolicyError,
+    PrivacyValidationError,
+    SanitizationPlan,
+)
+from video_scribe.privacy.sanitizer import (
+    LocalOcrProvider,
+    OcrTextBox,
+    sanitize_frame_to_z1,
+    sanitize_text,
+    transform_bbox_step,
+)
+from video_scribe.privacy.semantic_detector import (
+    CustomPrivacyDictionary,
+    build_text_redactions,
+    detect_text_findings,
+)
+from video_scribe.schemas.document_ir import NormBBox
+from video_scribe.schemas.privacy import (
+    AuthorizationRecord,
+    CoordinateTransformStep,
+    MarkCategory,
+    PrivacyDecision,
+    PrivacyFinding,
+    PrivacyJobState,
+    ReasonCode,
+    RequestPurpose,
+    SourceClassification,
+    SourceRef,
+    ValidationResult,
+)
+
+__all__ = [
+    "FramePrepareInput",
+    "PrivacyEngine",
+]
+
+_DETECTOR_VERSION = "1.0.0"
+_VALIDATOR_VERSION = "1.0.0"
+_INVERSE_EXIF_ORIENTATION: dict[int, int] = {
+    1: 1,
+    2: 2,
+    3: 3,
+    4: 4,
+    5: 5,
+    6: 8,
+    7: 7,
+    8: 6,
+}
+_DECISION_SEVERITY: dict[PrivacyDecision, int] = {
+    PrivacyDecision.ALLOW: 0,
+    PrivacyDecision.REVIEW: 1,
+    PrivacyDecision.LOCAL_ONLY: 2,
+    PrivacyDecision.BLOCK: 3,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class FramePrepareInput:
+    """Single keyframe/image input descriptor for ``PrivacyEngine.prepare_job``."""
+
+    image_path: Path
+    source: SourceRef
+    text_context: str = ""
+    original_filename: str | None = None
+    manual_boxes: Sequence[ManualRedactionBox] = ()
+    upstream_transforms: Sequence[CoordinateTransformStep] = ()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _is_expired(expires_at_utc: str) -> bool:
+    try:
+        dt = datetime.fromisoformat(expires_at_utc.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt <= datetime.now(UTC)
+    except ValueError:
+        return True
+
+
+def _merge_decisions(*decisions: PrivacyDecision) -> PrivacyDecision:
+    worst = PrivacyDecision.ALLOW
+    for dec in decisions:
+        if _DECISION_SEVERITY[dec] > _DECISION_SEVERITY[worst]:
+            worst = dec
+    return worst
+
+
+def _decision_to_job_state(decision: PrivacyDecision) -> PrivacyJobState:
+    if decision == PrivacyDecision.BLOCK:
+        return PrivacyJobState.BLOCKED
+    if decision == PrivacyDecision.LOCAL_ONLY:
+        return PrivacyJobState.LOCAL_ONLY
+    if decision == PrivacyDecision.REVIEW:
+        return PrivacyJobState.REVIEW_REQUIRED
+    return PrivacyJobState.CANDIDATE_READY
+
+
+class _DefaultStrictPolicyEvaluator:
+    """Fail-closed fallback policy evaluator used when Track 1A policy module is not injected."""
+
+    def __init__(self) -> None:
+        self._fingerprint = hashlib.sha256(b"video_scribe_default_strict_policy_v1").hexdigest()
+
+    @property
+    def policy_fingerprint(self) -> str:
+        return self._fingerprint
+
+    def evaluate_findings(
+        self,
+        findings: Sequence[PrivacyFinding],
+        *,
+        source_classification: SourceClassification,
+        authorization: AuthorizationRecord | None = None,
+        purpose: RequestPurpose = RequestPurpose.RECOGNIZE_BATCH,
+        destination_id: str | None = None,
+    ) -> PolicyEvaluation:
+        reasons: list[ReasonCode] = []
+        decision = PrivacyDecision.ALLOW
+
+        if source_classification in {
+            SourceClassification.SECRET_BODY,
+            SourceClassification.PROTECTED_THIRD_PARTY,
+        }:
+            decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+            reasons.append(
+                ReasonCode.SECRET_BODY
+                if source_classification == SourceClassification.SECRET_BODY
+                else ReasonCode.PROTECTED_MARK
+            )
+        elif source_classification == SourceClassification.UNKNOWN:
+            decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+            reasons.append(ReasonCode.SOURCE_CLASSIFICATION_UNKNOWN)
+
+        for finding in findings:
+            if finding.category == MarkCategory.SECRET_BODY:
+                decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+                reasons.append(finding.policy_reason or ReasonCode.SECRET_BODY)
+            elif finding.category == MarkCategory.PROTECTED:
+                decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+                reasons.append(finding.policy_reason or ReasonCode.PROTECTED_MARK)
+            elif finding.policy_reason == ReasonCode.DETECTOR_UNAVAILABLE:
+                decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+                reasons.append(ReasonCode.DETECTOR_UNAVAILABLE)
+            elif finding.policy_reason == ReasonCode.UNSUPPORTED_FORMAT:
+                decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+                reasons.append(ReasonCode.UNSUPPORTED_FORMAT)
+            elif finding.category == MarkCategory.UNKNOWN_MARK:
+                decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+                reasons.append(finding.policy_reason or ReasonCode.UNKNOWN_MARK_RISK)
+
+        if authorization is None:
+            decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+            reasons.append(ReasonCode.AUTHORIZATION_MISSING)
+        else:
+            if authorization.revoked_at_utc is not None:
+                decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+                reasons.append(ReasonCode.AUTHORIZATION_REVOKED)
+            elif _is_expired(authorization.expires_at_utc):
+                decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+                reasons.append(ReasonCode.APPROVAL_EXPIRED)
+            if (
+                authorization.allowed_purposes
+                and purpose not in authorization.allowed_purposes
+            ):
+                decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+                reasons.append(ReasonCode.AUTHORIZATION_MISSING)
+            if (
+                destination_id
+                and authorization.allowed_destination_ids
+                and destination_id not in authorization.allowed_destination_ids
+            ):
+                decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+                reasons.append(ReasonCode.UNAPPROVED_DESTINATION)
+
+        deduped_reasons = tuple(dict.fromkeys(reasons))
+        return PolicyEvaluation(
+            decision=decision,
+            reason_codes=deduped_reasons,
+            policy_fingerprint=self._fingerprint,
+        )
+
+
+class _DefaultStrictCandidateValidator:
+    """Fail-closed fallback candidate validator inspecting frozen outbound payload bytes."""
+
+    def __init__(self, policy_fingerprint: str) -> None:
+        self._policy_fingerprint = policy_fingerprint
+
+    def validate_candidate_request(
+        self,
+        payload: ImmutableOutboundPayload,
+        *,
+        authorization: AuthorizationRecord | None = None,
+        source_classification: SourceClassification = SourceClassification.UNKNOWN,
+        known_canaries: Sequence[str] = (),
+        unreadable_regions: Sequence[NormBBox] = (),
+        detector_unavailable: bool = False,
+    ) -> ValidationResult:
+        reasons: list[ReasonCode] = []
+        decision = PrivacyDecision.ALLOW
+        req_sha = payload.request_sha256
+
+        decoded_text = payload.body_bytes.decode("utf-8", errors="ignore")
+        for canary in known_canaries:
+            if canary and canary in decoded_text:
+                decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+                reasons.append(ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
+                break
+
+        if decoded_text:
+            probe_source = SourceRef(
+                job_id=payload.job_id or "val_job",
+                source_id="candidate_payload",
+            )
+            residual_findings = detect_text_findings(decoded_text, source=probe_source)
+            for finding in residual_findings:
+                if finding.category == MarkCategory.SECRET_BODY:
+                    decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+                    reasons.append(ReasonCode.CREDENTIAL_DETECTED)
+                elif finding.category == MarkCategory.PROTECTED:
+                    decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+                    reasons.append(ReasonCode.PROTECTED_MARK)
+                else:
+                    decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+                    reasons.append(ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
+
+        if detector_unavailable:
+            decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+            reasons.append(ReasonCode.DETECTOR_UNAVAILABLE)
+
+        if source_classification in {
+            SourceClassification.SECRET_BODY,
+            SourceClassification.PROTECTED_THIRD_PARTY,
+        }:
+            decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+            reasons.append(
+                ReasonCode.SECRET_BODY
+                if source_classification == SourceClassification.SECRET_BODY
+                else ReasonCode.PROTECTED_MARK
+            )
+        elif source_classification == SourceClassification.UNKNOWN:
+            decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+            reasons.append(ReasonCode.SOURCE_CLASSIFICATION_UNKNOWN)
+
+        if authorization is None:
+            decision = _merge_decisions(decision, PrivacyDecision.LOCAL_ONLY)
+            reasons.append(ReasonCode.AUTHORIZATION_MISSING)
+        elif authorization.revoked_at_utc is not None:
+            decision = _merge_decisions(decision, PrivacyDecision.BLOCK)
+            reasons.append(ReasonCode.AUTHORIZATION_REVOKED)
+        elif _is_expired(authorization.expires_at_utc):
+            decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+            reasons.append(ReasonCode.APPROVAL_EXPIRED)
+
+        if unreadable_regions and decision == PrivacyDecision.ALLOW:
+            # Unreadable masked regions are allowed only when authorized, still traceable.
+            pass
+
+        deduped = tuple(dict.fromkeys(reasons))
+        return ValidationResult(
+            validation_id=f"val_{req_sha[:16]}",
+            decision=decision,
+            policy_fingerprint=self._policy_fingerprint,
+            request_sha256=req_sha,
+            reason_codes=deduped,
+            validator_version=_VALIDATOR_VERSION,
+            checked_at_utc=_utc_now_iso(),
+        )
+
+
+def _lazy_default_policy_engine() -> PolicyEvaluatorProtocol:
+    try:
+        mod = importlib.import_module("video_scribe.privacy.policy")
+        for attr in ("PrivacyPolicyEngine", "PolicyEngine"):
+            cls = getattr(mod, attr, None)
+            if callable(cls):
+                inst = cls()
+                if isinstance(inst, PolicyEvaluatorProtocol):
+                    return inst
+    except Exception:
+        pass
+    return _DefaultStrictPolicyEvaluator()
+
+
+def _lazy_default_validator(policy_engine: PolicyEvaluatorProtocol) -> CandidateValidatorProtocol:
+    try:
+        mod = importlib.import_module("video_scribe.privacy.validator")
+        cls = getattr(mod, "PrivacyValidator", None) or getattr(mod, "CandidateValidator", None)
+        if callable(cls):
+            if hasattr(policy_engine, "config"):
+                inst = cls(policy_engine)
+            else:
+                inst = cls()
+            if isinstance(inst, CandidateValidatorProtocol):
+                return inst
+    except Exception:
+        pass
+    return _DefaultStrictCandidateValidator(policy_engine.policy_fingerprint)
+
+
+class PrivacyEngine:
+    """Local-first privacy inspection, Z1 frame sanitization, and validation orchestrator."""
+
+    def __init__(
+        self,
+        *,
+        policy_engine: PolicyEvaluatorProtocol | None = None,
+        validator: CandidateValidatorProtocol | None = None,
+        audit_logger: AuditSinkProtocol | None = None,
+        dictionary: CustomPrivacyDictionary | None = None,
+        ocr_provider: LocalOcrProvider | None = None,
+        require_visual_ocr: bool = False,
+    ) -> None:
+        self.policy_engine: PolicyEvaluatorProtocol = (
+            policy_engine if policy_engine is not None else _lazy_default_policy_engine()
+        )
+        self.validator: CandidateValidatorProtocol = (
+            validator
+            if validator is not None
+            else _lazy_default_validator(self.policy_engine)
+        )
+        self.audit_logger = audit_logger
+        self.dictionary = dictionary
+        self.ocr_provider = ocr_provider
+        self.require_visual_ocr = bool(require_visual_ocr)
+
+    def _audit(
+        self,
+        *,
+        job_id: str,
+        event_type: str,
+        decision: PrivacyDecision | None = None,
+        purpose: RequestPurpose | None = None,
+        destination_id: str | None = None,
+        request_sha256: str | None = None,
+        reason_codes: Sequence[ReasonCode] = (),
+    ) -> None:
+        if self.audit_logger is None:
+            return
+        self.audit_logger.record(
+            job_id=job_id,
+            event_type=event_type,
+            policy_fingerprint=self.policy_engine.policy_fingerprint,
+            decision=decision,
+            purpose=purpose,
+            destination_id=destination_id,
+            request_sha256=request_sha256,
+            reason_codes=reason_codes,
+        )
+
+    def _run_local_ocr(
+        self,
+        image_path: Path,
+        *,
+        source: SourceRef,
+        original_filename: str | None = None,
+    ) -> list[PrivacyFinding]:
+        if self.ocr_provider is None:
+            if self.require_visual_ocr:
+                return [
+                    PrivacyFinding(
+                        finding_id=f"vis_unavail_{source.source_id}",
+                        source=source,
+                        category=MarkCategory.UNKNOWN_MARK,
+                        confidence=0.0,
+                        detector_id="privacy.visual.ocr",
+                        detector_version=_DETECTOR_VERSION,
+                        policy_reason=ReasonCode.DETECTOR_UNAVAILABLE,
+                    )
+                ]
+            return []
+
+        _maybe_register_heif(image_path, original_filename)
+        try:
+            with Image.open(image_path) as raw_img:
+                raw_img.load()
+                exif = raw_img.getexif()
+                orientation = int(exif.get(0x0112, 1)) if exif else 1
+                orig_size = raw_img.size
+                oriented_img = ImageOps.exif_transpose(raw_img)
+                if oriented_img is raw_img:
+                    ocr_input = raw_img.copy()
+                else:
+                    ocr_input = oriented_img
+        except (UnidentifiedImageError, OSError):
+            return [
+                PrivacyFinding(
+                    finding_id=f"vis_unsup_{source.source_id}",
+                    source=source,
+                    category=MarkCategory.UNKNOWN_MARK,
+                    confidence=0.0,
+                    detector_id="privacy.visual.ocr",
+                    detector_version=_DETECTOR_VERSION,
+                    policy_reason=ReasonCode.UNSUPPORTED_FORMAT,
+                )
+            ]
+
+        try:
+            ocr_size = ocr_input.size
+            boxes: Sequence[OcrTextBox] = self.ocr_provider(ocr_input)
+        except Exception:
+            return [
+                PrivacyFinding(
+                    finding_id=f"vis_err_{source.source_id}",
+                    source=source,
+                    category=MarkCategory.UNKNOWN_MARK,
+                    confidence=0.0,
+                    detector_id="privacy.visual.ocr",
+                    detector_version=_DETECTOR_VERSION,
+                    policy_reason=ReasonCode.DETECTOR_UNAVAILABLE,
+                )
+            ]
+        finally:
+            ocr_input.close()
+
+        inverse_step: CoordinateTransformStep | None = None
+        if orientation != 1 or ocr_size != orig_size:
+            inv_orient = _INVERSE_EXIF_ORIENTATION.get(orientation, 1)
+            inverse_step = CoordinateTransformStep(
+                transform_id=f"inv_exif_{source.source_id}",
+                kind="exif_rotate",
+                src_size=ocr_size,
+                dst_size=orig_size,
+                params={"orientation": inv_orient},
+            )
+
+        findings: list[PrivacyFinding] = []
+        for box_idx, box in enumerate(boxes):
+            if not box.text:
+                continue
+            text_findings = detect_text_findings(
+                box.text,
+                source=source,
+                dictionary=self.dictionary,
+            )
+            if not text_findings:
+                continue
+            mapped_bbox = (
+                transform_bbox_step(box.bbox_norm, inverse_step)
+                if inverse_step is not None
+                else box.bbox_norm
+            )
+            for item_idx, tf in enumerate(text_findings):
+                conf = tf.confidence
+                if box.confidence is not None:
+                    box_conf = max(0.0, min(1.0, float(box.confidence)))
+                    conf = box_conf if conf is None else min(conf, box_conf)
+                findings.append(
+                    tf.model_copy(
+                        update={
+                            "finding_id": f"ocr_{source.source_id}_{box_idx:03d}_{item_idx:02d}",
+                            "detector_id": f"privacy.visual.ocr:{tf.detector_id}",
+                            "bbox_norm": mapped_bbox,
+                            "confidence": conf,
+                        }
+                    )
+                )
+        return findings
+
+    def inspect_frame(
+        self,
+        image_path: Path,
+        *,
+        source: SourceRef,
+        text_context: str = "",
+        original_filename: str | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> list[PrivacyFinding]:
+        """Inspect image metadata, local OCR (if configured), and optional text context."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        findings: list[PrivacyFinding] = []
+        try:
+            findings.extend(
+                inspect_image_metadata(
+                    image_path,
+                    source=source,
+                    original_filename=original_filename,
+                )
+            )
+        except PrivacyValidationError as exc:
+            findings.append(
+                PrivacyFinding(
+                    finding_id=f"meta_unsup_{source.source_id}",
+                    source=source,
+                    category=MarkCategory.UNKNOWN_MARK,
+                    confidence=0.0,
+                    detector_id="privacy.metadata",
+                    detector_version=_DETECTOR_VERSION,
+                    policy_reason=(
+                        exc.reason_codes[0] if exc.reason_codes else ReasonCode.UNSUPPORTED_FORMAT
+                    ),
+                )
+            )
+
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        findings.extend(
+            self._run_local_ocr(
+                image_path,
+                source=source,
+                original_filename=original_filename,
+            )
+        )
+
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        if text_context:
+            findings.extend(
+                detect_text_findings(
+                    text_context,
+                    source=source,
+                    dictionary=self.dictionary,
+                )
+            )
+
+        return findings
+
+    def plan_frame_sanitization(
+        self,
+        *,
+        source: SourceRef,
+        findings: Sequence[PrivacyFinding],
+        source_classification: SourceClassification = SourceClassification.UNKNOWN,
+        authorization: AuthorizationRecord | None = None,
+        purpose: RequestPurpose = RequestPurpose.RECOGNIZE_BATCH,
+        destination_id: str | None = None,
+        manual_boxes: Sequence[ManualRedactionBox] = (),
+        text_context: str = "",
+        cancel_token: CancelToken | None = None,
+    ) -> SanitizationPlan:
+        """Evaluate policy over findings and construct a deterministic local sanitization plan."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        for box in manual_boxes:
+            if box.category in {MarkCategory.PROTECTED, MarkCategory.SECRET_BODY}:
+                raise PrivacyPolicyError(
+                    "ManualRedactionBox cannot target PROTECTED or SECRET_BODY marks",
+                    reason_codes=(ReasonCode.PROTECTED_MARK,),
+                    decision=PrivacyDecision.BLOCK,
+                )
+
+        policy_eval = self.policy_engine.evaluate_findings(
+            findings,
+            source_classification=source_classification,
+            authorization=authorization,
+            purpose=purpose,
+            destination_id=destination_id,
+        )
+
+        decision = policy_eval.decision
+        reasons = list(policy_eval.reason_codes)
+
+        # Conservative fail-closed guard for unavailable detectors / unsupported format
+        for finding in findings:
+            if finding.policy_reason == ReasonCode.DETECTOR_UNAVAILABLE:
+                decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+                if ReasonCode.DETECTOR_UNAVAILABLE not in reasons:
+                    reasons.append(ReasonCode.DETECTOR_UNAVAILABLE)
+            elif finding.policy_reason == ReasonCode.UNSUPPORTED_FORMAT:
+                decision = _merge_decisions(decision, PrivacyDecision.REVIEW)
+                if ReasonCode.UNSUPPORTED_FORMAT not in reasons:
+                    reasons.append(ReasonCode.UNSUPPORTED_FORMAT)
+
+        image_boxes: list[NormBBox] = []
+        for finding in findings:
+            if finding.bbox_norm is None:
+                continue
+            if finding.category in {
+                MarkCategory.PROTECTED,
+                MarkCategory.SECRET_BODY,
+                MarkCategory.UNKNOWN_MARK,
+            }:
+                continue
+            image_boxes.append(finding.bbox_norm)
+
+        text_ops = (
+            tuple(build_text_redactions(text_context, findings))
+            if text_context
+            else ()
+        )
+
+        return SanitizationPlan(
+            job_id=source.job_id,
+            source_id=source.source_id,
+            frame_id=source.frame_id,
+            policy_fingerprint=policy_eval.policy_fingerprint,
+            decision=decision,
+            reason_codes=tuple(dict.fromkeys(reasons)),
+            findings=tuple(findings),
+            image_redaction_boxes=tuple(image_boxes),
+            manual_boxes=tuple(manual_boxes),
+            text_redactions=text_ops,
+            strip_metadata=True,
+        )
+
+    def prepare_frame(
+        self,
+        image_path: Path,
+        *,
+        z1_dir: Path,
+        source: SourceRef,
+        source_classification: SourceClassification = SourceClassification.UNKNOWN,
+        authorization: AuthorizationRecord | None = None,
+        purpose: RequestPurpose = RequestPurpose.RECOGNIZE_BATCH,
+        destination_id: str | None = None,
+        manual_boxes: Sequence[ManualRedactionBox] = (),
+        text_context: str = "",
+        original_filename: str | None = None,
+        image_format: str = "PNG",
+        quality: int = 92,
+        enhance_mode: EnhanceMode | str = EnhanceMode.AUTO,
+        enable_deskew: bool = True,
+        max_image_long_edge: int | None = None,
+        upstream_transforms: Sequence[CoordinateTransformStep] = (),
+        cancel_token: CancelToken | None = None,
+    ) -> PreparedFrameArtifact:
+        """Inspect a frame, evaluate policy plan, and freeze a sanitized Z1 artifact."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        findings = self.inspect_frame(
+            image_path,
+            source=source,
+            text_context=text_context,
+            original_filename=original_filename,
+            cancel_token=cancel_token,
+        )
+        plan = self.plan_frame_sanitization(
+            source=source,
+            findings=findings,
+            source_classification=source_classification,
+            authorization=authorization,
+            purpose=purpose,
+            destination_id=destination_id,
+            manual_boxes=manual_boxes,
+            text_context=text_context,
+            cancel_token=cancel_token,
+        )
+        self._audit(
+            job_id=source.job_id,
+            event_type="INSPECT",
+            decision=plan.decision,
+            purpose=purpose,
+            destination_id=destination_id,
+            reason_codes=plan.reason_codes,
+        )
+        if plan.decision == PrivacyDecision.BLOCK:
+            raise PrivacyPolicyError(
+                "Frame blocked by privacy policy; refusing Z1 outbound candidate creation",
+                reason_codes=plan.reason_codes,
+                decision=PrivacyDecision.BLOCK,
+            )
+
+        return sanitize_frame_to_z1(
+            image_path,
+            z1_dir=z1_dir,
+            source=source,
+            policy_fingerprint=plan.policy_fingerprint,
+            image_format=image_format,
+            quality=quality,
+            enhance_mode=enhance_mode,
+            enable_deskew=enable_deskew,
+            max_image_long_edge=max_image_long_edge,
+            manual_boxes=manual_boxes,
+            upstream_transforms=upstream_transforms,
+            plan=plan,
+            cancel_token=cancel_token,
+        )
+
+    def prepare_job(
+        self,
+        *,
+        job_id: str,
+        frames: Sequence[FramePrepareInput],
+        z1_dir: Path,
+        texts: Mapping[str, str] | None = None,
+        source_classification: SourceClassification = SourceClassification.UNKNOWN,
+        authorization: AuthorizationRecord | None = None,
+        purpose: RequestPurpose = RequestPurpose.RECOGNIZE_BATCH,
+        destination_id: str = "local_default",
+        model_id: str = "default",
+        normalized_url: str | None = None,
+        image_format: str = "PNG",
+        quality: int = 92,
+        enhance_mode: EnhanceMode | str = EnhanceMode.AUTO,
+        enable_deskew: bool = True,
+        max_image_long_edge: int | None = None,
+        known_canaries: Sequence[str] = (),
+        cancel_token: CancelToken | None = None,
+    ) -> EnginePrepareOutcome:
+        """Run local inspection, Z1 sanitization, and independent candidate validation."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        policy_fp = self.policy_engine.policy_fingerprint
+        all_findings: list[PrivacyFinding] = []
+        all_reasons: list[ReasonCode] = []
+        overall_decision = PrivacyDecision.ALLOW
+        artifacts: list[PreparedFrameArtifact] = []
+        sanitized_texts: dict[str, str] = {}
+        detector_unavailable = False
+
+        # 1. Inspect and sanitize standalone text blocks (e.g. anchors, captions)
+        if texts:
+            for key, raw_text in texts.items():
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                text_source = SourceRef(job_id=job_id, source_id=f"text_{key}")
+                t_findings = detect_text_findings(
+                    raw_text,
+                    source=text_source,
+                    dictionary=self.dictionary,
+                )
+                all_findings.extend(t_findings)
+                t_plan = self.plan_frame_sanitization(
+                    source=text_source,
+                    findings=t_findings,
+                    source_classification=source_classification,
+                    authorization=authorization,
+                    purpose=purpose,
+                    destination_id=destination_id,
+                    text_context=raw_text,
+                    cancel_token=cancel_token,
+                )
+                overall_decision = _merge_decisions(overall_decision, t_plan.decision)
+                all_reasons.extend(t_plan.reason_codes)
+                sanitized_texts[key] = sanitize_text(raw_text, t_plan.text_redactions)
+
+        # 2. Inspect and prepare each frame
+        for idx, frame in enumerate(frames):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+
+            f_findings = self.inspect_frame(
+                frame.image_path,
+                source=frame.source,
+                text_context=frame.text_context,
+                original_filename=frame.original_filename,
+                cancel_token=cancel_token,
+            )
+            all_findings.extend(f_findings)
+            if any(f.policy_reason == ReasonCode.DETECTOR_UNAVAILABLE for f in f_findings):
+                detector_unavailable = True
+
+            plan = self.plan_frame_sanitization(
+                source=frame.source,
+                findings=f_findings,
+                source_classification=source_classification,
+                authorization=authorization,
+                purpose=purpose,
+                destination_id=destination_id,
+                manual_boxes=frame.manual_boxes,
+                text_context=frame.text_context,
+                cancel_token=cancel_token,
+            )
+            overall_decision = _merge_decisions(overall_decision, plan.decision)
+            all_reasons.extend(plan.reason_codes)
+
+            if frame.text_context:
+                text_key = frame.source.frame_id or f"frame_{idx:03d}"
+                sanitized_texts[text_key] = sanitize_text(
+                    frame.text_context,
+                    plan.text_redactions,
+                )
+
+            if plan.decision != PrivacyDecision.BLOCK and not any(
+                f.policy_reason == ReasonCode.UNSUPPORTED_FORMAT for f in f_findings
+            ):
+                artifact = sanitize_frame_to_z1(
+                    frame.image_path,
+                    z1_dir=z1_dir,
+                    source=frame.source,
+                    policy_fingerprint=plan.policy_fingerprint,
+                    image_format=image_format,
+                    quality=quality,
+                    enhance_mode=enhance_mode,
+                    enable_deskew=enable_deskew,
+                    max_image_long_edge=max_image_long_edge,
+                    manual_boxes=frame.manual_boxes,
+                    upstream_transforms=frame.upstream_transforms,
+                    plan=plan,
+                    cancel_token=cancel_token,
+                )
+                artifacts.append(artifact)
+
+        self._audit(
+            job_id=job_id,
+            event_type="INSPECT",
+            decision=overall_decision,
+            purpose=purpose,
+            destination_id=destination_id,
+            reason_codes=tuple(dict.fromkeys(all_reasons)),
+        )
+
+        # 3. Independent candidate validation over serialized frozen outbound payload
+        validation: ValidationResult | None = None
+        if overall_decision != PrivacyDecision.BLOCK:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+
+            candidate_envelope = {
+                "job_id": job_id,
+                "artifacts": [a.artifact_ref.model_dump(mode="json") for a in artifacts],
+                "texts": sanitized_texts,
+            }
+            payload = ImmutableOutboundPayload(
+                method="POST",
+                normalized_url=normalized_url or f"https://local-validation.invalid/{purpose.value}",
+                destination_id=destination_id,
+                model_id=model_id,
+                purpose=purpose,
+                content_type="application/json",
+                body_bytes=json.dumps(
+                    candidate_envelope, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8"),
+                job_id=job_id,
+                artifact_refs=tuple(a.artifact_ref for a in artifacts),
+            )
+            unreadable = tuple(
+                box for art in artifacts for box in art.artifact_ref.unreadable_regions
+            )
+            validation = self.validator.validate_candidate_request(
+                payload,
+                authorization=authorization,
+                source_classification=source_classification,
+                known_canaries=known_canaries,
+                unreadable_regions=unreadable,
+                detector_unavailable=detector_unavailable,
+            )
+            overall_decision = _merge_decisions(overall_decision, validation.decision)
+            all_reasons.extend(validation.reason_codes)
+
+            self._audit(
+                job_id=job_id,
+                event_type="VALIDATE",
+                decision=validation.decision,
+                purpose=purpose,
+                destination_id=destination_id,
+                request_sha256=payload.request_sha256,
+                reason_codes=validation.reason_codes,
+            )
+
+        deduped_reasons = tuple(dict.fromkeys(all_reasons))
+        final_state = _decision_to_job_state(overall_decision)
+        return EnginePrepareOutcome(
+            job_id=job_id,
+            state=final_state,
+            decision=overall_decision,
+            reason_codes=deduped_reasons,
+            policy_fingerprint=policy_fp,
+            findings=tuple(all_findings),
+            artifacts=tuple(artifacts),
+            sanitized_texts=sanitized_texts,
+            validation=validation,
+        )

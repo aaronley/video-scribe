@@ -15,7 +15,12 @@ from video_scribe import __version__
 from video_scribe.config import AppConfig
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.recognition.openai_vlm import check_vlm_endpoint
-from video_scribe.web import routes_config, routes_jobs, routes_storage_mcp
+from video_scribe.web import (
+    routes_config,
+    routes_jobs,
+    routes_privacy,
+    routes_storage_mcp,
+)
 from video_scribe.web.http_security import (
     WILDCARD_HOSTS,
     IPv6ThreadingHTTPServer,
@@ -73,6 +78,9 @@ class _StudioRequestHandler(SecureLoopbackRequestHandler):
                 return
             if (
                 routes_config.handle_config_get(self, owner, raw_path, head_only=head_only)
+                or routes_privacy.handle_privacy_get(
+                    self, owner, raw_path, query_params, head_only=head_only
+                )
                 or routes_storage_mcp.handle_storage_mcp_get(
                     self, owner, raw_path, query_params, head_only=head_only
                 )
@@ -133,6 +141,7 @@ class _StudioRequestHandler(SecureLoopbackRequestHandler):
             return
         if (
             routes_config.handle_config_post(self, owner, raw_path)
+            or routes_privacy.handle_privacy_post(self, owner, raw_path)
             or routes_storage_mcp.handle_storage_mcp_post(self, owner, raw_path)
             or routes_jobs.handle_jobs_post(self, owner._job_manager, raw_path)
         ):

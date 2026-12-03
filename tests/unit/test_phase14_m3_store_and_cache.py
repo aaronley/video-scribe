@@ -331,17 +331,21 @@ def test_v0_database_migrates_to_v2_and_preserves_history(tmp_path: Path) -> Non
     expected = _build_v0_database(db_path, work_dir)
 
     store = JobStore(work_dir)
-    assert store.schema_version() == 2
+    assert store.schema_version() == store_module.SCHEMA_VERSION
 
     connection = _raw_connect(db_path)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert (
+            connection.execute("PRAGMA user_version").fetchone()[0]
+            == store_module.SCHEMA_VERSION
+        )
         rows = connection.execute(
             "SELECT version, name FROM schema_migrations ORDER BY version"
         ).fetchall()
         assert [(int(row[0]), str(row[1])) for row in rows] == [
             (1, "baseline_core_tables"),
             (2, "batches_cache_fingerprint"),
+            (3, "privacy_shield_tables"),
         ]
         columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info(batches)")
@@ -368,12 +372,13 @@ def test_v0_database_migrates_to_v2_and_preserves_history(tmp_path: Path) -> Non
     assert merged.blocks == expected["merged"].blocks  # type: ignore[union-attr]
 
     reopened = JobStore(work_dir)
-    assert reopened.schema_version() == 2
+    assert reopened.schema_version() == store_module.SCHEMA_VERSION
     connection = _raw_connect(db_path)
     try:
-        assert connection.execute(
-            "SELECT COUNT(*) FROM schema_migrations"
-        ).fetchone()[0] == 2
+        assert (
+            connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+            == len(store_module.MIGRATIONS)
+        )
     finally:
         connection.close()
     assert reopened.load_merged_document() is not None
@@ -401,12 +406,13 @@ def test_concurrent_first_open_is_serialized(tmp_path: Path) -> None:
         futures = [pool.submit(open_and_report) for _ in range(workers)]
         versions = [future.result(timeout=120) for future in futures]
 
-    assert versions == [2] * workers
+    assert versions == [store_module.SCHEMA_VERSION] * workers
     connection = _raw_connect(db_path)
     try:
-        assert connection.execute(
-            "SELECT COUNT(*) FROM schema_migrations"
-        ).fetchone()[0] == 2
+        assert (
+            connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+            == len(store_module.MIGRATIONS)
+        )
     finally:
         connection.close()
 

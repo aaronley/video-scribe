@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,9 +15,43 @@ from video_scribe.schemas.video import VideoMeta
 _HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB head + 1 MiB tail keeps multi-GB hashing < 10 ms
 _PROBE_TIMEOUT_SEC = 120.0
 
+# EG-18: any FFmpeg/FFprobe input must be a concrete local file, never a URI.
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+._-]{1,31}:")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
 
 class ProbeError(RuntimeError):
     """Raised when ffprobe is missing or cannot decode video metadata."""
+
+
+class MediaPathError(ValueError):
+    """Raised when a media input is not a plain, existing local file."""
+
+
+def validate_local_media_path(
+    video_path: Path | str,
+    *,
+    missing_error: type[Exception] = MediaPathError,
+    require_exists: bool = True,
+) -> Path:
+    """Return a resolved local file path, refusing URI schemes and missing files.
+
+    FFmpeg accepts protocols such as ``http://``, ``concat:`` and ``pipe:``; the
+    Privacy Shield requires that ingest only ever reads local media, so every
+    media path is validated here before it can reach a subprocess.
+    """
+    raw = str(video_path)
+    if not raw.strip() or any(ord(char) < 0x20 for char in raw):
+        raise MediaPathError("refusing empty or control-character media path")
+    probe = raw.lstrip()
+    if probe.startswith("\\\\") or probe.startswith("//"):
+        raise MediaPathError(f"refusing UNC media path: {raw!r}")
+    if _URI_SCHEME_RE.match(probe) and not _WINDOWS_DRIVE_RE.match(probe):
+        raise MediaPathError(f"refusing non-local media URI: {raw!r}")
+    path = Path(probe).expanduser()
+    if require_exists and not path.is_file():
+        raise missing_error(f"Video file not found: {path}")
+    return path.resolve()
 
 
 def _ffprobe_executable() -> str:
@@ -68,9 +103,7 @@ def compute_partial_sha256(video_path: Path) -> str:
 def probe_video(video_path: Path) -> VideoMeta:
     """Probe a video with ``ffprobe`` (JSON) and return the frozen ``VideoMeta`` contract."""
     path = Path(video_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Video file not found: {path}")
-    resolved_path = path.resolve()
+    resolved_path = validate_local_media_path(video_path, missing_error=FileNotFoundError)
 
     command = [
         _ffprobe_executable(),

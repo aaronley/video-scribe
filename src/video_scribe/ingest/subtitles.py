@@ -15,14 +15,33 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-import httpx
-
-from video_scribe.ingest.probe import compute_partial_sha256
+from video_scribe.config import PrivacyConfig
+from video_scribe.ingest.probe import (
+    compute_partial_sha256,
+    validate_local_media_path,
+)
+from video_scribe.privacy.gateway import (
+    PrivacyGateway,
+    create_passthrough_sync_client,
+)
+from video_scribe.privacy.models import (
+    ImmutableOutboundPayload,
+    PrivacyDecision,
+    PrivacyError,
+    PrivacyPolicyError,
+)
+from video_scribe.privacy.validator import PrivacyValidator, require_allow
 from video_scribe.schemas.document_ir import (
     BlockType,
     DocumentBlock,
     MergedDocument,
     ProvenanceRef,
+)
+from video_scribe.schemas.privacy import (
+    AuthorizationRecord,
+    ReasonCode,
+    RequestPurpose,
+    SourceClassification,
 )
 
 AudioTranscriberFn = Callable[[Path, str], list["SubtitleCue"]]
@@ -284,6 +303,7 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
 
 def _video_has_audio_stream(video_path: Path) -> bool | None:
     """Return True if an audio stream exists, False if silent, or None if ffprobe unavailable."""
+    video_path = validate_local_media_path(video_path)
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return None
@@ -314,6 +334,7 @@ def _video_has_audio_stream(video_path: Path) -> bool | None:
 
 def _extract_mono_audio(video_path: Path, target_mp3: Path) -> bool:
     """Extract mono 16 kHz audio via FFmpeg. Returns False if the video has no audio track."""
+    video_path = validate_local_media_path(video_path)
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg executable not found on PATH; cannot extract audio for ASR")
@@ -355,6 +376,8 @@ def _save_asr_cache(
     model: str,
     language: str,
     cues: Sequence[SubtitleCue],
+    policy_fingerprint: str = "",
+    privacy_mode: bool = False,
 ) -> None:
     _atomic_write_json(
         cache_path,
@@ -363,11 +386,105 @@ def _save_asr_cache(
             "video_sha256_head": video_sha256_head,
             "model": model,
             "language": language,
+            "privacy_mode": privacy_mode,
+            "policy_fingerprint": policy_fingerprint,
             "segments": [
                 {"start": c.start_sec, "end": c.end_sec, "text": c.text} for c in cues
             ],
         },
     )
+
+
+_PRIVACY_MULTIPART_BOUNDARY = "----VideoScribePrivacyBoundary7MA4YWxkTrZu0gW"
+
+
+def _privacy_multipart_body(
+    fields: Sequence[tuple[str, str]], audio_bytes: bytes
+) -> tuple[bytes, str]:
+    """Build a deterministic multipart body with the opaque ``audio.mp3`` filename."""
+    boundary = _PRIVACY_MULTIPART_BOUNDARY
+    chunks: list[bytes] = []
+    for name, value in fields:
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+        )
+        chunks.append(value.encode("utf-8"))
+        chunks.append(b"\r\n")
+    chunks.append(
+        (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+            'filename="audio.mp3"\r\nContent-Type: audio/mpeg\r\n\r\n'
+        ).encode()
+    )
+    chunks.append(audio_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _privacy_policy_fingerprint(
+    privacy_config: PrivacyConfig | None, privacy_gateway: PrivacyGateway | None
+) -> str:
+    if privacy_gateway is not None:
+        return privacy_gateway.policy_engine.policy_fingerprint
+    if privacy_config is not None:
+        from video_scribe.privacy.policy import PrivacyPolicyEngine
+
+        return PrivacyPolicyEngine(privacy_config).policy_fingerprint
+    return ""
+
+
+def _post_privacy_audio(
+    *,
+    endpoint: str,
+    body_bytes: bytes,
+    content_type: str,
+    model: str,
+    api_key: str,
+    privacy_gateway: PrivacyGateway,
+    privacy_authorization: AuthorizationRecord | None,
+    privacy_validator: PrivacyValidator | None,
+    source_classification: SourceClassification,
+    cancel_token: Any,
+) -> str:
+    gateway = privacy_gateway
+    payload = ImmutableOutboundPayload(
+        method="POST",
+        normalized_url=endpoint,
+        destination_id=_resolve_privacy_destination(
+            gateway, endpoint, model=model
+        ).destination_id,
+        model_id=model,
+        purpose=RequestPurpose.AUDIO_ASR,
+        content_type=content_type,
+        body_bytes=body_bytes,
+        job_id=privacy_authorization.job_id if privacy_authorization else "",
+    )
+    if api_key:
+        gateway.bind_credential(payload.destination_id, f"Bearer {api_key}")
+    validator = privacy_validator or PrivacyValidator(
+        gateway.policy_engine, config=gateway.config
+    )
+    validation = validator.validate_candidate_request(
+        payload,
+        authorization=privacy_authorization,
+        source_classification=source_classification,
+    )
+    require_allow(validation)
+    approval = gateway.issue_approval(payload, validation, privacy_authorization)
+    response = gateway.dispatch_sync(
+        payload, approval, cancel_token=cancel_token
+    )
+    response.raise_for_status()
+    return response.text
+
+
+def _resolve_privacy_destination(
+    gateway: PrivacyGateway, endpoint: str, *, model: str
+) -> Any:
+    _url, destination = gateway.policy_engine.normalize_and_check_destination(
+        endpoint, model_id=model, purpose=RequestPurpose.AUDIO_ASR
+    )
+    return destination
 
 
 def transcribe_video_audio(
@@ -380,22 +497,64 @@ def transcribe_video_audio(
     language: str | None = None,
     timeout_sec: float = 300.0,
     transcriber_fn: AudioTranscriberFn | None = None,
+    privacy_config: PrivacyConfig | None = None,
+    privacy_gateway: PrivacyGateway | None = None,
+    privacy_authorization: AuthorizationRecord | None = None,
+    privacy_validator: PrivacyValidator | None = None,
+    source_classification: SourceClassification = SourceClassification.UNKNOWN,
+    cancel_token: Any | None = None,
+    transport: Any | None = None,
 ) -> tuple[list[SubtitleCue], bool]:
     """Transcribe video audio with atomic disk caching (0 duplicate ASR calls on resume)."""
     video = Path(video_path)
     cache_path = Path(cache_dir) / "asr_transcript.json"
     sha_head = compute_partial_sha256(video)
     norm_lang = (language or "").strip()
+    privacy_on = bool(
+        privacy_gateway is not None
+        or (privacy_config is not None and privacy_config.enabled)
+    )
+    fingerprint = _privacy_policy_fingerprint(privacy_config, privacy_gateway) if privacy_on else ""
+
+    effective_allow_raw_audio = bool(
+        privacy_config is not None
+        and privacy_config.allow_raw_audio_upload
+        and (privacy_gateway is None or privacy_gateway.config.allow_raw_audio_upload)
+    )
+    if privacy_on:
+        if not effective_allow_raw_audio:
+            raise PrivacyPolicyError(
+                "Privacy Shield forbids uploading raw audio by default",
+                reason_codes=(ReasonCode.RESIDUAL_SENSITIVE_CONTENT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+        if privacy_gateway is None:
+            raise PrivacyPolicyError(
+                "Privacy mode requires a PrivacyGateway for ASR",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+
+    def _cache_hit(raw_cache: object) -> bool:
+        if not isinstance(raw_cache, dict):
+            return False
+        if (
+            raw_cache.get("video_sha256_head") != sha_head
+            or raw_cache.get("model") != model
+            or str(raw_cache.get("language") or "") != norm_lang
+        ):
+            return False
+        if privacy_on:
+            return (
+                raw_cache.get("privacy_mode") is True
+                and raw_cache.get("policy_fingerprint") == fingerprint
+            )
+        return True
 
     if cache_path.is_file():
         try:
             raw_cache = json.loads(cache_path.read_text(encoding="utf-8"))
-            if (
-                isinstance(raw_cache, dict)
-                and raw_cache.get("video_sha256_head") == sha_head
-                and raw_cache.get("model") == model
-                and str(raw_cache.get("language") or "") == norm_lang
-            ):
+            if _cache_hit(raw_cache):
                 cached_cues = parse_whisper_json(json.dumps(raw_cache))
                 return cached_cues, True
         except (OSError, ValueError):
@@ -409,6 +568,8 @@ def transcribe_video_audio(
             model=model,
             language=norm_lang,
             cues=cues,
+            policy_fingerprint=fingerprint,
+            privacy_mode=privacy_on,
         )
         return cues, False
 
@@ -420,6 +581,8 @@ def transcribe_video_audio(
             model=model,
             language=norm_lang,
             cues=[],
+            policy_fingerprint=fingerprint,
+            privacy_mode=privacy_on,
         )
         return [], False
 
@@ -429,7 +592,7 @@ def transcribe_video_audio(
         raise RuntimeError("ASR base_url is not configured")
     from video_scribe.recognition.openai_vlm import is_local_endpoint
 
-    if not cleaned_key and not is_local_endpoint(cleaned_url):
+    if not cleaned_key and not is_local_endpoint(cleaned_url) and not privacy_on:
         raise RuntimeError(
             "ASR endpoint requires an API key (non-local base_url); "
             "set VIDEO_SCRIBE_VLM_API_KEY / OPENAI_API_KEY or use a local ASR endpoint"
@@ -448,12 +611,11 @@ def transcribe_video_audio(
                 model=model,
                 language=norm_lang,
                 cues=[],
+                policy_fingerprint=fingerprint,
+                privacy_mode=privacy_on,
             )
             return [], False
 
-        headers: dict[str, str] = {}
-        if cleaned_key:
-            headers["Authorization"] = f"Bearer {cleaned_key}"
         form_data: dict[str, str] = {
             "model": model,
             "response_format": "verbose_json",
@@ -463,18 +625,43 @@ def transcribe_video_audio(
 
         endpoint = f"{cleaned_url}/audio/transcriptions"
         try:
-            with (
-                tmp_mp3.open("rb") as audio_fh,
-                httpx.Client(timeout=timeout_sec) as client,
-            ):
-                response = client.post(
-                    endpoint,
-                    headers=headers,
-                    data=form_data,
-                    files={"file": (f"{video.stem}.mp3", audio_fh, "audio/mpeg")},
+            if privacy_on:
+                assert privacy_gateway is not None
+                body_bytes, content_type = _privacy_multipart_body(
+                    list(form_data.items()), tmp_mp3.read_bytes()
                 )
-                response.raise_for_status()
-                body_text = response.text
+                body_text = _post_privacy_audio(
+                    endpoint=endpoint,
+                    body_bytes=body_bytes,
+                    content_type=content_type,
+                    model=model,
+                    api_key=cleaned_key,
+                    privacy_gateway=privacy_gateway,
+                    privacy_authorization=privacy_authorization,
+                    privacy_validator=privacy_validator,
+                    source_classification=source_classification,
+                    cancel_token=cancel_token,
+                )
+            else:
+                headers: dict[str, str] = {}
+                if cleaned_key:
+                    headers["Authorization"] = f"Bearer {cleaned_key}"
+                with (
+                    tmp_mp3.open("rb") as audio_fh,
+                    create_passthrough_sync_client(
+                        timeout=timeout_sec, transport=transport
+                    ) as client,
+                ):
+                    response = client.post(
+                        endpoint,
+                        headers=headers,
+                        data=form_data,
+                        files={"file": (f"{video.stem}.mp3", audio_fh, "audio/mpeg")},
+                    )
+                    response.raise_for_status()
+                    body_text = response.text
+        except PrivacyError:
+            raise
         except Exception as exc:
             safe_msg = redact_secrets(str(exc), [cleaned_key])
             raise RuntimeError(
@@ -490,6 +677,8 @@ def transcribe_video_audio(
         model=model,
         language=norm_lang,
         cues=cues,
+        policy_fingerprint=fingerprint,
+        privacy_mode=privacy_on,
     )
     return cues, False
 

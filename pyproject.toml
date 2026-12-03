@@ -111,6 +111,7 @@ check_untyped_defs = true
 no_implicit_optional = true
 files = [
     "src/video_scribe/schemas",
+    "src/video_scribe/privacy",
     "src/video_scribe/presets.py",
     "src/video_scribe/cancellation.py",
     "src/video_scribe/config.py",

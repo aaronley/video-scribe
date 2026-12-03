@@ -73,6 +73,7 @@ class EnhanceResult:
     after_paper_l: float
     before_chroma_noise: float
     after_chroma_noise: float
+    deskew_matrix: tuple[float, ...] | None = None
 
 
 def _parse_mode(mode: EnhanceMode | str) -> EnhanceMode:
@@ -752,6 +753,7 @@ def enhance_document_image(
 
     # Step 3: Confidence-gated gentle deskew
     skew_deg = 0.0
+    deskew_matrix: tuple[float, ...] | None = None
     if enable_deskew and max_deskew_deg >= _DESKEW_MIN_TRIGGER_DEG:
         skew_deg = _estimate_skew_angle(
             cv2.cvtColor(out_bgr, cv2.COLOR_BGR2GRAY),
@@ -767,6 +769,7 @@ def enhance_document_image(
             else:
                 fill_bgr = (0, 0, 0) if assessment.is_dark_theme else (255, 255, 255)
             mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), skew_deg, 1.0)
+            deskew_matrix = tuple(float(v) for v in mat.reshape(-1))
             out_bgr = cv2.warpAffine(
                 out_bgr,
                 mat,
@@ -814,6 +817,7 @@ def enhance_document_image(
         after_paper_l=after_paper_l,
         before_chroma_noise=assessment.background_chroma_noise,
         after_chroma_noise=after_chroma,
+        deskew_matrix=deskew_matrix,
     )
 
 

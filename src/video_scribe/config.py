@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from video_scribe.presets import (
@@ -26,6 +26,12 @@ from video_scribe.presets import (
     resolve_provider_or_preset,
 )
 from video_scribe.schemas.export import ExportOptions
+from video_scribe.schemas.privacy import (
+    ApprovedDestination,
+    DestinationTrustClass,
+    PrivacyDecision,
+    PrivacyMode,
+)
 
 __all__ = [
     "PRESETS_BY_ID",
@@ -411,11 +417,423 @@ class EnvOverrides(BaseSettings):
     max_cost_usd: float | None = None
 
 
+class PrivacyChecksConfig(BaseModel):
+    """Which local privacy detectors must run before any candidate is validated."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    credentials: bool = True
+    protected_marks: bool = True
+    metadata: bool = True
+    local_paths: bool = True
+    canaries: bool = True
+    embedded_images: bool = True
+    raw_audio: bool = True
+
+
+class PrivacyPseudonymizationConfig(BaseModel):
+    """P3 reversible pseudonymization gates (P1 keeps this disabled)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    mapping_local_only: bool = True
+    encrypt_at_rest: bool = True
+    allow_persistent: bool = False
+    mapping_scope: Literal["job", "collection"] = "job"
+
+
+class PrivacyAuditConfig(BaseModel):
+    """Minimal, secret-free audit trail configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    redact_secrets: bool = True
+    include_raw_content: bool = False
+    max_text_chars: int = Field(default=500, ge=32, le=10_000)
+
+
+class PrivacyRetentionConfig(BaseModel):
+    """Z0/Z1 retention windows consumed by P4 cleanup."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    z0_retention_days: int = Field(default=30, ge=0)
+    z1_retention_days: int = Field(default=7, ge=0)
+    keep_audit_events: bool = True
+
+
+class PrivacyConfig(BaseModel):
+    """Privacy Shield policy (default off for ADR-03 backward compatibility)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: int = Field(default=1, ge=1)
+    enabled: bool = False
+    mode: PrivacyMode = PrivacyMode.STANDARD
+    default_decision: PrivacyDecision = PrivacyDecision.ALLOW
+    fail_closed: bool = True
+    require_authorization: bool = True
+    require_independent_validation: bool = True
+    allow_original_upload: bool = False
+    allow_raw_audio_upload: bool = False
+    allow_external_tools: bool = False
+    allow_unapproved_destinations: bool = False
+    approved_destinations: list[ApprovedDestination] = Field(default_factory=list)
+    checks: PrivacyChecksConfig = Field(default_factory=PrivacyChecksConfig)
+    pseudonymization: PrivacyPseudonymizationConfig = Field(
+        default_factory=PrivacyPseudonymizationConfig
+    )
+    audit: PrivacyAuditConfig = Field(default_factory=PrivacyAuditConfig)
+    retention: PrivacyRetentionConfig = Field(default_factory=PrivacyRetentionConfig)
+    org_policy_locked_failure: bool = False
+
+    @classmethod
+    def strict_default(cls) -> PrivacyConfig:
+        """Return the fail-closed policy every Privacy Shield entry point starts from."""
+        return cls(
+            enabled=True,
+            mode=PrivacyMode.STRICT,
+            default_decision=PrivacyDecision.LOCAL_ONLY,
+            fail_closed=True,
+            require_authorization=True,
+            require_independent_validation=True,
+            allow_original_upload=False,
+            allow_raw_audio_upload=False,
+            allow_external_tools=False,
+            allow_unapproved_destinations=False,
+            approved_destinations=[],
+        )
+
+
+_MODE_SEVERITY: dict[PrivacyMode, int] = {
+    PrivacyMode.STANDARD: 0,
+    PrivacyMode.STRICT: 1,
+    PrivacyMode.OFFLINE: 2,
+}
+_DECISION_SEVERITY: dict[PrivacyDecision, int] = {
+    PrivacyDecision.ALLOW: 0,
+    PrivacyDecision.REVIEW: 1,
+    PrivacyDecision.LOCAL_ONLY: 2,
+    PrivacyDecision.BLOCK: 3,
+}
+_TRUST_SEVERITY = {
+    "local_trusted_runtime": 0,
+    "approved_cloud": 1,
+    "loopback_unverified": 2,
+    "unapproved_external": 3,
+}
+
+
+def _tightest_mode(low: PrivacyMode, high: PrivacyMode) -> PrivacyMode:
+    return low if _MODE_SEVERITY[low] >= _MODE_SEVERITY[high] else high
+
+
+def _tightest_decision(low: PrivacyDecision, high: PrivacyDecision) -> PrivacyDecision:
+    return low if _DECISION_SEVERITY[low] >= _DECISION_SEVERITY[high] else high
+
+
+def _destination_key(destination: ApprovedDestination) -> tuple[str, str, str, int, str]:
+    default_port = 443 if destination.scheme == "https" else 80
+    return (
+        destination.destination_id,
+        destination.scheme,
+        destination.host.lower(),
+        int(destination.port or default_port),
+        destination.path_prefix,
+    )
+
+
+def _intersect_destinations(
+    layers: list[list[ApprovedDestination]],
+) -> list[ApprovedDestination]:
+    """Intersect destination whitelists by id + canonical endpoint, tightening each entry."""
+    if not layers:
+        return []
+    result = list(layers[0])
+    for other in layers[1:]:
+        index = {_destination_key(dest): dest for dest in result}
+        narrowed: list[ApprovedDestination] = []
+        for candidate in other:
+            existing = index.get(_destination_key(candidate))
+            if existing is None:
+                continue
+            if existing.allowed_models and candidate.allowed_models:
+                models = tuple(
+                    model for model in existing.allowed_models if model in candidate.allowed_models
+                )
+                if not models:
+                    # An empty intersection must never degrade into an empty tuple
+                    # (which would wildcard every model): drop the destination.
+                    continue
+            else:
+                models = existing.allowed_models or candidate.allowed_models
+            if existing.allowed_purposes and candidate.allowed_purposes:
+                purposes = tuple(
+                    purpose
+                    for purpose in existing.allowed_purposes
+                    if purpose in candidate.allowed_purposes
+                )
+                if not purposes:
+                    # Same as models: an empty purpose intersection is denied, not "*".
+                    continue
+            else:
+                purposes = existing.allowed_purposes or candidate.allowed_purposes
+            trust = DestinationTrustClass(
+                max(
+                    (existing.trust_class.value, candidate.trust_class.value),
+                    key=lambda value: _TRUST_SEVERITY.get(value, 99),
+                )
+            )
+            narrowed.append(
+                candidate.model_copy(
+                    update={
+                        "trust_class": trust,
+                        "allowed_models": models,
+                        "allowed_purposes": purposes,
+                        "require_tls": existing.require_tls or candidate.require_tls,
+                    }
+                )
+            )
+        result = narrowed
+    return result
+
+
+def _merge_nested_config(base: BaseModel, override: BaseModel) -> BaseModel:
+    """Merge a nested policy block, keeping boolean checks monotonic (OR)."""
+    data = base.model_dump()
+    for name in override.model_fields_set:
+        value = getattr(override, name)
+        if isinstance(value, bool) and name != "allow_persistent":
+            data[name] = bool(data.get(name)) or value
+        elif isinstance(value, int) and name.endswith("_days"):
+            data[name] = min(int(data.get(name, value)), value)
+        else:
+            data[name] = value
+    return type(base).model_validate(data)
+
+
+def tighten_with_org_policy(effective: PrivacyConfig, locked: PrivacyConfig) -> PrivacyConfig:
+    """Apply an organization policy across *all* of its effective fields.
+
+    Unlike a plain layer merge this never relies on ``model_fields_set``: every
+    omitted field in the org policy still contributes its secure default, so an
+    org policy can never be bypassed by leaving a field out (P0-2). Monotonic
+    tightening rules: switches that authorize capability use logical AND,
+    switches that add protection use logical OR, modes/decisions take the most
+    restrictive value, retention windows take the minimum, and destination
+    allowlists are intersected unconditionally.
+    """
+    allow_names = (
+        "allow_original_upload",
+        "allow_raw_audio_upload",
+        "allow_external_tools",
+        "allow_unapproved_destinations",
+    )
+    update: dict[str, Any] = {
+        "schema_version": max(effective.schema_version, locked.schema_version),
+        "enabled": effective.enabled or locked.enabled,
+        "mode": _tightest_mode(effective.mode, locked.mode),
+        "default_decision": _tightest_decision(
+            effective.default_decision, locked.default_decision
+        ),
+        "fail_closed": effective.fail_closed or locked.fail_closed,
+        "require_authorization": (
+            effective.require_authorization or locked.require_authorization
+        ),
+        "require_independent_validation": (
+            effective.require_independent_validation
+            or locked.require_independent_validation
+        ),
+        "org_policy_locked_failure": (
+            effective.org_policy_locked_failure or locked.org_policy_locked_failure
+        ),
+    }
+    for name in allow_names:
+        update[name] = bool(getattr(effective, name)) and bool(getattr(locked, name))
+
+    update["approved_destinations"] = _intersect_destinations(
+        [list(effective.approved_destinations), list(locked.approved_destinations)]
+    )
+
+    checks_data = effective.checks.model_dump()
+    locked_checks = locked.checks.model_dump()
+    update["checks"] = PrivacyChecksConfig.model_validate(
+        {name: bool(value) or bool(locked_checks.get(name)) for name, value in checks_data.items()}
+    )
+
+    update["pseudonymization"] = PrivacyPseudonymizationConfig(
+        enabled=effective.pseudonymization.enabled or locked.pseudonymization.enabled,
+        mapping_local_only=(
+            effective.pseudonymization.mapping_local_only
+            or locked.pseudonymization.mapping_local_only
+        ),
+        encrypt_at_rest=(
+            effective.pseudonymization.encrypt_at_rest
+            or locked.pseudonymization.encrypt_at_rest
+        ),
+        allow_persistent=(
+            effective.pseudonymization.allow_persistent
+            and locked.pseudonymization.allow_persistent
+        ),
+        mapping_scope=(
+            "job"
+            if "job"
+            in {
+                effective.pseudonymization.mapping_scope,
+                locked.pseudonymization.mapping_scope,
+            }
+            else "collection"
+        ),
+    )
+    update["audit"] = PrivacyAuditConfig(
+        enabled=effective.audit.enabled or locked.audit.enabled,
+        redact_secrets=effective.audit.redact_secrets or locked.audit.redact_secrets,
+        include_raw_content=(
+            effective.audit.include_raw_content and locked.audit.include_raw_content
+        ),
+        max_text_chars=min(
+            effective.audit.max_text_chars, locked.audit.max_text_chars
+        ),
+    )
+    update["retention"] = PrivacyRetentionConfig(
+        z0_retention_days=min(
+            effective.retention.z0_retention_days, locked.retention.z0_retention_days
+        ),
+        z1_retention_days=min(
+            effective.retention.z1_retention_days, locked.retention.z1_retention_days
+        ),
+        keep_audit_events=(
+            effective.retention.keep_audit_events or locked.retention.keep_audit_events
+        ),
+    )
+    return effective.model_copy(update=update)
+
+
+def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
+    """Merge policy layers low → high with monotonic tightening and set intersection."""
+    result = PrivacyConfig()
+    destination_layers: list[list[ApprovedDestination]] = []
+    allow_names = (
+        "allow_original_upload",
+        "allow_raw_audio_upload",
+        "allow_external_tools",
+        "allow_unapproved_destinations",
+    )
+    allow_seen: dict[str, bool] = {name: False for name in allow_names}
+    allow_value: dict[str, bool] = {name: True for name in allow_names}
+
+    for layer in layers:
+        fields = layer.model_fields_set
+        if "enabled" in fields or layer.enabled:
+            result.enabled = result.enabled or layer.enabled
+        if "fail_closed" in fields:
+            result.fail_closed = result.fail_closed or layer.fail_closed
+        for name in ("require_authorization", "require_independent_validation"):
+            if name in fields:
+                setattr(result, name, bool(getattr(result, name)) or bool(getattr(layer, name)))
+        if "mode" in fields:
+            result.mode = _tightest_mode(result.mode, layer.mode)
+        if "default_decision" in fields:
+            result.default_decision = _tightest_decision(
+                result.default_decision, layer.default_decision
+            )
+        if "schema_version" in fields:
+            result.schema_version = max(result.schema_version, layer.schema_version)
+        if "org_policy_locked_failure" in fields:
+            result.org_policy_locked_failure = (
+                result.org_policy_locked_failure or layer.org_policy_locked_failure
+            )
+        for name in allow_names:
+            if name in fields:
+                allow_seen[name] = True
+                allow_value[name] = allow_value[name] and bool(getattr(layer, name))
+        if "approved_destinations" in fields:
+            destination_layers.append(list(layer.approved_destinations))
+        for name, model in (
+            ("checks", PrivacyChecksConfig),
+            ("pseudonymization", PrivacyPseudonymizationConfig),
+            ("audit", PrivacyAuditConfig),
+            ("retention", PrivacyRetentionConfig),
+        ):
+            if name in fields:
+                nested = _merge_nested_config(getattr(result, name), getattr(layer, name))
+                setattr(result, name, model.model_validate(nested.model_dump()))
+
+    for name in allow_names:
+        setattr(result, name, allow_value[name] if allow_seen[name] else False)
+    if destination_layers:
+        result.approved_destinations = _intersect_destinations(destination_layers)
+    return result
+
+
+ORG_POLICY_ENV_VAR = "VIDEO_SCRIBE_ORG_POLICY_PATH"
+_DEFAULT_ORG_POLICY_NAME = "org_policy.yaml"
+
+
+def org_policy_readonly_path() -> Path:
+    """Return the OS-level read-only organization policy location (never from ``.env``)."""
+    if os.name == "nt":
+        program_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+        return Path(program_data) / "VideoScribe" / _DEFAULT_ORG_POLICY_NAME
+    return Path("/etc/video-scribe") / _DEFAULT_ORG_POLICY_NAME
+
+
+def resolve_org_policy_path(
+    org_policy_path: Path | None = None,
+) -> tuple[Path | None, bool]:
+    """Resolve the org-policy path and whether it was explicitly requested.
+
+    Priority: function argument > system read-only path (when it exists) > the
+    explicit OS environment variable (``os.environ`` only, never ``.env``).
+    """
+    if org_policy_path is not None:
+        return Path(org_policy_path), True
+    system_path = org_policy_readonly_path()
+    if system_path.is_file():
+        return system_path, True
+    env_value = os.environ.get(ORG_POLICY_ENV_VAR, "").strip()
+    if env_value:
+        return Path(env_value).expanduser(), True
+    return None, False
+
+
+def _load_privacy_document(path: Path) -> PrivacyConfig:
+    """Load a privacy policy YAML, accepting either a bare policy or a ``privacy:`` key."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Privacy policy {path} must be a YAML mapping")
+    payload = raw.get("privacy", raw)
+    if not isinstance(payload, dict):
+        raise ValueError(f"Privacy policy {path} 'privacy' key must be a mapping")
+    return PrivacyConfig.model_validate(payload)
+
+
+def _fail_closed_privacy_config() -> PrivacyConfig:
+    """Fail-closed policy applied when an explicit org policy is corrupt/unreadable."""
+    return PrivacyConfig(
+        enabled=True,
+        mode=PrivacyMode.OFFLINE,
+        default_decision=PrivacyDecision.BLOCK,
+        fail_closed=True,
+        require_authorization=True,
+        require_independent_validation=True,
+        allow_original_upload=False,
+        allow_raw_audio_upload=False,
+        allow_external_tools=False,
+        allow_unapproved_destinations=False,
+        approved_destinations=[],
+        org_policy_locked_failure=True,
+    )
+
+
 class AppConfig(BaseModel):
     ingest: IngestConfig = Field(default_factory=IngestConfig)
     recognition: RecognitionConfig = Field(default_factory=RecognitionConfig)
     stitching: StitchingConfig = Field(default_factory=StitchingConfig)
     export: ExportConfig = Field(default_factory=ExportConfig)
+    privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -464,6 +882,9 @@ def load_config(
     *,
     recognition_overrides: Mapping[str, Any] | None = None,
     studio_config_dir: Path | None = None,
+    privacy_overrides: Mapping[str, Any] | None = None,
+    privacy_policy_path: Path | None = None,
+    org_policy_path: Path | None = None,
 ) -> AppConfig:
     """Load default YAML, Studio settings, user YAML, environment, then CLI overrides.
 
@@ -473,6 +894,12 @@ def load_config(
     ``config/default.yaml``. Provider presets are applied between the default YAML
     and the user YAML so a local preset never inherits the default cloud base URL
     or model.
+
+    Privacy policy layers (lowest to highest) are: privacy default, user YAML,
+    explicit ``--privacy-policy`` YAML, CLI/API overrides, then the reserved
+    organization policy (system read-only path, or ``VIDEO_SCRIBE_ORG_POLICY_PATH``
+    read from ``os.environ`` only). Layers merge with monotonic tightening and
+    whitelist intersection; a corrupt explicit org policy fails closed.
     """
     default_data: dict[str, Any] = {}
     default_yaml = _default_yaml_path()
@@ -612,5 +1039,33 @@ def load_config(
         },
     )
     data["recognition"] = recognition
+
+    user_privacy = user_data.get("privacy")
+    default_privacy = default_data.get("privacy")
+    privacy_layers: list[PrivacyConfig] = [PrivacyConfig()]
+    if isinstance(default_privacy, dict):
+        privacy_layers.append(PrivacyConfig.model_validate(default_privacy))
+    if isinstance(user_privacy, dict):
+        privacy_layers.append(PrivacyConfig.model_validate(user_privacy))
+    if privacy_policy_path is not None:
+        if not Path(privacy_policy_path).exists():
+            raise FileNotFoundError(f"Privacy policy not found: {privacy_policy_path}")
+        privacy_layers.append(_load_privacy_document(Path(privacy_policy_path)))
+    if privacy_overrides:
+        privacy_layers.append(PrivacyConfig.model_validate(dict(privacy_overrides)))
+    resolved_org_path, org_explicit = resolve_org_policy_path(org_policy_path)
+    org_locked: PrivacyConfig | None = None
+    org_corrupt = False
+    if org_explicit and resolved_org_path is not None:
+        try:
+            org_locked = _load_privacy_document(resolved_org_path)
+        except (OSError, ValueError, yaml.YAMLError):
+            org_corrupt = True
+    merged_privacy = merge_privacy_configs(privacy_layers)
+    if org_corrupt:
+        merged_privacy = _fail_closed_privacy_config()
+    elif org_locked is not None:
+        merged_privacy = tighten_with_org_policy(merged_privacy, org_locked)
+    data["privacy"] = merged_privacy.model_dump(mode="json")
 
     return AppConfig.model_validate(data)

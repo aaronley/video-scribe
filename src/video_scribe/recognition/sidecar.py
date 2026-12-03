@@ -12,30 +12,48 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-import httpx
 from lxml import etree
 from lxml import html as lxml_html
 from PIL import Image
 from tenacity import (
     AsyncRetrying,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
 )
 
-from video_scribe.config import RecognitionConfig
+from video_scribe.config import PrivacyConfig, RecognitionConfig
 from video_scribe.ingest.enhance import enhance_pil_image
 from video_scribe.ingest.subtitles import redact_secrets
+from video_scribe.privacy.gateway import (
+    PrivacyGateway,
+    create_passthrough_async_client,
+    create_passthrough_sync_client,
+)
+from video_scribe.privacy.models import (
+    PreparedFrameArtifact,
+    PrivacyContext,
+    PrivacyDecision,
+    PrivacyError,
+    PrivacyPolicyError,
+)
+from video_scribe.privacy.validator import PrivacyValidator
 from video_scribe.recognition.openai_vlm import (
     VLMHealthCheck,
     VLMResponseError,
+    _is_retryable_exception,
     _model_is_available,
     _parse_gfm_table,
+    _privacy_offline_error,
     _redact_secret,
     _strip_code_fence,
     _strip_math_delimiters,
     build_auth_headers,
+    canonical_json_bytes,
+    dispatch_privacy_async,
+    frozen_bytes_to_data_uri,
     is_local_endpoint,
+    prepare_privacy_payload,
     recognition_is_configured,
 )
 from video_scribe.schemas.document_ir import (
@@ -46,6 +64,12 @@ from video_scribe.schemas.document_ir import (
     FigureType,
     NormBBox,
     ProvenanceRef,
+)
+from video_scribe.schemas.privacy import (
+    AuthorizationRecord,
+    ReasonCode,
+    RequestPurpose,
+    SourceClassification,
 )
 from video_scribe.schemas.video import KeyframeRecord
 
@@ -1282,11 +1306,31 @@ class SidecarRecognizer:
         self,
         config: RecognitionConfig,
         *,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: Any | None = None,
+        privacy_gateway: PrivacyGateway | None = None,
+        privacy_authorization: AuthorizationRecord | None = None,
+        privacy_context: PrivacyContext | None = None,
+        privacy_validator: PrivacyValidator | None = None,
+        source_classification: SourceClassification = SourceClassification.UNKNOWN,
+        sanitized_artifacts: Mapping[str, PreparedFrameArtifact | bytes] | None = None,
+        cancel_token: Any | None = None,
     ) -> None:
         self.config = config
         self._transport = transport
-        self._client: httpx.AsyncClient | None = None
+        self._client: Any | None = None
+        self.privacy_gateway = privacy_gateway
+        self.privacy_authorization = privacy_authorization
+        self.privacy_context = privacy_context
+        self.privacy_validator = privacy_validator
+        self.source_classification = source_classification
+        self.sanitized_artifacts: dict[str, PreparedFrameArtifact | bytes] = dict(
+            sanitized_artifacts or {}
+        )
+        self.cancel_token = cancel_token
+        self._privacy_enabled = bool(
+            privacy_gateway is not None
+            or (privacy_context is not None and privacy_context.enabled)
+        )
 
     @property
     def model_name(self) -> str:
@@ -1309,11 +1353,12 @@ class SidecarRecognizer:
             "or recognition.api_key"
         )
 
-    def _get_client(self) -> httpx.AsyncClient:
+    def _get_client(self) -> Any:
         if self._client is None:
-            self._ensure_api_key()
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.config.request_timeout_sec),
+            if not self._privacy_enabled:
+                self._ensure_api_key()
+            self._client = create_passthrough_async_client(
+                timeout=self.config.request_timeout_sec,
                 headers=build_auth_headers(self.config),
                 transport=self._transport,
             )
@@ -1332,6 +1377,35 @@ class SidecarRecognizer:
     async def __aexit__(self, *exc_info: object) -> None:
         await self.aclose()
 
+    def _prepare_private_frame(
+        self, record: KeyframeRecord
+    ) -> tuple[str, int, int, str]:
+        """Return base64 + dimensions from the frozen Z1 bytes (never re-encode Z0)."""
+        artifact = self.sanitized_artifacts.get(record.frame_id)
+        if artifact is None:
+            raise PrivacyPolicyError(
+                "Privacy mode requires frozen sanitized frame bytes before recognition",
+                reason_codes=(ReasonCode.RESIDUAL_SENSITIVE_CONTENT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+        frozen = (
+            artifact.frozen_bytes
+            if isinstance(artifact, PreparedFrameArtifact)
+            else bytes(artifact)
+        )
+        if not frozen:
+            raise PrivacyPolicyError(
+                "Frozen sanitized frame bytes are empty",
+                reason_codes=(ReasonCode.RESIDUAL_SENSITIVE_CONTENT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+        data_uri = frozen_bytes_to_data_uri(frozen)
+        header, _, encoded = data_uri.partition(",")
+        mime_type = header[len("data:") :].split(";", 1)[0] or "image/png"
+        with Image.open(BytesIO(frozen)) as image:
+            width, height = image.size
+        return encoded, width, height, mime_type
+
     def _build_request_payload(
         self,
         batch_id: str,
@@ -1342,9 +1416,13 @@ class SidecarRecognizer:
         frames: list[dict[str, Any]] = []
         encoded_sizes: dict[str, tuple[int, int]] = {}
         for record in keyframes:
-            b64_png, enc_w, enc_h = _prepare_image_payload(
-                Path(record.image_path), self.config
-            )
+            if self._privacy_enabled:
+                b64_png, enc_w, enc_h, mime_type = self._prepare_private_frame(record)
+            else:
+                b64_png, enc_w, enc_h = _prepare_image_payload(
+                    Path(record.image_path), self.config
+                )
+                mime_type = "image/png"
             encoded_sizes[record.frame_id] = (enc_w, enc_h)
             frames.append(
                 {
@@ -1355,7 +1433,7 @@ class SidecarRecognizer:
                     "height": enc_h,
                     "source_width": record.width,
                     "source_height": record.height,
-                    "mime_type": "image/png",
+                    "mime_type": mime_type,
                     "image_base64": b64_png,
                 }
             )
@@ -1371,14 +1449,17 @@ class SidecarRecognizer:
         return payload, encoded_sizes
 
     async def _post_recognize(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._privacy_enabled:
+            return await self._post_recognize_privacy(payload)
         client = self._get_client()
         endpoint = self._endpoint()
         attempts = max(1, self.config.max_retries + 1)
         retryer = AsyncRetrying(
             stop=stop_after_attempt(attempts),
             wait=wait_exponential(multiplier=0.5, min=0.5, max=8.0),
-            retry=retry_if_exception_type(
-                (httpx.TimeoutException, httpx.TransportError, _RetryableSidecarError)
+            retry=retry_if_exception(
+                lambda exc: isinstance(exc, _RetryableSidecarError)
+                or _is_retryable_exception(exc)
             ),
             reraise=True,
         )
@@ -1386,39 +1467,94 @@ class SidecarRecognizer:
             async for attempt in retryer:
                 with attempt:
                     response = await client.post(endpoint, json=payload)
-                    status = response.status_code
-                    if status == 429 or status >= 500:
-                        snippet = _sanitize_error_text(
-                            response.text[:400].replace("\n", " "), self.config.api_key
-                        )
-                        raise _RetryableSidecarError(
-                            f"HTTP {status} from sidecar endpoint: {snippet}"
-                        )
-                    if status >= 400:
-                        snippet = _sanitize_error_text(
-                            response.text[:400].replace("\n", " "), self.config.api_key
-                        )
-                        raise VLMResponseError(
-                            f"HTTP {status} from sidecar endpoint: {snippet}"
-                        )
-                    try:
-                        parsed = response.json()
-                    except ValueError as exc:
-                        raise VLMResponseError(
-                            "Sidecar endpoint returned non-JSON body"
-                        ) from exc
-                    if not isinstance(parsed, dict):
-                        raise VLMResponseError(
-                            "Sidecar endpoint returned a non-object JSON body"
-                        )
-                    return parsed
-        except httpx.HTTPError as exc:
+                    return self._parse_recognize_response(response)
+        except PrivacyError:
+            raise
+        except Exception as exc:
             msg = _sanitize_error_text(
                 f"Sidecar request failed ({exc.__class__.__name__}): {exc}",
                 self.config.api_key,
             )
             raise VLMResponseError(msg) from exc
         raise VLMResponseError("Sidecar request failed without a response")  # pragma: no cover
+
+    def _parse_recognize_response(self, response: Any) -> dict[str, Any]:
+        status = response.status_code
+        if status == 429 or status >= 500:
+            snippet = _sanitize_error_text(
+                response.text[:400].replace("\n", " "), self.config.api_key
+            )
+            raise _RetryableSidecarError(
+                f"HTTP {status} from sidecar endpoint: {snippet}"
+            )
+        if status >= 400:
+            snippet = _sanitize_error_text(
+                response.text[:400].replace("\n", " "), self.config.api_key
+            )
+            raise VLMResponseError(f"HTTP {status} from sidecar endpoint: {snippet}")
+        try:
+            parsed = response.json()
+        except ValueError as exc:
+            raise VLMResponseError("Sidecar endpoint returned non-JSON body") from exc
+        if not isinstance(parsed, dict):
+            raise VLMResponseError("Sidecar endpoint returned a non-object JSON body")
+        return parsed
+
+    async def _post_recognize_privacy(self, payload: dict[str, Any]) -> dict[str, Any]:
+        gateway = self.privacy_gateway
+        if gateway is None:
+            raise PrivacyPolicyError(
+                "Privacy mode requires a PrivacyGateway for sidecar recognition",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+        endpoint = self._endpoint()
+        _url, _destination = gateway.policy_engine.normalize_and_check_destination(
+            endpoint,
+            model_id=self.config.model,
+            purpose=RequestPurpose.RECOGNIZE_BATCH,
+        )
+
+        api_key = (self.config.api_key or "").strip()
+        job_id = (
+            self.privacy_authorization.job_id
+            if self.privacy_authorization is not None
+            else ""
+        )
+        outbound = prepare_privacy_payload(
+            gateway=gateway,
+            url=endpoint,
+            model_id=self.config.model,
+            purpose=RequestPurpose.RECOGNIZE_BATCH,
+            body_bytes=canonical_json_bytes(payload),
+            content_type="application/json",
+            api_key=api_key,
+            job_id=job_id,
+        )
+        response = await dispatch_privacy_async(
+            gateway=gateway,
+            validator=self.privacy_validator,
+            payload=outbound,
+            authorization=self.privacy_authorization,
+            source_classification=self.source_classification,
+            cancel_token=self.cancel_token,
+        )
+        return self._privacy_response_object(response)
+
+    def _privacy_response_object(self, response: Any) -> dict[str, Any]:
+        status = response.status_code
+        if status >= 400:
+            snippet = _sanitize_error_text(
+                response.text[:400].replace("\n", " "), self.config.api_key
+            )
+            raise VLMResponseError(f"HTTP {status} from sidecar endpoint: {snippet}")
+        try:
+            parsed = response.json()
+        except ValueError as exc:
+            raise VLMResponseError("Sidecar endpoint returned non-JSON body") from exc
+        if not isinstance(parsed, dict):
+            raise VLMResponseError("Sidecar endpoint returned a non-object JSON body")
+        return parsed
 
     async def recognize_batch(
         self,
@@ -1427,7 +1563,8 @@ class SidecarRecognizer:
         keyframes: Sequence[KeyframeRecord],
         anchor: BatchAnchorContext | None = None,
     ) -> BatchRecognitionResult:
-        self._ensure_api_key()
+        if not self._privacy_enabled:
+            self._ensure_api_key()
         if not keyframes:
             return BatchRecognitionResult(
                 batch_id=batch_id,
@@ -1499,7 +1636,9 @@ def check_sidecar_endpoint(
     config: RecognitionConfig,
     *,
     timeout_sec: float = 10.0,
-    transport: httpx.BaseTransport | None = None,
+    transport: Any | None = None,
+    privacy_config: PrivacyConfig | None = None,
+    privacy_gateway: PrivacyGateway | None = None,
 ) -> VLMHealthCheck:
     """Probe a sidecar via ``GET /health`` (falling back to ``/v1/models`` only on 404)."""
     is_local = is_local_endpoint(config.base_url)
@@ -1521,11 +1660,57 @@ def check_sidecar_endpoint(
                 "loopback base_url such as http://127.0.0.1:8100."
             ),
         )
+    privacy_on = bool(
+        privacy_gateway is not None
+        or (privacy_config is not None and privacy_config.enabled)
+    )
+    if privacy_on and privacy_gateway is None:
+        return VLMHealthCheck(
+            provider=config.provider,
+            base_url=config.base_url,
+            model=config.model,
+            is_local=is_local,
+            configured=True,
+            reachable=False,
+            model_found=None,
+            available_models=[],
+            latency_ms=None,
+            error="PRIVACY_GATEWAY_REQUIRED",
+            hint="Privacy mode requires a PrivacyGateway for endpoint probing.",
+        )
 
     started = time.perf_counter()
     try:
-        with httpx.Client(
-            timeout=httpx.Timeout(timeout_sec),
+        if privacy_on:
+            health_resp = privacy_gateway.probe(
+                f"{root_url}/health",
+                model_id=config.model,
+                purpose=RequestPurpose.ENDPOINT_PROBE,
+                timeout=timeout_sec,
+            )
+            if health_resp.status_code != 404:
+                latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                return _interpret_health_response(
+                    health_resp,
+                    config=config,
+                    is_local=is_local,
+                    latency_ms=latency_ms,
+                )
+            models_resp = privacy_gateway.probe(
+                f"{root_url}/v1/models",
+                model_id=config.model,
+                purpose=RequestPurpose.ENDPOINT_PROBE,
+                timeout=timeout_sec,
+            )
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            return _interpret_models_fallback_response(
+                models_resp,
+                config=config,
+                is_local=is_local,
+                latency_ms=latency_ms,
+            )
+        with create_passthrough_sync_client(
+            timeout=timeout_sec,
             headers=build_auth_headers(config),
             transport=transport,
         ) as client:
@@ -1547,6 +1732,21 @@ def check_sidecar_endpoint(
                 is_local=is_local,
                 latency_ms=latency_ms,
             )
+    except PrivacyError as exc:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return VLMHealthCheck(
+            provider=config.provider,
+            base_url=config.base_url,
+            model=config.model,
+            is_local=is_local,
+            configured=True,
+            reachable=False,
+            model_found=None,
+            available_models=[],
+            latency_ms=latency_ms,
+            error=_privacy_offline_error(exc),
+            hint="Privacy Shield blocked the endpoint probe before any request.",
+        )
     except Exception as exc:
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
         err = _sanitize_error_text(f"Request failed: {type(exc).__name__}", config.api_key)
@@ -1622,7 +1822,7 @@ def _classify_http_status(
 
 
 def _interpret_health_response(
-    response: httpx.Response,
+    response: Any,
     *,
     config: RecognitionConfig,
     is_local: bool,
@@ -1683,7 +1883,7 @@ def _interpret_health_response(
 
 
 def _interpret_models_fallback_response(
-    response: httpx.Response,
+    response: Any,
     *,
     config: RecognitionConfig,
     is_local: bool,

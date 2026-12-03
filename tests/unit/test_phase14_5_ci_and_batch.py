@@ -81,13 +81,14 @@ def test_concurrent_first_open_is_serialized_across_rounds(tmp_path: Path) -> No
             futures = [pool.submit(open_and_report) for _ in range(workers)]
             versions = [future.result(timeout=120) for future in futures]
 
-        assert versions == [2] * workers
+        assert versions == [store_module.SCHEMA_VERSION] * workers
         assert _journal_mode(db_path) == "wal"
         connection = sqlite3.connect(str(db_path))
         try:
-            assert connection.execute(
-                "SELECT COUNT(*) FROM schema_migrations"
-            ).fetchone()[0] == 2
+            assert (
+                connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+                == len(store_module.MIGRATIONS)
+            )
         finally:
             connection.close()
 

@@ -50,6 +50,8 @@ from video_scribe.ingest.subtitles import (
     redact_secrets,
     transcribe_video_audio,
 )
+from video_scribe.privacy.models import PrivacyError
+from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.recognition.batcher import compute_recognition_cache_fingerprint
 from video_scribe.schemas.document_ir import MergedDocument
 from video_scribe.schemas.export import ExportFormat, ExportOptions, ExportResult
@@ -216,6 +218,17 @@ def _compute_extract_options_fingerprint(
     # Recognition model/prompt/image/anchor parameters invalidate done items too,
     # so switching models re-runs children instead of silently skipping them.
     payload.append(compute_recognition_cache_fingerprint(child_config.recognition))
+    payload.append(
+        {
+            "privacy_enabled": bool(child_config.privacy.enabled),
+            "privacy_mode": child_config.privacy.mode.value,
+            "privacy_policy_fingerprint": (
+                PrivacyPolicyEngine(child_config.privacy).policy_fingerprint
+                if child_config.privacy.enabled
+                else ""
+            ),
+        }
+    )
     return hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()
 
 
@@ -226,6 +239,27 @@ def _plain_collection_id(value: str) -> str:
     if Path(name).anchor or Path(name).is_absolute():
         raise ValueError(f"Unsafe collection id {value!r}: must be a plain directory name")
     return name
+
+
+def _batch_privacy_gateway(
+    parent_pipeline: VideoScribePipeline,
+    store: JobStore,
+    cancel_token: CancelToken | None,
+) -> Any | None:
+    gateway = getattr(parent_pipeline, "privacy_gateway", None)
+    if gateway is not None:
+        return gateway
+    config = parent_pipeline.config.privacy
+    if not config.enabled:
+        return None
+    from video_scribe.privacy.gateway import PrivacyGateway
+
+    return PrivacyGateway(
+        store=store,
+        policy_engine=PrivacyPolicyEngine(config),
+        config=config,
+        cancel_token=cancel_token,
+    )
 
 
 def run_batch_collection(
@@ -359,6 +393,7 @@ def run_batch_collection(
         detector_factory=parent_pipeline.detector_factory,
         stitcher_factory=parent_pipeline.stitcher_factory,
         progress=notify,
+        privacy_authorization=getattr(parent_pipeline, "privacy_authorization", None),
     )
 
     effective_rec = parent_pipeline._effective_recognition_config()
@@ -626,6 +661,7 @@ def run_batch_collection(
                 if sidecar is not None and not asr_force:
                     cues = load_subtitles(sidecar)
                 elif asr_model or transcriber_fn is not None:
+                    asr_store = JobStore(child_dir)
                     cues, _cached = transcribe_video_audio(
                         item.source_path,
                         cache_dir=child_dir,
@@ -635,6 +671,14 @@ def run_batch_collection(
                         language=asr_language,
                         timeout_sec=parent_pipeline.config.recognition.request_timeout_sec,
                         transcriber_fn=transcriber_fn,
+                        privacy_config=parent_pipeline.config.privacy,
+                        privacy_gateway=_batch_privacy_gateway(
+                            parent_pipeline, asr_store, cancel_token
+                        ),
+                        privacy_authorization=getattr(
+                            parent_pipeline, "privacy_authorization", None
+                        ),
+                        cancel_token=cancel_token,
                     )
                 if cues:
                     aligned_doc, added = align_subtitles_to_document(
@@ -645,6 +689,8 @@ def run_batch_collection(
                     state.subtitle_footnotes_added = added
                     state.block_count = len(aligned_doc.blocks)
             except JobCancelledError:
+                raise
+            except PrivacyError:
                 raise
             except Exception as exc:
                 safe_warn = redact_secrets(f"{exc.__class__.__name__}: {exc}", secrets_to_redact)

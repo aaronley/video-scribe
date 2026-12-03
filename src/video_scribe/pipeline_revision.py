@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any, Literal
 
@@ -11,8 +12,18 @@ from video_scribe.pipeline_common import (
     PipelineHost,
     RecognitionNotConfiguredError,
     RevisionApplyResult,
+    _resolve_privacy_destination_id,
     _write_json_atomic,
+    _z1_frame_paths_from_store,
 )
+from video_scribe.privacy.engine import PrivacyEngine
+from video_scribe.privacy.gateway import PrivacyGateway
+from video_scribe.privacy.models import (
+    PrivacyDecision,
+    PrivacyPolicyError,
+)
+from video_scribe.privacy.policy import PrivacyPolicyEngine
+from video_scribe.privacy.validator import PrivacyValidator
 from video_scribe.recognition.openai_vlm import recognition_is_configured
 from video_scribe.revision import (
     BlockPatch,
@@ -39,6 +50,13 @@ from video_scribe.revision import (
 from video_scribe.schemas.document_ir import DocumentBlock, MergedDocument
 from video_scribe.schemas.export import ExportOptions, ExportResult
 from video_scribe.schemas.pipeline import JobManifest
+from video_scribe.schemas.privacy import (
+    AuthorizationRecord,
+    ReasonCode,
+    RequestPurpose,
+    SourceClassification,
+    SourceRef,
+)
 from video_scribe.schemas.video import KeyframeRecord
 from video_scribe.state.store import JobStore
 
@@ -195,7 +213,16 @@ def apply_revision_patch(
 
 
 def _resolve_vlm_reviser(
-    host: PipelineHost, reviser: BlockReviserFn | None
+    host: PipelineHost,
+    reviser: BlockReviserFn | None,
+    *,
+    privacy_config: Any | None = None,
+    privacy_gateway: PrivacyGateway | None = None,
+    privacy_authorization: AuthorizationRecord | None = None,
+    privacy_validator: PrivacyValidator | None = None,
+    source_classification: SourceClassification = SourceClassification.UNKNOWN,
+    cancel_token: Any | None = None,
+    z1_frame_bytes_by_id: dict[str, bytes] | None = None,
 ) -> tuple[BlockReviserFn, bool, str]:
     if reviser is not None:
         model_name = str(
@@ -209,13 +236,68 @@ def _resolve_vlm_reviser(
             "support --vlm chat revision; use --apply-patch or switch to an "
             "OpenAI-compatible / Ollama VLM provider."
         )
-    if not recognition_is_configured(effective):
+    privacy_enabled = bool(
+        privacy_gateway is not None
+        or (privacy_config is not None and privacy_config.enabled)
+    )
+    if not privacy_enabled and not recognition_is_configured(effective):
         raise RecognitionNotConfiguredError(
             "No VLM API key configured for --vlm; set "
             "VIDEO_SCRIBE_VLM_API_KEY or recognition.api_key"
         )
-    active = OpenAIBlockReviser(effective)
+    active = OpenAIBlockReviser(
+        effective,
+        privacy_gateway=privacy_gateway,
+        privacy_authorization=privacy_authorization,
+        privacy_config=privacy_config,
+        privacy_validator=privacy_validator,
+        source_classification=source_classification,
+        cancel_token=cancel_token,
+        z1_frame_bytes_by_id=z1_frame_bytes_by_id,
+    )
     return active, True, str(active.model_name or "custom")
+
+
+def _prepare_revision_frames(
+    *,
+    store: JobStore,
+    manifest: JobManifest,
+    keyframes: list[KeyframeRecord],
+    plan: RevisionPlan,
+    policy: PrivacyPolicyEngine,
+    privacy_config: Any,
+    authorization: AuthorizationRecord | None,
+    source_classification: SourceClassification,
+    cancel_token: Any | None,
+    destination_id: str,
+) -> dict[str, bytes]:
+    """Sanitize only the candidate keyframes needed for block revision."""
+    engine = PrivacyEngine(
+        policy_engine=policy,
+        validator=PrivacyValidator(policy, config=privacy_config),
+    )
+    by_id = {record.frame_id: record for record in keyframes}
+    frozen: dict[str, bytes] = {}
+    for target in plan.targets:
+        for frame_id in target.frame_ids[:4]:
+            if frame_id in frozen or frame_id not in by_id:
+                continue
+            artifact = engine.prepare_frame(
+                Path(by_id[frame_id].image_path),
+                z1_dir=store.work_dir / "z1",
+                source=SourceRef(
+                    job_id=manifest.job_id,
+                    source_id=manifest.video_meta.sha256_head or manifest.job_id,
+                    frame_id=frame_id,
+                ),
+                source_classification=source_classification,
+                authorization=authorization,
+                purpose=RequestPurpose.BLOCK_REVISION,
+                destination_id=destination_id,
+                cancel_token=cancel_token,
+            )
+            frozen[frame_id] = artifact.frozen_bytes
+    return frozen
 
 
 def _run_cached_vlm_revisions(
@@ -230,8 +312,16 @@ def _run_cached_vlm_revisions(
     owned: bool,
     model_name: str,
     photo_enhance: str | None,
+    privacy_fingerprint: str = "",
+    privacy_mode: bool = False,
+    z1_frame_bytes_by_id: dict[str, bytes] | None = None,
 ) -> tuple[list[BlockPatch], list[str]]:
-    cache = RevisionCache(store.work_dir, job_id=manifest.job_id)
+    cache = RevisionCache(
+        store.work_dir,
+        job_id=manifest.job_id,
+        policy_fingerprint=privacy_fingerprint,
+        privacy_mode=privacy_mode,
+    )
     edits: list[BlockPatch] = []
     cached_ids: list[str] = []
     enhance_mode = (
@@ -239,6 +329,13 @@ def _run_cached_vlm_revisions(
     )
     try:
         for item in plan.targets:
+            frame_digest = ""
+            if privacy_mode:
+                digest = hashlib.sha256()
+                for frame_id in item.frame_ids:
+                    digest.update(frame_id.encode("utf-8"))
+                    digest.update((z1_frame_bytes_by_id or {}).get(frame_id, b""))
+                frame_digest = digest.hexdigest()
             key = cache_key(
                 job_id=manifest.job_id,
                 block_id=item.block_id,
@@ -247,6 +344,9 @@ def _run_cached_vlm_revisions(
                 model_name=model_name,
                 current_block=item.current_block,
                 frame_ids=item.frame_ids,
+                policy_fingerprint=privacy_fingerprint,
+                privacy_mode=privacy_mode,
+                frame_digest=frame_digest,
             )
             cached = cache.get(key)
             if cached is not None:
@@ -265,6 +365,7 @@ def _run_cached_vlm_revisions(
                 review_note=item.note,
                 block=DocumentBlock.model_validate(item.current_block),
                 keyframe_paths=[Path(path) for path in item.keyframe_paths],
+                keyframe_ids=list(item.frame_ids),
                 context_before=(
                     item.context_before.excerpt if item.context_before else ""
                 ),
@@ -294,6 +395,9 @@ def _run_cached_vlm_revisions(
                 keyframes=keyframes,
                 dry_run=True,
                 photo_enhance=enhance_mode,
+                z1_frame_paths=_z1_frame_paths_from_store(
+                    store, document.job_id
+                ),
             )
             cache.put(key, produced)
             edits.append(produced)
@@ -303,6 +407,91 @@ def _run_cached_vlm_revisions(
             if callable(close):
                 close()
     return edits, cached_ids
+
+
+def _prepare_revision_privacy(
+    host: PipelineHost,
+    *,
+    store: JobStore,
+    manifest: JobManifest,
+    document: MergedDocument,
+    keyframes: list[KeyframeRecord],
+    plan: RevisionPlan,
+    reviser: BlockReviserFn | None,
+    privacy_config: Any | None,
+    privacy_gateway: PrivacyGateway | None,
+    privacy_authorization: AuthorizationRecord | None,
+    cancel_token: Any | None,
+    allow_untrusted_external_revision: bool,
+) -> tuple[
+    Any,
+    PrivacyGateway | None,
+    AuthorizationRecord | None,
+    str,
+    dict[str, bytes],
+    SourceClassification,
+]:
+    config = privacy_config if privacy_config is not None else host.config.privacy
+    authorization = (
+        privacy_authorization
+        if privacy_authorization is not None
+        else getattr(host, "privacy_authorization", None)
+    )
+    if not (privacy_gateway is not None or (config is not None and config.enabled)):
+        return config, privacy_gateway, authorization, "", {}, SourceClassification.UNKNOWN
+    assert config is not None
+    if reviser is None:
+        view = document.privacy_view
+        if (
+            view is not None
+            and view.origin_kind == "untrusted_external_import"
+            and not allow_untrusted_external_revision
+        ):
+            raise PrivacyPolicyError(
+                "Refusing to auto-send an untrusted external import to a VLM "
+                "without explicit human review approval",
+                reason_codes=(ReasonCode.AUTHORIZATION_MISSING,),
+                decision=PrivacyDecision.BLOCK,
+            )
+    policy = (
+        privacy_gateway.policy_engine
+        if privacy_gateway is not None
+        else PrivacyPolicyEngine(config)
+    )
+    if privacy_gateway is None:
+        privacy_gateway = PrivacyGateway(
+            store=store, policy_engine=policy, config=config, cancel_token=cancel_token
+        )
+    source_classification = (
+        authorization.source_classification
+        if authorization is not None
+        else SourceClassification.UNKNOWN
+    )
+    frozen = _prepare_revision_frames(
+        store=store,
+        manifest=manifest,
+        keyframes=keyframes,
+        plan=plan,
+        policy=policy,
+        privacy_config=config,
+        authorization=authorization,
+        source_classification=source_classification,
+        cancel_token=cancel_token,
+        destination_id=_resolve_privacy_destination_id(
+            policy,
+            host._effective_recognition_config().base_url,
+            host._effective_recognition_config().model,
+            RequestPurpose.BLOCK_REVISION,
+        ),
+    )
+    return (
+        config,
+        privacy_gateway,
+        authorization,
+        policy.policy_fingerprint,
+        frozen,
+        source_classification,
+    )
 
 
 def revise_with_vlm(
@@ -319,6 +508,12 @@ def revise_with_vlm(
     report_locale: str = "zh",
     embed_keyframes: bool = False,
     photo_enhance: str | None = None,
+    privacy_config: Any | None = None,
+    privacy_gateway: PrivacyGateway | None = None,
+    privacy_authorization: AuthorizationRecord | None = None,
+    privacy_validator: PrivacyValidator | None = None,
+    cancel_token: Any | None = None,
+    allow_untrusted_external_revision: bool = False,
 ) -> RevisionApplyResult:
     """Revise actionable blocks through a VLM plug, caching every result."""
     resolved_review, review, target = _resolve_revision_target(
@@ -363,7 +558,42 @@ def revise_with_vlm(
         review=review,
         keyframes=keyframes,
     )
-    active, owned, model_name = _resolve_vlm_reviser(host, reviser)
+    (
+        privacy_config,
+        privacy_gateway,
+        privacy_authorization,
+        privacy_fingerprint,
+        z1_frame_bytes_by_id,
+        source_classification,
+    ) = _prepare_revision_privacy(
+        host,
+        store=store,
+        manifest=manifest,
+        document=document,
+        keyframes=keyframes,
+        plan=plan,
+        reviser=reviser,
+        privacy_config=privacy_config,
+        privacy_gateway=privacy_gateway,
+        privacy_authorization=privacy_authorization,
+        cancel_token=cancel_token,
+        allow_untrusted_external_revision=allow_untrusted_external_revision,
+    )
+    privacy_enabled = bool(
+        privacy_gateway is not None
+        or (privacy_config is not None and privacy_config.enabled)
+    )
+    active, owned, model_name = _resolve_vlm_reviser(
+        host,
+        reviser,
+        privacy_config=privacy_config,
+        privacy_gateway=privacy_gateway,
+        privacy_authorization=privacy_authorization,
+        privacy_validator=privacy_validator,
+        source_classification=source_classification,
+        cancel_token=cancel_token,
+        z1_frame_bytes_by_id=z1_frame_bytes_by_id,
+    )
     edits, cached_ids = _run_cached_vlm_revisions(
         host,
         manifest=manifest,
@@ -375,6 +605,9 @@ def revise_with_vlm(
         owned=owned,
         model_name=model_name,
         photo_enhance=photo_enhance,
+        privacy_fingerprint=privacy_fingerprint,
+        privacy_mode=privacy_enabled,
+        z1_frame_bytes_by_id=z1_frame_bytes_by_id,
     )
     patch = RevisionPatch(
         schema="video-scribe-revision-patch/1.0",
@@ -436,6 +669,7 @@ def apply_patch_and_cascade(
             if photo_enhance is not None
             else host.config.ingest.photo_enhance
         ),
+        z1_frame_paths=_z1_frame_paths_from_store(store, document.job_id),
     )
     store.save_merged_document(outcome.document)
     entries = [

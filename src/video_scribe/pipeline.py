@@ -116,6 +116,7 @@ class VideoScribePipeline:
         roi_detector: RoiDetectorFn | None = None,
         stitcher_factory: Callable[..., Any] | None = None,
         progress: Callable[[str], None] | None = None,
+        privacy_authorization: Any | None = None,
     ) -> None:
         self.config = config if config is not None else AppConfig()
         self.work_root = Path(work_root) if work_root is not None else Path("work")
@@ -123,6 +124,7 @@ class VideoScribePipeline:
         self.detector_factory = detector_factory
         self.roi_detector = roi_detector
         self.stitcher_factory = stitcher_factory
+        self.privacy_authorization = privacy_authorization
         self._progress = progress or (lambda _message: None)
         self._active_arbiter: SyncOpenAIBoundaryArbiter | None = None
 
@@ -715,34 +717,42 @@ class VideoScribePipeline:
         return config.model_copy(update={"api_key": api_key, "base_url": base_url})
 
     def _build_recognizer(
-        self, *, photo_enhance: str | None = None
+        self, *, photo_enhance: str | None = None, **privacy_kwargs: Any
     ) -> RecognizerBackend:
         effective = self._effective_recognition_config()
         if photo_enhance is not None:
             effective = effective.model_copy(
                 update={"photo_enhance": str(photo_enhance).strip().lower()}
             )
-        if not recognition_is_configured(effective):
+        privacy_enabled = bool(
+            privacy_kwargs.get("privacy_gateway") is not None
+            or (
+                privacy_kwargs.get("privacy_context") is not None
+                and getattr(privacy_kwargs["privacy_context"], "enabled", False)
+            )
+        )
+        if not privacy_enabled and not recognition_is_configured(effective):
             raise RecognitionNotConfiguredError(
                 "No VLM API key configured; set VIDEO_SCRIBE_VLM_API_KEY in the "
                 "environment or recognition.api_key in YAML"
             )
         if effective.provider == "sidecar":
-            return SidecarRecognizer(effective)
-        return OpenAIVLMRecognizer(effective)
+            return SidecarRecognizer(effective, **privacy_kwargs)
+        return OpenAIVLMRecognizer(effective, **privacy_kwargs)
 
     def _build_stitcher(
         self,
         *,
         allow_llm_arbiter: bool = True,
         cancel_token: CancelToken | None = None,
+        **privacy_kwargs: Any,
     ) -> Any:
         arbiter = None
         if allow_llm_arbiter and self.config.stitching.enable_llm_arbiter:
             effective = self._effective_recognition_config()
             if effective.provider != "sidecar" and recognition_is_configured(effective):
                 arbiter = SyncOpenAIBoundaryArbiter(
-                    effective, cancel_token=cancel_token
+                    effective, cancel_token=cancel_token, **privacy_kwargs
                 )
                 self._active_arbiter = arbiter
         if self.stitcher_factory is not None:

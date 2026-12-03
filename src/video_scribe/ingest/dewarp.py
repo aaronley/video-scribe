@@ -76,6 +76,7 @@ class DewarpResult:
     max_edge_ratio: float
     max_tilt_deg: float
     reason: str
+    homography: tuple[float, ...] | None = None
 
 
 def _parse_mode(mode: DewarpMode | str) -> DewarpMode:
@@ -550,6 +551,7 @@ def dewarp_document_image(
 
     final_img = _restore_channel_format(warped_bgr, warped_alpha, channel_kind)
     corners_tuple = tuple((round(float(p[0]), 2), round(float(p[1]), 2)) for p in quad)
+    homography_tuple = tuple(float(v) for v in matrix.reshape(-1))
     return DewarpResult(
         image=final_img,
         applied=True,
@@ -559,6 +561,7 @@ def dewarp_document_image(
         max_edge_ratio=float(info["max_edge_ratio"]),
         max_tilt_deg=float(info["max_tilt_deg"]),
         reason=str(info["reason"]),
+        homography=homography_tuple,
     )
 
 

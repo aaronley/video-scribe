@@ -7,26 +7,39 @@ import ipaddress
 import json
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx
 from PIL import Image
 from tenacity import (
     AsyncRetrying,
     Retrying,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
 )
 
 from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
-from video_scribe.config import RecognitionConfig
+from video_scribe.config import PrivacyConfig, RecognitionConfig
 from video_scribe.ingest.enhance import enhance_pil_image
+from video_scribe.privacy.gateway import (
+    PrivacyGateway,
+    create_passthrough_async_client,
+    create_passthrough_sync_client,
+)
+from video_scribe.privacy.models import (
+    ImmutableOutboundPayload,
+    PreparedFrameArtifact,
+    PrivacyContext,
+    PrivacyDecision,
+    PrivacyError,
+    PrivacyPolicyError,
+)
+from video_scribe.privacy.validator import PrivacyValidator, require_allow
 from video_scribe.recognition.prompts import SYSTEM_PROMPT, build_user_prompt
 from video_scribe.schemas.document_ir import (
     BatchAnchorContext,
@@ -36,6 +49,12 @@ from video_scribe.schemas.document_ir import (
     FigureType,
     NormBBox,
     ProvenanceRef,
+)
+from video_scribe.schemas.privacy import (
+    AuthorizationRecord,
+    ReasonCode,
+    RequestPurpose,
+    SourceClassification,
 )
 from video_scribe.schemas.video import KeyframeRecord
 
@@ -86,6 +105,15 @@ class VLMResponseError(RuntimeError):
 
 class _RetryableVLMError(VLMResponseError):
     """Internal marker for HTTP 429/5xx responses that tenacity should retry."""
+
+
+def _is_retryable_exception(exc: BaseException) -> bool:
+    """Retry transport-level failures only; never privacy or protocol errors."""
+    if isinstance(exc, _RetryableVLMError):
+        return True
+    return not isinstance(
+        exc, (VLMResponseError, JobCancelledError, PrivacyError)
+    )
 
 
 def is_local_endpoint(base_url: str) -> bool:
@@ -606,6 +634,174 @@ def _block_minimal(block: DocumentBlock) -> dict[str, Any]:
     return data
 
 
+_PRIVACY_JSON_CONTENT_TYPE = "application/json"
+
+
+def canonical_json_bytes(value: Any) -> bytes:
+    """Serialize outbound JSON exactly once so validation and dispatch agree byte-for-byte."""
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def privacy_source_classification(
+    authorization: AuthorizationRecord | None,
+    fallback: SourceClassification = SourceClassification.UNKNOWN,
+) -> SourceClassification:
+    if authorization is not None:
+        return authorization.source_classification
+    return fallback
+
+
+def prepare_privacy_payload(
+    *,
+    gateway: PrivacyGateway,
+    url: str,
+    model_id: str,
+    purpose: RequestPurpose,
+    body_bytes: bytes,
+    content_type: str,
+    api_key: str = "",
+    job_id: str = "",
+) -> ImmutableOutboundPayload:
+    """Resolve an approved destination and freeze the exact outbound payload."""
+    policy = getattr(gateway, "policy_engine", None)
+    if policy is None:
+        raise PrivacyPolicyError(
+            "privacy gateway is missing its policy engine",
+            reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+        )
+    normalized_url, destination = policy.normalize_and_check_destination(
+        url, model_id=model_id, purpose=purpose
+    )
+    key = api_key.strip()
+    if key:
+        gateway.bind_credential(destination.destination_id, f"Bearer {key}")
+    return ImmutableOutboundPayload(
+        method="POST",
+        normalized_url=normalized_url,
+        destination_id=destination.destination_id,
+        model_id=model_id,
+        purpose=purpose,
+        content_type=content_type,
+        body_bytes=bytes(body_bytes),
+        job_id=job_id,
+    )
+
+
+def _privacy_validator(
+    gateway: PrivacyGateway, validator: PrivacyValidator | None
+) -> PrivacyValidator:
+    if validator is not None:
+        return validator
+    return PrivacyValidator(gateway.policy_engine, config=gateway.config)
+
+
+def dispatch_privacy_sync(
+    *,
+    gateway: PrivacyGateway,
+    validator: PrivacyValidator | None,
+    payload: ImmutableOutboundPayload,
+    authorization: AuthorizationRecord | None,
+    source_classification: SourceClassification = SourceClassification.UNKNOWN,
+    cancel_token: CancelToken | None = None,
+    known_canaries: Sequence[str] = (),
+) -> Any:
+    """Validate, sign, and dispatch one frozen sync payload (no unguarded retries)."""
+    active_validator = _privacy_validator(gateway, validator)
+    validation = active_validator.validate_candidate_request(
+        payload,
+        authorization=authorization,
+        source_classification=privacy_source_classification(
+            authorization, source_classification
+        ),
+        known_canaries=known_canaries,
+    )
+    require_allow(validation)
+    approval = gateway.issue_approval(payload, validation, authorization)
+    return gateway.dispatch_sync(payload, approval, cancel_token=cancel_token)
+
+
+async def dispatch_privacy_async(
+    *,
+    gateway: PrivacyGateway,
+    validator: PrivacyValidator | None,
+    payload: ImmutableOutboundPayload,
+    authorization: AuthorizationRecord | None,
+    source_classification: SourceClassification = SourceClassification.UNKNOWN,
+    cancel_token: CancelToken | None = None,
+    known_canaries: Sequence[str] = (),
+) -> Any:
+    """Async twin of :func:`dispatch_privacy_sync`."""
+    active_validator = _privacy_validator(gateway, validator)
+    validation = active_validator.validate_candidate_request(
+        payload,
+        authorization=authorization,
+        source_classification=privacy_source_classification(
+            authorization, source_classification
+        ),
+        known_canaries=known_canaries,
+    )
+    require_allow(validation)
+    approval = gateway.issue_approval(payload, validation, authorization)
+    return await gateway.dispatch_async(payload, approval, cancel_token=cancel_token)
+
+
+def frozen_bytes_to_data_uri(frozen_bytes: bytes) -> str:
+    """Encode Z1 frozen bytes without re-reading or re-encoding the Z0 source."""
+    mime = "image/png"
+    if frozen_bytes.startswith(b"\xff\xd8"):
+        mime = "image/jpeg"
+    elif frozen_bytes.startswith(b"GIF8"):
+        mime = "image/gif"
+    elif frozen_bytes[:4] == b"RIFF" and frozen_bytes[8:12] == b"WEBP":
+        mime = "image/webp"
+    return f"data:{mime};base64,{base64.b64encode(frozen_bytes).decode('ascii')}"
+
+
+def _raise_privacy_gateway_required() -> None:
+    raise PrivacyPolicyError(
+        "Privacy Shield is enabled but no PrivacyGateway was supplied",
+        reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+        decision=PrivacyDecision.BLOCK,
+    )
+
+
+def _privacy_response_status_error(response: Any, *, label: str) -> None:
+    status = response.status_code
+    if status >= 400:
+        snippet = str(getattr(response, "text", ""))[:400].replace("\n", " ")
+        raise VLMResponseError(f"HTTP {status} from {label} endpoint: {snippet}")
+
+
+def _privacy_offline_error(exc: PrivacyError) -> str:
+    codes = tuple(getattr(exc, "reason_codes", ()) or ())
+    if ReasonCode.OFFLINE_MODE in codes:
+        return "OFFLINE_MODE"
+    return f"Privacy blocked: {type(exc).__name__}"
+
+
+def _privacy_health_block(
+    config: RecognitionConfig,
+    *,
+    timeout_error: str | None,
+) -> VLMHealthCheck:
+    is_local = is_local_endpoint(config.base_url)
+    return VLMHealthCheck(
+        provider=config.provider,
+        base_url=config.base_url,
+        model=config.model,
+        is_local=is_local,
+        configured=True,
+        reachable=False,
+        model_found=None,
+        available_models=[],
+        latency_ms=None,
+        error=timeout_error,
+        hint="Privacy Shield blocked the probe; check approved destinations and mode.",
+    )
+
+
 class OpenAIVLMRecognizer:
     """Async OpenAI-compatible ``/chat/completions`` vision backend."""
 
@@ -613,15 +809,33 @@ class OpenAIVLMRecognizer:
         self,
         config: RecognitionConfig,
         *,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: Any = None,
         price_input_per_mtok: float = 0.0,
         price_output_per_mtok: float = 0.0,
+        privacy_gateway: PrivacyGateway | None = None,
+        privacy_authorization: AuthorizationRecord | None = None,
+        privacy_context: PrivacyContext | None = None,
+        privacy_validator: PrivacyValidator | None = None,
+        source_classification: SourceClassification = SourceClassification.UNKNOWN,
+        sanitized_artifacts: Mapping[str, PreparedFrameArtifact | bytes] | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> None:
         self.config = config
         self._transport = transport
-        self._client: httpx.AsyncClient | None = None
+        self._client: Any = None
         self._input_price = price_input_per_mtok
         self._output_price = price_output_per_mtok
+        self.privacy_gateway = privacy_gateway
+        self.privacy_authorization = privacy_authorization
+        self.privacy_context = privacy_context
+        self.privacy_validator = privacy_validator
+        self.source_classification = source_classification
+        self.sanitized_artifacts = dict(sanitized_artifacts or {})
+        self.cancel_token = cancel_token
+        self._privacy_enabled = bool(
+            privacy_gateway is not None
+            or (privacy_context is not None and privacy_context.enabled)
+        )
 
     @property
     def model_name(self) -> str:
@@ -644,11 +858,11 @@ class OpenAIVLMRecognizer:
             "or recognition.api_key"
         )
 
-    def _get_client(self) -> httpx.AsyncClient:
+    def _get_client(self) -> Any:
         if self._client is None:
             self._ensure_api_key()
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.config.request_timeout_sec),
+            self._client = create_passthrough_async_client(
+                timeout=self.config.request_timeout_sec,
                 headers=build_auth_headers(self.config),
                 transport=self._transport,
             )
@@ -670,6 +884,22 @@ class OpenAIVLMRecognizer:
     def _encode_image(self, image_path: Path) -> str:
         return encode_image_data_uri(image_path, self.config)
 
+    def _encode_sanitized_frame(self, frame_id: str) -> str:
+        artifact = self.sanitized_artifacts.get(frame_id)
+        if artifact is None:
+            raise PrivacyPolicyError(
+                f"no Z1 sanitized artifact for frame {frame_id!r}; refusing Z0 upload",
+                reason_codes=(ReasonCode.RESIDUAL_SENSITIVE_CONTENT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+        frozen = artifact.frozen_bytes if isinstance(artifact, PreparedFrameArtifact) else artifact
+        return frozen_bytes_to_data_uri(frozen)
+
+    def _encode_frame(self, record: KeyframeRecord) -> str:
+        if self._privacy_enabled:
+            return self._encode_sanitized_frame(record.frame_id)
+        return self._encode_image(Path(record.image_path))
+
     def _build_messages(
         self,
         batch_index: int,
@@ -687,7 +917,7 @@ class OpenAIVLMRecognizer:
                 }
             )
             image_url: dict[str, Any] = {
-                "url": self._encode_image(Path(record.image_path)),
+                "url": self._encode_frame(record),
             }
             if self.config.image_detail != "omit":
                 image_url["detail"] = self.config.image_detail
@@ -698,14 +928,14 @@ class OpenAIVLMRecognizer:
         ]
 
     async def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._privacy_enabled:
+            return await self._post_chat_privacy(payload)
         client = self._get_client()
         attempts = max(1, self.config.max_retries + 1)
         retryer = AsyncRetrying(
             stop=stop_after_attempt(attempts),
             wait=wait_exponential(multiplier=0.5, min=0.5, max=8.0),
-            retry=retry_if_exception_type(
-                (httpx.TimeoutException, httpx.TransportError, _RetryableVLMError)
-            ),
+            retry=retry_if_exception(_is_retryable_exception),
             reraise=True,
         )
         async for attempt in retryer:
@@ -731,6 +961,41 @@ class OpenAIVLMRecognizer:
                 return parsed
         raise VLMResponseError("Vision request failed without a response")  # pragma: no cover
 
+    async def _post_chat_privacy(self, payload: dict[str, Any]) -> dict[str, Any]:
+        gateway = self.privacy_gateway
+        if gateway is None:
+            raise PrivacyPolicyError(
+                "Privacy Shield is enabled but no PrivacyGateway was supplied",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+        outbound = prepare_privacy_payload(
+            gateway=gateway,
+            url=self._endpoint(),
+            model_id=self.config.model,
+            purpose=RequestPurpose.RECOGNIZE_BATCH,
+            body_bytes=canonical_json_bytes(payload),
+            content_type=_PRIVACY_JSON_CONTENT_TYPE,
+            api_key=(self.config.api_key or "").strip(),
+            job_id=self.privacy_authorization.job_id if self.privacy_authorization else "",
+        )
+        response = await dispatch_privacy_async(
+            gateway=gateway,
+            validator=self.privacy_validator,
+            payload=outbound,
+            authorization=self.privacy_authorization,
+            source_classification=self.source_classification,
+            cancel_token=self.cancel_token,
+        )
+        _privacy_response_status_error(response, label="vision")
+        try:
+            parsed = response.json()
+        except ValueError as exc:
+            raise VLMResponseError("Vision endpoint returned non-JSON body") from exc
+        if not isinstance(parsed, dict):
+            raise VLMResponseError("Vision endpoint returned a non-object JSON body")
+        return parsed
+
     async def recognize_batch(
         self,
         batch_id: str,
@@ -738,7 +1003,8 @@ class OpenAIVLMRecognizer:
         keyframes: Sequence[KeyframeRecord],
         anchor: BatchAnchorContext | None = None,
     ) -> BatchRecognitionResult:
-        self._ensure_api_key()
+        if not self._privacy_enabled:
+            self._ensure_api_key()
         timestamps = [record.timestamp_sec for record in keyframes]
         frame_ids = [record.frame_id for record in keyframes]
         if not keyframes:
@@ -818,14 +1084,28 @@ class SyncOpenAIBoundaryArbiter:
         config: RecognitionConfig,
         *,
         model: str | None = None,
-        transport: httpx.BaseTransport | None = None,
+        transport: Any = None,
         cancel_token: CancelToken | None = None,
+        privacy_gateway: PrivacyGateway | None = None,
+        privacy_authorization: AuthorizationRecord | None = None,
+        privacy_context: PrivacyContext | None = None,
+        privacy_validator: PrivacyValidator | None = None,
+        source_classification: SourceClassification = SourceClassification.UNKNOWN,
     ) -> None:
         self.config = config
         self.model = (model or config.stitch_model or config.model).strip()
         self._transport = transport
-        self._client: httpx.Client | None = None
+        self._client: Any = None
         self.cancel_token = cancel_token
+        self.privacy_gateway = privacy_gateway
+        self.privacy_authorization = privacy_authorization
+        self.privacy_context = privacy_context
+        self.privacy_validator = privacy_validator
+        self.source_classification = source_classification
+        self._privacy_enabled = bool(
+            privacy_gateway is not None
+            or (privacy_context is not None and privacy_context.enabled)
+        )
 
     def _endpoint(self) -> str:
         base = (self.config.base_url or "").strip().rstrip("/")
@@ -833,12 +1113,12 @@ class SyncOpenAIBoundaryArbiter:
             raise VLMResponseError("Recognition base_url is not configured")
         return f"{base}/chat/completions"
 
-    def _get_client(self) -> httpx.Client:
+    def _get_client(self) -> Any:
         if self._client is None:
             if not recognition_is_configured(self.config):
                 raise VLMResponseError("Recognition API key is not configured")
-            self._client = httpx.Client(
-                timeout=httpx.Timeout(self.config.request_timeout_sec),
+            self._client = create_passthrough_sync_client(
+                timeout=self.config.request_timeout_sec,
                 headers=build_auth_headers(self.config),
                 transport=self._transport,
             )
@@ -856,14 +1136,14 @@ class SyncOpenAIBoundaryArbiter:
         self.close()
 
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._privacy_enabled:
+            return self._post_privacy(payload)
         client = self._get_client()
         attempts = max(1, self.config.max_retries + 1)
         retryer = Retrying(
             stop=stop_after_attempt(attempts),
             wait=wait_exponential(multiplier=0.5, min=0.5, max=8.0),
-            retry=retry_if_exception_type(
-                (httpx.TimeoutException, httpx.TransportError, _RetryableVLMError)
-            ),
+            retry=retry_if_exception(_is_retryable_exception),
             reraise=True,
         )
         for attempt in retryer:
@@ -886,6 +1166,39 @@ class SyncOpenAIBoundaryArbiter:
                     raise VLMResponseError("Arbiter endpoint returned a non-object JSON body")
                 return parsed
         raise VLMResponseError("Arbiter request failed without a response")  # pragma: no cover
+
+    def _post_privacy(self, payload: dict[str, Any]) -> dict[str, Any]:
+        gateway = self.privacy_gateway
+        if gateway is None:
+            raise PrivacyPolicyError(
+                "Privacy Shield is enabled but no PrivacyGateway was supplied",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+        raise_if_cancelled(self.cancel_token)
+        outbound = prepare_privacy_payload(
+            gateway=gateway,
+            url=self._endpoint(),
+            model_id=self.model,
+            purpose=RequestPurpose.BOUNDARY_ARBITER,
+            body_bytes=canonical_json_bytes(payload),
+            content_type=_PRIVACY_JSON_CONTENT_TYPE,
+            api_key=(self.config.api_key or "").strip(),
+            job_id=self.privacy_authorization.job_id if self.privacy_authorization else "",
+        )
+        response = dispatch_privacy_sync(
+            gateway=gateway,
+            validator=self.privacy_validator,
+            payload=outbound,
+            authorization=self.privacy_authorization,
+            source_classification=self.source_classification,
+            cancel_token=self.cancel_token,
+        )
+        _privacy_response_status_error(response, label="arbiter")
+        parsed = response.json()
+        if not isinstance(parsed, dict):
+            raise VLMResponseError("Arbiter endpoint returned a non-object JSON body")
+        return parsed
 
     def __call__(
         self,
@@ -953,6 +1266,8 @@ class SyncOpenAIBoundaryArbiter:
                 detail = f"{detail} ({'; '.join(warnings)})"
             return merged, detail
         except JobCancelledError:
+            raise
+        except PrivacyError:
             raise
         except Exception as exc:
             redacted = _redact_secret(str(exc), self.config.api_key)
@@ -1024,16 +1339,30 @@ def check_vlm_endpoint(
     config: RecognitionConfig,
     *,
     timeout_sec: float = 10.0,
-    transport: httpx.BaseTransport | None = None,
+    transport: Any = None,
+    privacy_config: PrivacyConfig | None = None,
+    privacy_gateway: PrivacyGateway | None = None,
 ) -> VLMHealthCheck:
     """Probe the configured endpoint without ever performing real work blindly.
 
-    An unconfigured remote backend performs zero network I/O.
+    An unconfigured remote backend performs zero network I/O. Under Privacy
+    Shield the probe goes through :meth:`PrivacyGateway.probe`, which refuses
+    ``offline`` mode before any socket is opened.
     """
+    privacy_on = bool(
+        privacy_gateway is not None
+        or (privacy_config is not None and privacy_config.enabled)
+    )
     if config.provider == "sidecar":
         from video_scribe.recognition.sidecar import check_sidecar_endpoint
 
-        return check_sidecar_endpoint(config, timeout_sec=timeout_sec, transport=transport)
+        return check_sidecar_endpoint(
+            config,
+            timeout_sec=timeout_sec,
+            transport=transport,
+            privacy_config=privacy_config,
+            privacy_gateway=privacy_gateway,
+        )
 
     is_local = is_local_endpoint(config.base_url)
     if not recognition_is_configured(config):
@@ -1054,15 +1383,38 @@ def check_vlm_endpoint(
             ),
         )
 
+    if privacy_on and privacy_gateway is None:
+        return _privacy_health_block(config, timeout_error="PRIVACY_GATEWAY_REQUIRED")
+
     url = f"{config.base_url.strip().rstrip('/')}/models"
     started = time.perf_counter()
     try:
-        with httpx.Client(
-            timeout=httpx.Timeout(timeout_sec),
-            headers=build_auth_headers(config),
-            transport=transport,
-        ) as client:
-            response = client.get(url)
+        if privacy_on:
+            response = privacy_gateway.probe(  # type: ignore[union-attr]
+                url, model_id=config.model, purpose=RequestPurpose.ENDPOINT_PROBE
+            )
+        else:
+            with create_passthrough_sync_client(
+                timeout=timeout_sec,
+                headers=build_auth_headers(config),
+                transport=transport,
+            ) as client:
+                response = client.get(url)
+    except PrivacyError as exc:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return VLMHealthCheck(
+            provider=config.provider,
+            base_url=config.base_url,
+            model=config.model,
+            is_local=is_local,
+            configured=True,
+            reachable=False,
+            model_found=None,
+            available_models=[],
+            latency_ms=latency_ms,
+            error=_privacy_offline_error(exc),
+            hint="Privacy Shield blocked the probe; check approved destinations and mode.",
+        )
     except Exception as exc:
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return VLMHealthCheck(

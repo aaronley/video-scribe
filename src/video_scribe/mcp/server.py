@@ -7,8 +7,11 @@ import dataclasses
 import inspect
 import json
 import os
+import re
+import sqlite3
 import sys
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
@@ -26,8 +29,10 @@ from video_scribe.ingest.dewarp import DEWARP_MODES
 from video_scribe.ingest.images import ALL_IMAGE_EXTENSIONS, IMAGE_SORT_MODES
 from video_scribe.ingest.subtitles import redact_secrets
 from video_scribe.pipeline import PipelineError, VideoScribePipeline, _plain_job_dir_name
+from video_scribe.privacy import PrivacyGateway, PrivacyPolicyEngine
 from video_scribe.recognition.openai_vlm import check_vlm_endpoint
 from video_scribe.schemas.export import ExportFormat
+from video_scribe.schemas.privacy import AuthorizationRecord, RequestPurpose
 from video_scribe.schemas.video import MotionMode
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
@@ -43,6 +48,282 @@ _SUBTITLE_MODES = ("off", "auto")
 
 class MCPToolError(RuntimeError):
     """Raised when an MCP tool call receives invalid arguments or hits a policy violation."""
+
+
+class MCPPrivacyFilter:
+    """Redact local paths and gate privacy-job resources for MCP clients."""
+
+    _PATH_KEYS = frozenset(
+        {
+            "work_dir",
+            "output_dir",
+            "root_dir",
+            "plan_path",
+            "keyframe_paths",
+            "keyframe_path",
+            "roi_preview_path",
+            "provenance_path",
+            "report_path",
+            "manifest_path",
+            "source_path",
+            "source_inputs",
+            "rel_path",
+            "path",
+        }
+    )
+    _OPAQUE_KEYS = frozenset(
+        {"source_display", "source_name", "title", "chapter_title", "child_job_id"}
+    )
+    _ABSOLUTE_PATH_RE = re.compile(
+        r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|]+"
+        r"|\\\\[^\s\"'<>|]+"
+        r"|(?<![A-Za-z0-9_.-])/(?:Users|home|tmp|var|etc|root|opt|private|mnt)/[^\s\"'<>|]*)",
+        re.IGNORECASE,
+    )
+    _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+    def __init__(
+        self,
+        *,
+        config: AppConfig,
+        work_root: Path,
+        output_root: Path,
+        secrets: Sequence[str] = (),
+    ) -> None:
+        self._config = config
+        self._work_root = work_root
+        self._output_root = output_root
+        self._secrets = tuple(secrets)
+
+    def effective_privacy(self) -> Any:
+        """Return the org-locked effective policy (fail closed on corruption)."""
+        privacy = self._config.privacy
+        try:
+            from video_scribe.config import (
+                _fail_closed_privacy_config,
+                _load_privacy_document,
+                resolve_org_policy_path,
+                tighten_with_org_policy,
+            )
+
+            path, _explicit = resolve_org_policy_path()
+            if path is not None:
+                locked = _load_privacy_document(path)
+                privacy = tighten_with_org_policy(privacy, locked)
+        except Exception:
+            privacy = _fail_closed_privacy_config()
+        return privacy
+
+    @property
+    def enabled(self) -> bool:
+        privacy = self.effective_privacy()
+        return bool(privacy.enabled) or privacy.mode.value == "offline"
+
+    def job_is_private(self, job_id: str) -> bool:
+        if not job_id:
+            return False
+        job_dir = (self._work_root / job_id).resolve()
+        if not job_dir.is_relative_to(self._work_root.resolve()):
+            return False
+        if (job_dir / "privacy").is_dir():
+            return True
+        if not (job_dir / "state.db").is_file():
+            return False
+        try:
+            from video_scribe.state.store import JobStore
+
+            return JobStore(job_dir).load_privacy_job(job_id) is not None
+        except Exception:
+            return False
+
+    def redact_text(self, text: str) -> str:
+        cleaned = redact_secrets(text, list(self._secrets))
+        if not self.enabled:
+            return cleaned
+        cleaned = self._EMAIL_RE.sub("[email-redacted]", cleaned)
+        lines = []
+        for line in cleaned.splitlines():
+            if self._ABSOLUTE_PATH_RE.search(line.strip()):
+                lines.append("[local content redacted]")
+            else:
+                lines.append(line)
+        return "\n".join(lines)
+
+    def _scrub_value(self, value: Any, *, private: bool) -> Any:
+        if isinstance(value, str):
+            if private and self._ABSOLUTE_PATH_RE.search(value.strip()):
+                return "[local-path-redacted]"
+            text = redact_secrets(value, list(self._secrets))
+            if private:
+                text = self._EMAIL_RE.sub("[email-redacted]", text)
+            return text
+        if isinstance(value, list):
+            return [self._scrub_value(item, private=private) for item in value]
+        if isinstance(value, dict):
+            scrubbed: dict[str, Any] = {}
+            for key, item in value.items():
+                key_text = str(key)
+                if private and key_text in self._PATH_KEYS:
+                    continue
+                if private and key_text in self._OPAQUE_KEYS:
+                    scrubbed[key_text] = "privacy-protected-source"
+                    continue
+                scrubbed[key_text] = self._scrub_value(item, private=private)
+            return scrubbed
+        return value
+
+    def filter_tool_result(self, tool_name: str, result: Any) -> Any:
+        job_id = str(result.get("job_id") or "") if isinstance(result, dict) else ""
+        is_enabled = self.enabled
+        private = is_enabled or (self.job_is_private(job_id) if job_id else False)
+        if not is_enabled and not private:
+            return result
+        if not isinstance(result, dict):
+            return self._scrub_value(result, private=False)
+        if tool_name == "video_scribe_list_jobs":
+            payload = dict(result)
+            jobs = []
+            for item in payload.get("jobs") or []:
+                if not isinstance(item, dict):
+                    continue
+                item_id = str(item.get("job_id") or "")
+                jobs.append(
+                    self._scrub_value(
+                        item, private=is_enabled or self.job_is_private(item_id)
+                    )
+                )
+            payload["jobs"] = jobs
+            payload.pop("work_root", None)
+            return self._scrub_value(payload, private=False)
+        if tool_name == "video_scribe_batch_extract":
+            private = private or bool(result.get("collection_id"))
+        return self._scrub_value(result, private=private)
+
+    def _load_private_document_view(self, job_id: str) -> Any:
+        from video_scribe.state.store import JobStore
+
+        try:
+            document = JobStore(self._work_root / job_id).load_merged_document()
+        except Exception:
+            return None
+        return document.privacy_view if document is not None else None
+
+    def _authorization_allows_resource_read(self, job_dir: Path, job_id: str) -> bool:
+        db_path = job_dir / "state.db"
+        if not db_path.is_file():
+            return False
+        try:
+            connection = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+            connection.row_factory = sqlite3.Row
+            try:
+                rows = connection.execute(
+                    "SELECT payload_json, revoked_at_utc FROM privacy_authorizations "
+                    "WHERE job_id = ?",
+                    (job_id,),
+                ).fetchall()
+            finally:
+                connection.close()
+        except Exception:
+            return False
+        now = datetime.now(UTC)
+        for row in rows:
+            if row["revoked_at_utc"]:
+                continue
+            try:
+                record = AuthorizationRecord.model_validate_json(row["payload_json"])
+                expires = datetime.fromisoformat(
+                    record.expires_at_utc.replace("Z", "+00:00")
+                )
+            except Exception:
+                continue
+            if expires.tzinfo is None or expires <= now:
+                continue
+            if RequestPurpose.MCP_RESOURCE_READ in record.allowed_purposes:
+                return True
+        return False
+
+    def _resource_gate_error(self, job_id: str) -> str | None:
+        job_dir = (self._work_root / job_id).resolve()
+        if not job_dir.is_relative_to(self._work_root.resolve()):
+            return "AUTHORIZATION_MISSING: invalid job scope"
+        try:
+            from video_scribe.state.store import JobStore
+
+            record = JobStore(job_dir).load_privacy_job(job_id)
+        except Exception:
+            return "AUTHORIZATION_MISSING: privacy state unavailable"
+        if record is None:
+            return "AUTHORIZATION_MISSING: no privacy job record"
+        state = str(record.get("state") or "")
+        if state in {
+            "BLOCKED",
+            "REVIEW_REQUIRED",
+            "LOCAL_ONLY",
+            "FAILED",
+            "CANCELLED",
+        }:
+            return f"AUTHORIZATION_MISSING: privacy job state {state}"
+        engine = PrivacyPolicyEngine(self.effective_privacy())
+        if str(record.get("policy_fingerprint") or "") != engine.policy_fingerprint:
+            return "STALE_POLICY: privacy policy fingerprint mismatch"
+        if not self._authorization_allows_resource_read(job_dir, job_id):
+            return "AUTHORIZATION_MISSING: no active MCP resource authorization"
+        return None
+
+    def filter_resource(
+        self, kind: str, job_id: str | None, text: str
+    ) -> str:
+        is_enabled = self.enabled
+        private = is_enabled or bool(job_id and self.job_is_private(job_id))
+        if kind == "jobs":
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                return self.redact_text(text)
+            if isinstance(payload, dict):
+                payload.pop("work_root", None)
+                payload["jobs"] = [
+                    self._scrub_value(
+                        item,
+                        private=is_enabled
+                        or self.job_is_private(str(item.get("job_id") or "")),
+                    )
+                    for item in payload.get("jobs") or []
+                    if isinstance(item, dict)
+                ]
+                return json.dumps(
+                    self._scrub_value(payload, private=False), ensure_ascii=False, indent=2
+                )
+            return self.redact_text(text)
+        if not private:
+            return text
+        if self.effective_privacy().mode.value == "offline":
+            raise MCPToolError("OFFLINE_MODE: privacy resources are unavailable offline")
+        if not job_id:
+            raise MCPToolError("AUTHORIZATION_MISSING: job scope is required")
+        gate_error = self._resource_gate_error(job_id)
+        if gate_error is not None:
+            raise MCPToolError(gate_error)
+        if kind == "provenance":
+            raise MCPToolError("PROTECTED_MARK: provenance is local-restricted")
+        view = self._load_private_document_view(job_id)
+        if view is None or getattr(view, "view_kind", "") != "sanitized":
+            raise MCPToolError("AUTHORIZATION_MISSING: no sanitized privacy view")
+        if not bool(getattr(view, "shareable_external", False)):
+            raise MCPToolError("AUTHORIZATION_MISSING: view is not shareable externally")
+        if kind == "manifest":
+            return json.dumps(
+                {
+                    "job_id": job_id,
+                    "privacy": "protected",
+                    "summary": "Local manifest hidden for privacy job.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        if kind == "document":
+            return self.redact_text(text)
+        return self.redact_text(text)
 
 
 def _accepts_keyword(func: Callable[..., Any], name: str) -> bool:
@@ -525,6 +806,12 @@ class VideoScribeMCPServer:
         self._active_framing: _Framing | None = None
         self._pipeline_factory = pipeline_factory
         self._vlm_checker = vlm_checker
+        self._privacy_filter = MCPPrivacyFilter(
+            config=self._config,
+            work_root=self._work_root,
+            output_root=self._output_root,
+            secrets=tuple(self._known_secrets()),
+        )
         self._tools = _build_tool_definitions()
         self._tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "video_scribe_inspect": self._tool_inspect,
@@ -545,7 +832,7 @@ class VideoScribeMCPServer:
         return redact_secrets(text, self._known_secrets())
 
     def _progress_to_stderr(self, message: str) -> None:
-        safe = self._redact(str(message))
+        safe = self._privacy_filter.redact_text(self._redact(str(message)))
         sys.stderr.write(safe + "\n")
         sys.stderr.flush()
 
@@ -957,7 +1244,58 @@ class VideoScribeMCPServer:
             model=args.get("model"),
         )
         checker = self._vlm_checker if self._vlm_checker is not None else check_vlm_endpoint
-        health = checker(job_config.recognition, timeout_sec=float(raw_timeout))
+        privacy = self._privacy_filter.effective_privacy()
+        privacy_enabled = bool(privacy.enabled) or privacy.mode.value == "offline"
+        kwargs: dict[str, Any] = {}
+        gateway = None
+        if privacy_enabled:
+            engine = PrivacyPolicyEngine(privacy)
+            if engine.is_offline:
+                return {
+                    "provider": job_config.recognition.provider,
+                    "base_url": self._redact(job_config.recognition.base_url),
+                    "model": job_config.recognition.model,
+                    "configured": bool(job_config.recognition.api_key),
+                    "reachable": False,
+                    "model_found": None,
+                    "available_models": [],
+                    "latency_ms": None,
+                    "error": "OFFLINE_MODE",
+                    "hint": None,
+                    "ok": False,
+                }
+            try:
+                engine.normalize_and_check_destination(
+                    job_config.recognition.base_url,
+                    model_id=job_config.recognition.model or "default",
+                    purpose=RequestPurpose.ENDPOINT_PROBE,
+                )
+            except Exception as exc:
+                return {
+                    "provider": job_config.recognition.provider,
+                    "base_url": self._redact(job_config.recognition.base_url),
+                    "model": job_config.recognition.model,
+                    "configured": bool(job_config.recognition.api_key),
+                    "reachable": False,
+                    "model_found": None,
+                    "available_models": [],
+                    "latency_ms": None,
+                    "error": "UNAPPROVED_DESTINATION",
+                    "hint": self._redact(str(exc)),
+                    "ok": False,
+                }
+            from video_scribe.state.store import JobStore
+
+            gateway = PrivacyGateway(
+                store=JobStore(self._work_root),
+                config=privacy,
+                policy_engine=engine,
+            )
+            if _accepts_keyword(checker, "privacy_config"):
+                kwargs["privacy_config"] = privacy
+            if _accepts_keyword(checker, "privacy_gateway"):
+                kwargs["privacy_gateway"] = gateway
+        health = checker(job_config.recognition, timeout_sec=float(raw_timeout), **kwargs)
         payload = _to_json_dict(health)
         payload.pop("api_key", None)
         for text_key in ("error", "hint", "base_url"):
@@ -1076,12 +1414,21 @@ class VideoScribeMCPServer:
                 else _to_json_dict(plan)
             )
             targets = plan_dict.get("targets")
+            targets_count = len(targets) if isinstance(targets, list) else 0
+            opaque_plan: Any = plan_dict
+            if self._privacy_filter.enabled or (
+                job_id is not None and self._privacy_filter.job_is_private(job_id)
+            ):
+                opaque_plan = {
+                    "summary": "privacy-protected-revision-plan",
+                    "targets_count": targets_count,
+                }
             return {
                 "mode": "plan_only",
                 "job_id": plan_dict.get("job_id", job_id or resolved_work_dir.name),
                 "work_dir": str(plan_dict.get("work_dir", resolved_work_dir)),
-                "targets_count": len(targets) if isinstance(targets, list) else 0,
-                "plan": plan_dict,
+                "targets_count": targets_count,
+                "plan": opaque_plan,
             }
 
         export_opts = job_config.export if formats is not None else None
@@ -1409,6 +1756,7 @@ class VideoScribeMCPServer:
         if kind == "jobs":
             payload = self._list_jobs_data(self._work_root.resolve())
             text = self._redact(json.dumps(payload, ensure_ascii=False, indent=2))
+            text = self._privacy_filter.filter_resource("jobs", None, text)
             return {
                 "contents": [
                     {
@@ -1436,12 +1784,15 @@ class VideoScribeMCPServer:
         if target is None:
             raise FileNotFoundError(f"Resource not found: {uri}")
 
+        resource_text = self._privacy_filter.filter_resource(
+            kind, job_id, self._read_text_capped(target)
+        )
         return {
             "contents": [
                 {
                     "uri": str(uri),
                     "mimeType": mime_type,
-                    "text": self._read_text_capped(target),
+                    "text": resource_text,
                 }
             ]
         }
@@ -1477,7 +1828,7 @@ class VideoScribeMCPServer:
                 "progressToken": token,
                 "progress": progress,
                 "total": total,
-                "message": self._redact(message),
+                "message": self._privacy_filter.redact_text(self._redact(message)),
             },
         }
         self._write_frame(self._active_framing, payload)
@@ -1552,12 +1903,14 @@ class VideoScribeMCPServer:
             try:
                 return _jsonrpc_result(raw_id, self._read_resource(uri))
             except MCPToolError as exc:
-                return _jsonrpc_error(raw_id, -32602, self._redact(str(exc)))
+                return _jsonrpc_error(
+                    raw_id, -32602, self._privacy_filter.redact_text(str(exc))
+                )
             except FileNotFoundError as exc:
                 return _jsonrpc_error(
                     raw_id,
                     -32002,
-                    self._redact(str(exc)),
+                    self._privacy_filter.redact_text(str(exc)),
                     {"uri": uri} if isinstance(uri, str) else None,
                 )
 
@@ -1588,6 +1941,7 @@ class VideoScribeMCPServer:
                 self._emit_progress(progress_token, 0, 1, f"Starting {tool_name}")
                 with contextlib.redirect_stdout(sys.stderr):
                     result = handler(tool_args)
+                result = self._privacy_filter.filter_tool_result(tool_name, result)
                 self._emit_progress(progress_token, 1, 1, f"Completed {tool_name}")
                 return _jsonrpc_result(
                     raw_id,
@@ -1604,7 +1958,9 @@ class VideoScribeMCPServer:
             except Exception as exc:
                 if handler is not None:
                     self._emit_progress(progress_token, 1, 1, f"Failed {tool_name}")
-                safe_msg = self._redact(f"{exc.__class__.__name__}: {exc}")
+                safe_msg = self._privacy_filter.redact_text(
+                    f"{exc.__class__.__name__}: {exc}"
+                )
                 err_payload = json.dumps({"error": safe_msg}, ensure_ascii=False)
                 return _jsonrpc_result(
                     raw_id,

@@ -33,12 +33,20 @@ from video_scribe.cli_helpers import (
     console,
     stderr_console,
 )
+from video_scribe.cli_privacy import (
+    EXIT_BLOCKED,
+    EXIT_LOCAL_ONLY,
+    exit_code_for_privacy_error,
+    load_privacy_authorization_file,
+    privacy_app,
+    resolve_cli_privacy_config,
+)
 from video_scribe.config import PROVIDER_OR_PRESET_NAMES, AppConfig, load_config
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.export.review_server import ReviewSyncServer
 from video_scribe.ingest.images import IMAGE_SORT_MODES
 from video_scribe.pipeline import PipelineError, PipelineResult, VideoScribePipeline
-from video_scribe.recognition.openai_vlm import check_vlm_endpoint
+from video_scribe.recognition.openai_vlm import check_vlm_endpoint, is_local_endpoint
 from video_scribe.revision import RevisionError
 from video_scribe.schemas.document_ir import DiagramMode
 from video_scribe.schemas.export import ExportFormat
@@ -50,6 +58,7 @@ app = typer.Typer(
     no_args_is_help=True,
     help="High-fidelity structured document extraction from screen recordings.",
 )
+app.add_typer(privacy_app, name="privacy")
 
 
 def _load_config(
@@ -57,12 +66,16 @@ def _load_config(
     *,
     recognition_overrides: dict[str, object] | None = None,
     studio_config_dir: Path | None = None,
+    privacy_overrides: dict[str, object] | None = None,
+    privacy_policy_path: Path | None = None,
 ) -> AppConfig:
     try:
         return load_config(
             config_path,
             recognition_overrides=recognition_overrides,
             studio_config_dir=studio_config_dir,
+            privacy_overrides=privacy_overrides,
+            privacy_policy_path=privacy_policy_path,
         )
     except Exception as exc:
         stderr_console.print(f"[bold red]Config error:[/bold red] {exc}")
@@ -75,13 +88,35 @@ def _pipeline(
     recognition_overrides: dict[str, object] | None = None,
     work_root: Path | None = None,
     progress_to_stderr: bool = False,
+    privacy_mode: str | None = None,
+    privacy_policy: Path | None = None,
+    privacy_auth: Path | None = None,
 ) -> VideoScribePipeline:
     """Build a pipeline whose progress lines stay off stdout when JSON is requested."""
     progress_console = stderr_console if progress_to_stderr else console
+    base = _load_config(config_path, recognition_overrides=recognition_overrides)
+    privacy_overrides: dict[str, object] | None = None
+    privacy_authorization = None
+    if privacy_mode or privacy_policy or privacy_auth:
+        effective = resolve_cli_privacy_config(
+            base,
+            privacy_mode=privacy_mode,
+            privacy_policy=privacy_policy,
+            privacy_auth=privacy_auth,
+        )
+        privacy_overrides = effective.model_dump(mode="json")
+        if privacy_auth is not None:
+            privacy_authorization = load_privacy_authorization_file(Path(privacy_auth))
     return VideoScribePipeline(
-        _load_config(config_path, recognition_overrides=recognition_overrides),
+        _load_config(
+            config_path,
+            recognition_overrides=recognition_overrides,
+            privacy_overrides=privacy_overrides,
+            privacy_policy_path=privacy_policy,
+        ),
         work_root=work_root,
         progress=lambda message: progress_console.print(f"[dim]{message}[/dim]"),
+        privacy_authorization=privacy_authorization,
     )
 
 
@@ -98,6 +133,11 @@ _CLASSIFIED_ERRORS: tuple[type[BaseException], ...] = (
 
 def _fail(exc: Exception) -> None:
     """Print a classified, user-facing error and exit with code 1."""
+    from video_scribe.privacy import PrivacyError
+
+    if isinstance(exc, PrivacyError):
+        stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
+        raise typer.Exit(code=exit_code_for_privacy_error(exc))
     if isinstance(exc, JobCancelledError):
         stderr_console.print(f"[bold yellow]Cancelled:[/bold yellow] {exc}")
     elif isinstance(exc, (PipelineError, RevisionError, StateStoreError)):
@@ -193,6 +233,16 @@ def extract(
             help="Figure enhancement: auto, on, or off (default: config value)",
         ),
     ] = None,
+    privacy_mode: Annotated[
+        str | None,
+        typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
+    ] = None,
+    privacy_policy: Annotated[
+        Path | None, typer.Option("--privacy-policy", help="Privacy policy YAML")
+    ] = None,
+    privacy_auth: Annotated[
+        Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
+    ] = None,
 ) -> None:
     """Run the full pipeline: probe, scan, recognize, stitch, and export."""
     enhance_value = _parse_enhance(enhance)
@@ -218,7 +268,13 @@ def extract(
             f"[bold red]Error:[/bold red] invalid mode {mode!r}; use auto/page/scroll"
         )
         raise typer.Exit(code=2) from None
-    pipeline = _pipeline(config, recognition_overrides=recognition_overrides)
+    pipeline = _pipeline(
+        config,
+        recognition_overrides=recognition_overrides,
+        privacy_mode=privacy_mode,
+        privacy_policy=privacy_policy,
+        privacy_auth=privacy_auth,
+    )
     try:
         extract_kwargs: dict[str, object] = {
             "job_id": job_id,
@@ -350,6 +406,16 @@ def extract_images(
             help="4-point document perspective rectification: auto, on, or off",
         ),
     ] = None,
+    privacy_mode: Annotated[
+        str | None,
+        typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
+    ] = None,
+    privacy_policy: Annotated[
+        Path | None, typer.Option("--privacy-policy", help="Privacy policy YAML")
+    ] = None,
+    privacy_auth: Annotated[
+        Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
+    ] = None,
 ) -> None:
     """Reconstruct Markdown/Word documents directly from ordered document photos."""
     enhance_value = _parse_enhance(enhance)
@@ -369,7 +435,13 @@ def extract_images(
             f"[bold red]Error:[/bold red] invalid mode {mode!r}; use page/scroll/auto"
         )
         raise typer.Exit(code=2) from None
-    pipeline = _pipeline(config, recognition_overrides=recognition_overrides)
+    pipeline = _pipeline(
+        config,
+        recognition_overrides=recognition_overrides,
+        privacy_mode=privacy_mode,
+        privacy_policy=privacy_policy,
+        privacy_auth=privacy_auth,
+    )
     try:
         extract_kwargs: dict[str, object] = {
             "job_id": job_id,
@@ -502,6 +574,16 @@ def resume(
     output_dir: Annotated[
         Path | None, typer.Option("--output", "-o", help="Export output directory")
     ] = None,
+    privacy_mode: Annotated[
+        str | None,
+        typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
+    ] = None,
+    privacy_policy: Annotated[
+        Path | None, typer.Option("--privacy-policy", help="Privacy policy YAML")
+    ] = None,
+    privacy_auth: Annotated[
+        Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
+    ] = None,
 ) -> None:
     """Resume an interrupted or completed job without repeating cached VLM calls."""
     provider_value = _parse_provider(provider)
@@ -510,6 +592,9 @@ def resume(
         recognition_overrides=_recognition_overrides(
             provider=provider_value, base_url=base_url, model=model
         ),
+        privacy_mode=privacy_mode,
+        privacy_policy=privacy_policy,
+        privacy_auth=privacy_auth,
     )
     try:
         result = pipeline.resume(
@@ -555,10 +640,25 @@ def import_batches_command(
             help="Figure enhancement: auto, on, or off (default: config value)",
         ),
     ] = None,
+    privacy_mode: Annotated[
+        str | None,
+        typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
+    ] = None,
+    privacy_policy: Annotated[
+        Path | None, typer.Option("--privacy-policy", help="Privacy policy YAML")
+    ] = None,
+    privacy_auth: Annotated[
+        Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
+    ] = None,
 ) -> None:
     """Import externally recognized batches and stitch/export without a VLM."""
     enhance_value = _parse_enhance(enhance)
-    pipeline = _pipeline(config)
+    pipeline = _pipeline(
+        config,
+        privacy_mode=privacy_mode,
+        privacy_policy=privacy_policy,
+        privacy_auth=privacy_auth,
+    )
     try:
         import_kwargs: dict[str, object] = {
             "work_dir": work_dir,
@@ -956,6 +1056,16 @@ def revise_command(
             help="Figure enhancement: auto, on, or off (default: config value)",
         ),
     ] = None,
+    privacy_mode: Annotated[
+        str | None,
+        typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
+    ] = None,
+    privacy_policy: Annotated[
+        Path | None, typer.Option("--privacy-policy", help="Privacy policy YAML")
+    ] = None,
+    privacy_auth: Annotated[
+        Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
+    ] = None,
 ) -> None:
     """Plan, apply, or VLM-revise extracted blocks from an offline review."""
 
@@ -1009,6 +1119,21 @@ def revise_command(
         photo_enhance=enhance_value if vlm else None,
     )
     app_config = _load_config(config, recognition_overrides=recognition_overrides)
+    privacy_authorization = None
+    if privacy_mode or privacy_policy or privacy_auth:
+        if privacy_auth is not None:
+            privacy_authorization = load_privacy_authorization_file(Path(privacy_auth))
+        app_config = _load_config(
+            config,
+            recognition_overrides=recognition_overrides,
+            privacy_overrides=resolve_cli_privacy_config(
+                app_config,
+                privacy_mode=privacy_mode,
+                privacy_policy=privacy_policy,
+                privacy_auth=privacy_auth,
+            ).model_dump(mode="json"),
+            privacy_policy_path=privacy_policy,
+        )
     export_options = app_config.export
     try:
         if formats:
@@ -1036,6 +1161,7 @@ def revise_command(
     pipeline = VideoScribePipeline(
         app_config,
         progress=lambda message: progress_console.print(f"[dim]{message}[/dim]"),
+        privacy_authorization=privacy_authorization,
     )
 
     if plan_only:
@@ -1190,6 +1316,16 @@ def check_vlm_command(
     as_json: Annotated[
         bool, typer.Option("--json", help="Print the full health check as JSON")
     ] = False,
+    privacy_mode: Annotated[
+        str | None,
+        typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
+    ] = None,
+    privacy_policy: Annotated[
+        Path | None, typer.Option("--privacy-policy", help="Privacy policy YAML")
+    ] = None,
+    privacy_auth: Annotated[
+        Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
+    ] = None,
 ) -> None:
     """Check that the configured VLM endpoint is reachable and serves the model."""
     provider_value = _parse_provider(provider)
@@ -1199,6 +1335,37 @@ def check_vlm_command(
             provider=provider_value, base_url=base_url, model=model
         ),
     )
+    if privacy_mode or privacy_policy or privacy_auth:
+        from video_scribe.web.settings_store import diagnose_vlm_connection
+
+        effective_privacy = resolve_cli_privacy_config(
+            app_config,
+            privacy_mode=privacy_mode,
+            privacy_policy=privacy_policy,
+            privacy_auth=privacy_auth,
+        )
+        diag = diagnose_vlm_connection(
+            group="local"
+            if is_local_endpoint(app_config.recognition.base_url)
+            else "cloud",
+            preset="custom",
+            base_url=app_config.recognition.base_url,
+            model=app_config.recognition.model,
+            api_key=app_config.recognition.api_key,
+            probe="vision",
+            timeout_sec=timeout,
+            privacy_config=effective_privacy,
+        )
+        if as_json:
+            typer.echo(json.dumps(diag, ensure_ascii=False, indent=2, default=str))
+        else:
+            for key in ("ok", "code", "detail_safe", "model_detected", "latency_ms"):
+                console.print(f"[bold]{key}:[/bold] {diag.get(key)}")
+        if diag.get("ok"):
+            raise typer.Exit(code=0)
+        raise typer.Exit(
+            code=EXIT_LOCAL_ONLY if diag.get("code") == "OFFLINE_MODE" else EXIT_BLOCKED
+        )
     result = check_vlm_endpoint(app_config.recognition, timeout_sec=timeout)
     ok = result.configured and result.reachable and result.model_found is not False
     if as_json:
@@ -1409,6 +1576,16 @@ def batch_extract_command(
             help="Continue remaining sources if one item fails",
         ),
     ] = False,
+    privacy_mode: Annotated[
+        str | None,
+        typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
+    ] = None,
+    privacy_policy: Annotated[
+        Path | None, typer.Option("--privacy-policy", help="Privacy policy YAML")
+    ] = None,
+    privacy_auth: Annotated[
+        Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
+    ] = None,
 ) -> None:
     """Batch-extract a mixed directory of videos and photo folders into one unified document."""
     enhance_value = _parse_enhance(enhance)
@@ -1454,7 +1631,13 @@ def batch_extract_command(
         model=model,
         photo_enhance=enhance_value,
     )
-    pipeline = _pipeline(config, recognition_overrides=recognition_overrides)
+    pipeline = _pipeline(
+        config,
+        recognition_overrides=recognition_overrides,
+        privacy_mode=privacy_mode,
+        privacy_policy=privacy_policy,
+        privacy_auth=privacy_auth,
+    )
     export_opts = (
         pipeline.config.export.model_copy(update={"formats": parsed_formats})
         if parsed_formats is not None

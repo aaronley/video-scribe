@@ -26,6 +26,7 @@ from video_scribe.revision import (
     default_review_path,
     load_revision_history,
 )
+from video_scribe.schemas.document_ir import PrivacyViewMetadata
 from video_scribe.web.http_security import (
     ALLOWED_STATIC_DIRS,
     LoopbackHTTPServerBase,
@@ -261,6 +262,7 @@ class ReviewSyncServer(LoopbackHTTPServerBase):
         self._report_dir = self._report_path.parent.resolve()
         self._report_filename = self._report_path.name
         self._review_path = default_review_path(self._work_dir)
+        self._privacy_view = self._load_privacy_view()
         self._poll_ms = poll_ms
         self._io_lock = threading.Lock()
         self._init_server_lifecycle(
@@ -300,6 +302,21 @@ class ReviewSyncServer(LoopbackHTTPServerBase):
     def __exit__(self, *args: object) -> None:
         self.stop()
 
+    def _load_privacy_view(self) -> PrivacyViewMetadata | None:
+        path = self._work_dir / "merged_document.json"
+        if not path.is_file():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(raw, dict) or not isinstance(raw.get("privacy_view"), dict):
+            return None
+        try:
+            return PrivacyViewMetadata.model_validate(raw["privacy_view"])
+        except ValidationError:
+            return None
+
     def _read_status_payload(self) -> dict[str, Any]:
         report_mtime_ns: int | None = None
         try:
@@ -332,6 +349,21 @@ class ReviewSyncServer(LoopbackHTTPServerBase):
             "revision_count": revision_count,
             "review_exists": review_mtime_ns is not None,
             "review_mtime_ns": review_mtime_ns,
+            "privacy_view": (
+                self._privacy_view.model_dump(mode="json")
+                if self._privacy_view is not None
+                else None
+            ),
+            "shareable_external": (
+                True
+                if self._privacy_view is None
+                else self._privacy_view.shareable_external
+            ),
+            "external_writeback_allowed": (
+                True
+                if self._privacy_view is None
+                else self._privacy_view.shareable_external
+            ),
         }
 
     def _read_review_payload(self) -> dict[str, Any]:
@@ -378,6 +410,15 @@ class ReviewSyncServer(LoopbackHTTPServerBase):
             return {"exists": True, "review": parsed, "mtime_ns": mtime_ns}
 
     def _save_review_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if (
+            self._privacy_view is not None
+            and not self._privacy_view.shareable_external
+            and payload.get("shareable_external") is True
+        ):
+            return {
+                "ok": False,
+                "error": "privacy_view_forbids_external_share",
+            }
         with self._io_lock:
             mtime_ns = _atomic_write_json(self._review_path, payload)
         summary = payload.get("summary")

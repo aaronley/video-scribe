@@ -26,6 +26,7 @@ from video_scribe.schemas.document_ir import (
     BlockType,
     DocumentBlock,
     MergedDocument,
+    PrivacyViewMetadata,
     ProvenanceRef,
 )
 from video_scribe.schemas.pipeline import StitchDecision
@@ -514,6 +515,49 @@ def _resolve_child_figure_asset(
     return None
 
 
+def _opaque_path_id(prefix: str, value: str) -> str:
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"{prefix}_{digest[:16]}"
+
+
+def _merge_privacy_views(
+    entries: Sequence[CompletedSourceEntry],
+) -> PrivacyViewMetadata | None:
+    """Merge child privacy views using the strictest policy (never escalate)."""
+    views = [entry.document.privacy_view for entry in entries]
+    present = [view for view in views if view is not None]
+    if not present:
+        return None
+    fingerprints = {view.policy_fingerprint for view in present}
+    force_sanitized = len(present) != len(views) or len(fingerprints) > 1
+    has_local_full = any(view.view_kind == "local_full" for view in present)
+    view_kind = "sanitized" if len(present) != len(views) or not has_local_full else "local_full"
+    restored = any(view.restored for view in present)
+    origin_kind: Any = "local_pipeline"
+    if any(view.origin_kind == "untrusted_external_import" for view in present):
+        origin_kind = "untrusted_external_import"
+    elif any(view.origin_kind == "cloud_sanitized" for view in present):
+        origin_kind = "cloud_sanitized"
+    shareable = not force_sanitized and view_kind != "local_full" and not restored
+    shareable = shareable and all(v.shareable_external for v in present)
+    unverified = tuple(dict.fromkeys(b for v in present for b in v.unverified_block_ids))
+    fingerprint = present[0].policy_fingerprint
+    if force_sanitized:
+        joined = "|".join(sorted(fingerprints))
+        fingerprint = f"agg_{hashlib.sha256(joined.encode('utf-8')).hexdigest()}"
+    return PrivacyViewMetadata(
+        view_kind=view_kind,
+        policy_fingerprint=fingerprint,
+        restored=restored,
+        shareable_external=shareable,
+        mapping_scope=next(
+            (view.mapping_scope for view in present if view.mapping_scope), None
+        ),
+        origin_kind=origin_kind,
+        unverified_block_ids=unverified,
+    )
+
+
 def merge_collection_documents(
     *,
     collection_id: str,
@@ -541,6 +585,13 @@ def merge_collection_documents(
     provenance_records: list[dict[str, Any]] = []
     warnings: list[str] = []
 
+    merged_view = _merge_privacy_views(entries)
+    sanitized_merge = merged_view is not None and merged_view.view_kind == "sanitized"
+    root_source_id = _opaque_path_id("col", str(root_dir)) if sanitized_merge else str(root_dir)
+
+    def _source_path_id(value: Path) -> str:
+        return _opaque_path_id("src", str(value)) if sanitized_merge else str(value)
+
     cumulative_ts = 0.0
     global_seq = 0
     cumulative_footnotes = 0
@@ -561,7 +612,7 @@ def merge_collection_documents(
             "source_index": -1,
             "item_id": "__collection_title__",
             "source_kind": "collection",
-            "source_path": str(root_dir),
+            "source_path": root_source_id,
             "chapter_title": title,
             "child_job_id": collection_id,
             "local_block_id": "",
@@ -661,7 +712,7 @@ def merge_collection_documents(
                     "source_index": source_idx,
                     "item_id": entry.item.item_id,
                     "source_kind": entry.item.kind,
-                    "source_path": str(entry.item.source_path),
+                    "source_path": _source_path_id(entry.item.source_path),
                     "chapter_title": entry.item.chapter_title,
                     "child_job_id": entry.child_job_id,
                     "local_block_id": "__chapter_divider__",
@@ -758,7 +809,7 @@ def merge_collection_documents(
                     "source_index": source_idx,
                     "item_id": entry.item.item_id,
                     "source_kind": entry.item.kind,
-                    "source_path": str(entry.item.source_path),
+                    "source_path": _source_path_id(entry.item.source_path),
                     "chapter_title": entry.item.chapter_title,
                     "child_job_id": entry.child_job_id,
                     "local_block_id": orig_block.block_id,
@@ -799,7 +850,7 @@ def merge_collection_documents(
     merged_doc = MergedDocument(
         job_id=collection_id,
         title=title,
-        source_video=str(root_dir),
+        source_video=_source_path_id(root_dir),
         detected_mode=detected_mode,
         blocks=merged_blocks,
         total_keyframes=len(merged_keyframes),
@@ -808,13 +859,14 @@ def merge_collection_documents(
         healed_boundaries=sum(e.document.healed_boundaries for e in entries),
         llm_arbitrated_boundaries=sum(e.document.llm_arbitrated_boundaries for e in entries),
         warnings=warnings,
+        privacy_view=merged_view,
     )
 
     collection_provenance = {
         "schema_version": COLLECTION_PROVENANCE_SCHEMA,
         "collection_id": collection_id,
         "title": title,
-        "root_dir": str(root_dir),
+        "root_dir": root_source_id,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "sources": [
             {
@@ -824,7 +876,7 @@ def merge_collection_documents(
                 "child_job_id": e.child_job_id,
                 "kind": e.item.kind,
                 "rel_path": e.item.rel_path,
-                "source_path": str(e.item.source_path),
+                "source_path": _source_path_id(e.item.source_path),
                 "chapter_title": e.item.chapter_title,
                 "keyframe_count": len(e.keyframes),
                 "block_count": len(e.document.blocks),

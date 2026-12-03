@@ -699,6 +699,9 @@ def _render_print_html_internal(
         f'<html lang="{lang_attr}">\n'
         "<head>\n"
         '<meta charset="utf-8" />\n'
+        '<meta http-equiv="Content-Security-Policy" content="default-src '
+        "'none'; img-src 'self' data:; style-src 'unsafe-inline'; "
+        'font-src \'self\' data:;" />\n'
         f"<title>{html.escape(doc_title, quote=True)}</title>\n"
         f"<style>{_PRINT_CSS}</style>\n"
         "</head>\n"
@@ -843,6 +846,7 @@ def export_pdf(
                 f"--user-data-dir={profile_dir}",
                 f"--print-to-pdf={tmp_pdf}",
                 "--no-pdf-header-footer",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
             ]
             if disable_sandbox:
                 cmd.extend(["--no-sandbox", "--disable-dev-shm-usage"])
