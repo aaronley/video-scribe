@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import urlsplit
 
 from video_scribe.config import PrivacyConfig
@@ -336,4 +337,121 @@ def _canonical_url(scheme: str, host: str, port: int, path: str) -> str:
     return f"{scheme}://{authority}{path or '/'}"
 
 
-__all__ = ["PrivacyPolicyEngine"]
+def _load_active_org_policy() -> PrivacyConfig | None:
+    from video_scribe.config import (
+        _fail_closed_privacy_config,
+        _load_privacy_document,
+        resolve_org_policy_path,
+    )
+
+    org_path, explicit = resolve_org_policy_path()
+    if org_path is None:
+        return None
+    try:
+        return _load_privacy_document(org_path)
+    except Exception:
+        return _fail_closed_privacy_config() if explicit else None
+
+
+def resolve_effective_job_privacy_config(
+    store: Any,
+    job_id: str,
+    configured: PrivacyConfig,
+) -> PrivacyConfig:
+    """Hydrate persisted job privacy state so privacy jobs can never silently downgrade."""
+    from video_scribe.config import tighten_with_org_policy
+
+    persisted = store.load_privacy_job(job_id) if hasattr(store, "load_privacy_job") else None
+    merged_doc = None
+    if hasattr(store, "load_merged_document"):
+        try:
+            merged_doc = store.load_merged_document()
+        except Exception:
+            merged_doc = None
+    has_privacy_dir = bool(getattr(store, "work_dir", None)) and (
+        store.work_dir / "privacy"
+    ).is_dir()
+    has_persisted_privacy = (
+        persisted is not None
+        or (merged_doc is not None and merged_doc.privacy_view is not None)
+        or has_privacy_dir
+    )
+    locked = _load_active_org_policy()
+
+    if not has_persisted_privacy:
+        if locked is not None:
+            return tighten_with_org_policy(configured, locked)
+        return configured
+
+    stored_cfg: PrivacyConfig | None = None
+    if isinstance(persisted, Mapping):
+        snapshot = persisted.get("policy_snapshot")
+        if isinstance(snapshot, Mapping) and snapshot:
+            try:
+                stored_cfg = PrivacyConfig.model_validate(dict(snapshot)).model_copy(
+                    update={"enabled": True}
+                )
+            except Exception:
+                stored_cfg = None
+        if stored_cfg is None:
+            stored_cfg = PrivacyConfig.strict_default()
+            raw_mode = persisted.get("privacy_mode")
+            if isinstance(raw_mode, str):
+                try:
+                    stored_cfg = stored_cfg.model_copy(update={"mode": PrivacyMode(raw_mode)})
+                except ValueError:
+                    pass
+    if stored_cfg is None:
+        stored_cfg = PrivacyConfig.strict_default()
+
+    effective = (
+        tighten_with_org_policy(configured, stored_cfg)
+        if configured.enabled
+        else stored_cfg
+    )
+    if locked is not None:
+        effective = tighten_with_org_policy(effective, locked)
+    return effective
+
+
+def load_active_job_authorization(
+    store: Any,
+    job_id: str,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> AuthorizationRecord | None:
+    """Return the latest non-revoked, unexpired persisted authorization for ``job_id``."""
+    now = (clock or (lambda: datetime.now(UTC)))()
+    if not hasattr(store, "session"):
+        return None
+    try:
+        with store.session() as connection:
+            rows = connection.execute(
+                "SELECT payload_json, revoked_at_utc FROM privacy_authorizations "
+                "WHERE job_id = ? ORDER BY issued_at_utc DESC, authorization_id DESC",
+                (job_id,),
+            ).fetchall()
+    except Exception:
+        return None
+    for row in rows:
+        if row["revoked_at_utc"]:
+            continue
+        try:
+            record = AuthorizationRecord.model_validate_json(str(row["payload_json"]))
+        except Exception:
+            continue
+        if record.revoked_at_utc:
+            continue
+        expires = _parse_utc(record.expires_at_utc)
+        issued = _parse_utc(record.issued_at_utc)
+        if expires is None or expires <= now or (issued is not None and issued > now):
+            continue
+        return record
+    return None
+
+
+__all__ = [
+    "PrivacyPolicyEngine",
+    "load_active_job_authorization",
+    "resolve_effective_job_privacy_config",
+]

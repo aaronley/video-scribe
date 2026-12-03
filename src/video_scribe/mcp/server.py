@@ -892,6 +892,26 @@ class VideoScribeMCPServer:
             raise MCPToolError(f"Job work directory escapes work_root: {job_id!r}")
         return candidate
 
+    def _hydrate_job_privacy(
+        self, job_dir: Path, job_id: str, job_config: AppConfig
+    ) -> AppConfig:
+        from types import SimpleNamespace
+
+        from video_scribe.privacy.policy import resolve_effective_job_privacy_config
+        from video_scribe.state.store import JobStore
+
+        store_or_stub: Any = (
+            JobStore(job_dir)
+            if (job_dir / "state.db").is_file()
+            else SimpleNamespace(work_dir=job_dir)
+        )
+        hydrated = resolve_effective_job_privacy_config(
+            store_or_stub, job_id, job_config.privacy
+        )
+        if hydrated != job_config.privacy:
+            return job_config.model_copy(update={"privacy": hydrated})
+        return job_config
+
     def _build_job_config(
         self,
         *,
@@ -1090,6 +1110,10 @@ class VideoScribeMCPServer:
             enhance=enhance,
             formats=formats,
         )
+        if job_id is not None:
+            existing_dir = self._work_root / job_id
+            if existing_dir.is_dir():
+                job_config = self._hydrate_job_privacy(existing_dir, job_id, job_config)
         pipeline = self._instantiate_pipeline(job_config)
 
         if resolved_kind == "video":
@@ -1179,6 +1203,10 @@ class VideoScribeMCPServer:
             enhance=enhance,
             formats=formats,
         )
+        if job_id is not None:
+            existing_dir = self._work_root / job_id
+            if existing_dir.is_dir():
+                job_config = self._hydrate_job_privacy(existing_dir, job_id, job_config)
         pipeline = self._instantiate_pipeline(job_config)
         export_opts = job_config.export if formats is not None else None
 
@@ -1400,6 +1428,11 @@ class VideoScribeMCPServer:
             model=args.get("model"),
             formats=formats,
         )
+        job_config = self._hydrate_job_privacy(
+            resolved_work_dir,
+            inferred_id or resolved_work_dir.name,
+            job_config,
+        )
         pipeline = self._instantiate_pipeline(job_config)
 
         if mode == "plan_only":
@@ -1416,8 +1449,11 @@ class VideoScribeMCPServer:
             targets = plan_dict.get("targets")
             targets_count = len(targets) if isinstance(targets, list) else 0
             opaque_plan: Any = plan_dict
-            if self._privacy_filter.enabled or (
-                job_id is not None and self._privacy_filter.job_is_private(job_id)
+            effective_job_id = inferred_id or resolved_work_dir.name
+            if (
+                self._privacy_filter.enabled
+                or job_config.privacy.enabled
+                or self._privacy_filter.job_is_private(effective_job_id)
             ):
                 opaque_plan = {
                     "summary": "privacy-protected-revision-plan",

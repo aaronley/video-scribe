@@ -389,17 +389,30 @@ def get_job_privacy_payload(work_root: Path | str, job_id: str) -> dict[str, Any
 def _coerce_manual_boxes(
     manual_boxes: Sequence[ManualRedactionBox | Mapping[str, Any]] | None,
 ) -> tuple[ManualRedactionBox, ...]:
+    from video_scribe.schemas.document_ir import NormBBox
+
     boxes: list[ManualRedactionBox] = []
     for item in manual_boxes or ():
         if isinstance(item, ManualRedactionBox):
             boxes.append(item)
         else:
             raw_bbox = item.get("bbox_norm") or item.get("bbox")
+            if raw_bbox is None and all(k in item for k in ("x1", "y1", "x2", "y2")):
+                raw_bbox = {k: item[k] for k in ("x1", "y1", "x2", "y2")}
             if raw_bbox is None:
                 raise ValueError("manual redaction box requires bbox_norm")
+            if isinstance(raw_bbox, NormBBox):
+                bbox = raw_bbox
+            elif isinstance(raw_bbox, Mapping):
+                bbox = NormBBox.model_validate(dict(raw_bbox))
+            else:
+                coords = [float(v) for v in raw_bbox]
+                if len(coords) != 4:
+                    raise ValueError("bbox_norm sequence must have 4 coordinates")
+                bbox = NormBBox(x1=coords[0], y1=coords[1], x2=coords[2], y2=coords[3])
             boxes.append(
                 ManualRedactionBox(
-                    bbox_norm=tuple(float(v) for v in raw_bbox),  # type: ignore[arg-type]
+                    bbox_norm=bbox,
                     category=MarkCategory(str(item.get("category") or MarkCategory.VIS_TEXT)),
                     frame_id=str(item["frame_id"]) if item.get("frame_id") else None,
                     label=str(item.get("label") or ""),
@@ -419,7 +432,16 @@ def prepare_job_privacy(
 ) -> dict[str, Any]:
     """Build local Z1 candidates for a job.  This function performs zero egress."""
     work_dir, store = _open_store(work_root, job_id)
-    policy = resolve_effective_privacy_config(privacy_config, require_enabled=True)
+    from video_scribe.privacy.policy import resolve_effective_job_privacy_config
+
+    base_policy = (
+        resolve_effective_privacy_config(privacy_config, require_enabled=True)
+        if privacy_config is not None
+        else PrivacyConfig()
+    )
+    policy = resolve_effective_job_privacy_config(store, job_id, base_policy)
+    if not policy.enabled:
+        policy = resolve_effective_privacy_config(None, require_enabled=True)
     if policy_overrides:
         policy = merge_privacy_configs(
             [policy, PrivacyConfig.model_validate(dict(policy_overrides))]
@@ -442,6 +464,9 @@ def prepare_job_privacy(
         if not image_path.is_absolute():
             image_path = (work_dir / image_path).resolve()
         frame_id = str(getattr(record, "frame_id", "") or f"frame-{index:04d}")
+        frame_boxes = tuple(
+            box for box in boxes if box.frame_id is None or box.frame_id == frame_id
+        )
         frames.append(
             FramePrepareInput(
                 image_path=image_path,
@@ -452,12 +477,12 @@ def prepare_job_privacy(
                     page_index=index,
                     timestamp_ms=getattr(record, "timestamp_ms", None),
                 ),
-                manual_boxes=boxes,
+                manual_boxes=frame_boxes,
             )
         )
     policy_engine = PrivacyPolicyEngine(policy)
     engine = PrivacyEngine(policy_engine=policy_engine)
-    z1_dir = work_dir / "privacy" / "z1"
+    z1_dir = work_dir / "privacy" / "candidates"
     z1_dir.mkdir(parents=True, exist_ok=True)
     destinations = list(policy.approved_destinations)
     destination_id = destinations[0].destination_id if destinations else ""
@@ -485,14 +510,16 @@ def prepare_job_privacy(
     )
     if outcome.findings:
         store.save_privacy_findings(job_id, outcome.findings)
-    for artifact in outcome.artifacts:
-        try:
-            rel_path = artifact.output_path.resolve().relative_to(work_dir).as_posix()
-        except ValueError:
-            rel_path = os.path.relpath(artifact.output_path, work_dir).replace(os.sep, "/")
-        store.save_privacy_artifact_ref(
-            artifact.artifact_ref, job_id=job_id, zone="Z1", rel_path=rel_path
-        )
+    with store.session():
+        store.delete_privacy_artifact_refs(job_id, zone="Z1")
+        for artifact in outcome.artifacts:
+            try:
+                rel_path = artifact.output_path.resolve().relative_to(work_dir).as_posix()
+            except ValueError:
+                rel_path = os.path.relpath(artifact.output_path, work_dir).replace(os.sep, "/")
+            store.save_privacy_artifact_ref(
+                artifact.artifact_ref, job_id=job_id, zone="Z1", rel_path=rel_path
+            )
     if outcome.validation is not None:
         store.save_privacy_validation(outcome.validation, job_id=job_id)
     payload = get_job_privacy_payload(work_root, job_id)
@@ -566,7 +593,14 @@ def approve_job_privacy(
     record = store.load_privacy_job(job_id)
     if record is None:
         raise ValueError("privacy job has not been prepared locally")
-    policy = resolve_effective_privacy_config(privacy_config, require_enabled=True)
+    from video_scribe.privacy.policy import resolve_effective_job_privacy_config
+
+    base_policy = (
+        resolve_effective_privacy_config(privacy_config, require_enabled=True)
+        if privacy_config is not None
+        else PrivacyConfig()
+    )
+    policy = resolve_effective_job_privacy_config(store, job_id, base_policy)
     if policy.org_policy_locked_failure:
         raise ValueError("organization privacy policy is locked or unreadable")
     role = str(grantor_role or "").strip().lower()
@@ -765,6 +799,35 @@ def get_job_privacy_report_payload(
         "limitation_statement": PRIVACY_LIMITATION_STATEMENT,
         "unknown_risk_statement": PRIVACY_UNKNOWN_RISK_STATEMENT,
     }
+
+
+def hydrate_job_config_privacy(
+    work_root: Path | str, job_id: str | None, job_config: Any
+) -> Any:
+    """Hydrate persisted job privacy state so Web Studio cannot silently downgrade a privacy job."""
+    if not job_id:
+        return job_config
+    job_dir = Path(work_root) / job_id
+    if not job_dir.is_dir():
+        return job_config
+    from types import SimpleNamespace
+
+    from video_scribe.privacy.policy import resolve_effective_job_privacy_config
+
+    try:
+        store_or_stub: Any = (
+            JobStore(job_dir)
+            if (job_dir / "state.db").is_file()
+            else SimpleNamespace(work_dir=job_dir)
+        )
+        hydrated = resolve_effective_job_privacy_config(
+            store_or_stub, job_id, job_config.privacy
+        )
+    except Exception:
+        return job_config
+    if hydrated != job_config.privacy:
+        return job_config.model_copy(update={"privacy": hydrated})
+    return job_config
 
 
 def sanitize_job_source_name_if_private(work_dir: Path | str, source_name: str) -> str:

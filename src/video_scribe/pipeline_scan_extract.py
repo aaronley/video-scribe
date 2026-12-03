@@ -37,6 +37,7 @@ from video_scribe.pipeline_common import (
     _plain_job_dir_name,
     _prepare_privacy_stage,
     _PrivacyRuntime,
+    _record_scan_privacy_if_enabled,
     _roi_equal,
     _write_json_atomic,
     make_job_id,
@@ -360,6 +361,7 @@ def write_scan_batches_plan(
         }
         plan_path = store.work_dir / "batches_plan.json"
         _write_json_atomic(plan_path, payload)
+        _record_scan_privacy_if_enabled(host, store, manifest)
         raise_if_cancelled(cancel_token)
         refreshed = store.update_manifest(
             current_stage=StageName.EXTRACT_FRAMES,
@@ -377,11 +379,8 @@ def write_scan_batches_plan(
 
     host._progress(f"{progress_prefix} -> {len(planned)} batches ({plan_path})")
     return ScanResult(
-        job_id=manifest.job_id,
-        work_dir=store.work_dir,
-        manifest=manifest,
-        keyframes=keyframes,
-        plan_path=plan_path,
+        job_id=manifest.job_id, work_dir=store.work_dir,
+        manifest=manifest, keyframes=keyframes, plan_path=plan_path,
     )
 
 def effective_keyframes_for_roi(

@@ -497,6 +497,107 @@ def _privacy_frame_inputs(
     ]
 
 
+def _record_scan_privacy_if_enabled(
+    host: PipelineHost,
+    store: JobStore,
+    manifest: JobManifest,
+) -> None:
+    """Persist privacy_jobs marker during scan so resume/confirm-extract cannot downgrade."""
+    from video_scribe.privacy.policy import (
+        PrivacyPolicyEngine,
+        resolve_effective_job_privacy_config,
+    )
+    from video_scribe.schemas.privacy import SourceClassification
+
+    privacy_config = resolve_effective_job_privacy_config(
+        store, manifest.job_id, host.config.privacy
+    )
+    if not privacy_config.enabled:
+        return
+    policy = PrivacyPolicyEngine(privacy_config)
+    existing = store.load_privacy_job(manifest.job_id)
+    state = str(existing["state"]) if existing and existing.get("state") else "NEW"
+    classification = (
+        str(existing["source_classification"])
+        if existing and existing.get("source_classification")
+        else SourceClassification.UNKNOWN.value
+    )
+    store.upsert_privacy_job(
+        job_id=manifest.job_id,
+        privacy_mode=privacy_config.mode,
+        state=state,
+        source_classification=classification,
+        policy_fingerprint=policy.policy_fingerprint,
+        policy_snapshot=privacy_config.model_dump(mode="json"),
+    )
+
+
+def _prepare_missing_z1_artifacts(
+    *,
+    store: JobStore,
+    manifest: JobManifest,
+    missing_keyframes: Sequence[KeyframeRecord],
+    policy: Any,
+    privacy_config: Any,
+    source_classification: Any,
+    authorization: Any,
+    destination_id: str,
+    model_id: str,
+    base_url: str,
+    fingerprint: str,
+    cancel_token: CancelToken | None,
+) -> dict[str, PreparedFrameArtifact]:
+    from video_scribe.privacy.engine import PrivacyEngine
+    from video_scribe.privacy.models import PrivacyError
+    from video_scribe.privacy.validator import PrivacyValidator
+    from video_scribe.schemas.privacy import RequestPurpose
+
+    engine = PrivacyEngine(
+        policy_engine=policy,
+        validator=PrivacyValidator(policy, config=privacy_config),
+    )
+    frames = _privacy_frame_inputs(manifest, missing_keyframes)
+    try:
+        outcome = engine.prepare_job(
+            job_id=manifest.job_id,
+            frames=frames,
+            z1_dir=store.work_dir / "privacy" / "candidates",
+            source_classification=source_classification,
+            authorization=authorization,
+            purpose=RequestPurpose.RECOGNIZE_BATCH,
+            destination_id=destination_id,
+            model_id=model_id,
+            normalized_url=base_url or None,
+            cancel_token=cancel_token,
+        )
+    except PrivacyError as exc:
+        _raise_privacy_block(
+            store, manifest.job_id, fingerprint,
+            exc.decision or PrivacyDecision.BLOCK, exc.reason_codes,
+        )
+    if outcome.decision != PrivacyDecision.ALLOW:
+        _raise_privacy_block(
+            store, manifest.job_id, fingerprint,
+            outcome.decision, outcome.reason_codes,
+        )
+    built: dict[str, PreparedFrameArtifact] = {}
+    for artifact in outcome.artifacts:
+        if not artifact.artifact_ref.frame_id:
+            continue
+        built[artifact.artifact_ref.frame_id] = artifact
+        try:
+            rel_path = artifact.output_path.relative_to(store.work_dir).as_posix()
+        except ValueError:
+            rel_path = artifact.output_path.name
+        store.save_privacy_artifact_ref(
+            artifact.artifact_ref,
+            job_id=manifest.job_id,
+            zone="Z1",
+            rel_path=rel_path,
+        )
+    return built
+
+
 def _prepare_privacy_stage(
     host: PipelineHost,
     store: JobStore,
@@ -505,13 +606,20 @@ def _prepare_privacy_stage(
     *,
     cancel_token: CancelToken | None = None,
 ) -> _PrivacyRuntime | None:
-    from video_scribe.privacy.engine import PrivacyEngine
+    from video_scribe.privacy.engine import load_verified_z1_artifacts
     from video_scribe.privacy.gateway import PrivacyGateway
     from video_scribe.privacy.models import PrivacyError
-    from video_scribe.privacy.policy import PrivacyPolicyEngine
+    from video_scribe.privacy.policy import (
+        PrivacyPolicyEngine,
+        load_active_job_authorization,
+        resolve_effective_job_privacy_config,
+    )
     from video_scribe.privacy.validator import PrivacyValidator
     from video_scribe.schemas.privacy import RequestPurpose, SourceClassification
-    privacy_config = host.config.privacy
+
+    privacy_config = resolve_effective_job_privacy_config(
+        store, manifest.job_id, host.config.privacy
+    )
     if not privacy_config.enabled:
         return None
     policy = PrivacyPolicyEngine(privacy_config)
@@ -521,7 +629,9 @@ def _prepare_privacy_stage(
         config=privacy_config,
         cancel_token=cancel_token,
     )
-    authorization = getattr(host, "privacy_authorization", None)
+    authorization = getattr(host, "privacy_authorization", None) or (
+        load_active_job_authorization(store, manifest.job_id)
+    )
     source_classification = (
         authorization.source_classification if authorization else SourceClassification.UNKNOWN
     )
@@ -530,9 +640,10 @@ def _prepare_privacy_stage(
     store.upsert_privacy_job(
         job_id=manifest.job_id,
         privacy_mode=privacy_config.mode,
-        state="evaluated",
+        state="CLASSIFIED",
         source_classification=source_classification,
         policy_fingerprint=fingerprint,
+        policy_snapshot=privacy_config.model_dump(mode="json"),
     )
     try:
         evaluation = policy.evaluate_findings(
@@ -559,50 +670,29 @@ def _prepare_privacy_stage(
         effective.model,
         RequestPurpose.RECOGNIZE_BATCH,
     )
-    engine = PrivacyEngine(
-        policy_engine=policy,
-        validator=PrivacyValidator(policy, config=privacy_config),
+    reused = load_verified_z1_artifacts(
+        store, manifest.job_id, policy_fingerprint=fingerprint
     )
-    frames = _privacy_frame_inputs(manifest, keyframes)
-    try:
-        outcome = engine.prepare_job(
-            job_id=manifest.job_id,
-            frames=frames,
-            z1_dir=store.work_dir / "privacy" / "candidates",
-            source_classification=source_classification,
-            authorization=authorization,
-            purpose=RequestPurpose.RECOGNIZE_BATCH,
-            destination_id=destination_id,
-            model_id=effective.model,
-            normalized_url=effective.base_url or None,
-            cancel_token=cancel_token,
-        )
-    except PrivacyError as exc:
-        _raise_privacy_block(
-            store, manifest.job_id, fingerprint,
-            exc.decision or PrivacyDecision.BLOCK, exc.reason_codes,
-        )
-    if outcome.decision != PrivacyDecision.ALLOW:
-        _raise_privacy_block(
-            store, manifest.job_id, fingerprint,
-            outcome.decision, outcome.reason_codes,
-        )
-
-    artifacts = {
-        artifact.artifact_ref.frame_id: artifact
-        for artifact in outcome.artifacts
-        if artifact.artifact_ref.frame_id
+    missing_keyframes = [kf for kf in keyframes if kf.frame_id not in reused]
+    artifacts: dict[str, PreparedFrameArtifact] = {
+        kf.frame_id: reused[kf.frame_id] for kf in keyframes if kf.frame_id in reused
     }
-    for artifact in artifacts.values():
-        try:
-            rel_path = artifact.output_path.relative_to(store.work_dir).as_posix()
-        except ValueError:
-            rel_path = artifact.output_path.name
-        store.save_privacy_artifact_ref(
-            artifact.artifact_ref,
-            job_id=manifest.job_id,
-            zone="Z1",
-            rel_path=rel_path,
+    if missing_keyframes:
+        artifacts.update(
+            _prepare_missing_z1_artifacts(
+                store=store,
+                manifest=manifest,
+                missing_keyframes=missing_keyframes,
+                policy=policy,
+                privacy_config=privacy_config,
+                source_classification=source_classification,
+                authorization=authorization,
+                destination_id=destination_id,
+                model_id=effective.model,
+                base_url=effective.base_url,
+                fingerprint=fingerprint,
+                cancel_token=cancel_token,
+            )
         )
     store.upsert_privacy_job(
         job_id=manifest.job_id,
@@ -610,6 +700,7 @@ def _prepare_privacy_stage(
         state="CANDIDATE_READY",
         source_classification=source_classification,
         policy_fingerprint=fingerprint,
+        policy_snapshot=privacy_config.model_dump(mode="json"),
     )
     store.append_privacy_audit_event(
         job_id=manifest.job_id,

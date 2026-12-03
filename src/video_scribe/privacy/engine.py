@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -887,3 +888,65 @@ class PrivacyEngine:
             sanitized_texts=sanitized_texts,
             validation=validation,
         )
+
+
+def load_verified_z1_artifacts(
+    store: Any,
+    job_id: str,
+    *,
+    policy_fingerprint: str,
+) -> dict[str, PreparedFrameArtifact]:
+    """Load persisted Z1 artifacts whose policy fingerprint, digest, and metadata verify."""
+    from video_scribe.privacy.metadata import verify_image_metadata_clean
+    from video_scribe.schemas.privacy import SanitizedArtifactRef
+
+    if not hasattr(store, "list_privacy_artifact_refs"):
+        return {}
+    work_root = Path(store.work_dir).resolve()
+    verified: dict[str, PreparedFrameArtifact] = {}
+    for row in store.list_privacy_artifact_refs(job_id):
+        if str(row.get("zone") or "") != "Z1":
+            continue
+        frame_id = str(row.get("frame_id") or "")
+        if not frame_id or str(row.get("policy_fingerprint") or "") != policy_fingerprint:
+            continue
+        rel_path = str(row.get("rel_path") or "").strip()
+        if not rel_path:
+            continue
+        try:
+            candidate = (work_root / rel_path).resolve()
+            candidate.relative_to(work_root)
+        except (OSError, ValueError):
+            continue
+        if not candidate.is_file():
+            continue
+        try:
+            frozen_bytes = candidate.read_bytes()
+        except OSError:
+            continue
+        expected_sha = str(row.get("sha256") or "")
+        if hashlib.sha256(frozen_bytes).hexdigest() != expected_sha:
+            continue
+        if len(frozen_bytes) != int(row.get("size_bytes") or -1):
+            continue
+        if verify_image_metadata_clean(frozen_bytes):
+            continue
+        try:
+            ref = SanitizedArtifactRef(
+                artifact_id=str(row["artifact_id"]),
+                source_id=str(row["source_id"]),
+                frame_id=frame_id,
+                content_type=str(row["content_type"]),
+                sha256=expected_sha,
+                size_bytes=len(frozen_bytes),
+                policy_fingerprint=policy_fingerprint,
+                transform_id=row.get("transform_id"),
+            )
+        except Exception:
+            continue
+        verified[frame_id] = PreparedFrameArtifact(
+            artifact_ref=ref,
+            output_path=candidate,
+            frozen_bytes=frozen_bytes,
+        )
+    return verified

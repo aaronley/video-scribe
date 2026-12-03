@@ -272,6 +272,11 @@ def _prepare_revision_frames(
     destination_id: str,
 ) -> dict[str, bytes]:
     """Sanitize only the candidate keyframes needed for block revision."""
+    from video_scribe.privacy.engine import load_verified_z1_artifacts
+
+    reused = load_verified_z1_artifacts(
+        store, manifest.job_id, policy_fingerprint=policy.policy_fingerprint
+    )
     engine = PrivacyEngine(
         policy_engine=policy,
         validator=PrivacyValidator(policy, config=privacy_config),
@@ -282,9 +287,12 @@ def _prepare_revision_frames(
         for frame_id in target.frame_ids[:4]:
             if frame_id in frozen or frame_id not in by_id:
                 continue
+            if frame_id in reused:
+                frozen[frame_id] = reused[frame_id].frozen_bytes
+                continue
             artifact = engine.prepare_frame(
                 Path(by_id[frame_id].image_path),
-                z1_dir=store.work_dir / "z1",
+                z1_dir=store.work_dir / "privacy" / "candidates",
                 source=SourceRef(
                     job_id=manifest.job_id,
                     source_id=manifest.video_meta.sha256_head or manifest.job_id,
@@ -431,12 +439,20 @@ def _prepare_revision_privacy(
     dict[str, bytes],
     SourceClassification,
 ]:
-    config = privacy_config if privacy_config is not None else host.config.privacy
+    from video_scribe.privacy.policy import (
+        load_active_job_authorization,
+        resolve_effective_job_privacy_config,
+    )
+
+    base_config = privacy_config if privacy_config is not None else host.config.privacy
+    config = resolve_effective_job_privacy_config(store, manifest.job_id, base_config)
     authorization = (
         privacy_authorization
         if privacy_authorization is not None
         else getattr(host, "privacy_authorization", None)
     )
+    if config.enabled and authorization is None:
+        authorization = load_active_job_authorization(store, manifest.job_id)
     if not (privacy_gateway is not None or (config is not None and config.enabled)):
         return config, privacy_gateway, authorization, "", {}, SourceClassification.UNKNOWN
     assert config is not None

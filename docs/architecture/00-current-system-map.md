@@ -1,6 +1,6 @@
 # 00 · Current System Map（Video-Scribe 当前架构全景与新会话首读导航）
 
-> **当前基线**：`v0.4.1`（Phase 14 Stage 1/M1/M2/M3 + Phase 14.5 CI 双根因根治与 P2 清尾全部完成）  
+> **当前基线**：`v0.4.2`（Phase 14/14.5 完成；**Phase 15 — Privacy Shield · Milestone P0 & P1 已关闭签收 `CLOSED / ACCEPTED`**，P2 已获授权）  
 > **受众**：新接入的开发者与全新 AI Agent 会话（开始任何任务前，先读本页 + `AGENTS.md`，再按需精读对应历史 Phase 契约）  
 > **审计与重构基线**：[docs/governance/03-maintainability-audit-v0.4.0.md](../governance/03-maintainability-audit-v0.4.0.md)
 
@@ -34,7 +34,8 @@
 | **契约与 Schema（SSOT）** | `src/video_scribe/schemas/` | `document_ir.py`（`MergedDocument`/`DocumentBlock`/`ProvenanceRef`）、`video.py`、`pipeline.py`、`export.py`、`revision.py`。跨模块结构变更须 Neon 发起并经 Hydrogen 复审。 |
 | **配置与预设** | `src/video_scribe/presets.py`、`src/video_scribe/config.py`、`src/video_scribe/web/settings_store.py` | 22 预设单一真源（`presets.py` 纯叶子模块）；优先级：`CLI/调用参数 > 显式环境变量 (VIDEO_SCRIBE_*) > 当前目录 .env > 用户 YAML > 自动发现的 Studio 配置 (studio_settings.json + studio.env) > config/default.yaml`，跨预设/端点严格密钥隔离。 |
 | **协作取消与子进程治理** | `src/video_scribe/cancellation.py` | `CancelToken` + `JobCancelledError` + `run_cancellable_subprocess`：Windows `taskkill /F /T` / POSIX `killpg` 进程树即时回收、`asyncio` 跨线程唤醒、`BatchRecognizer` 串行/并发双路径优雅落盘窗口与 `StudioJobManager` 代际隔离。 |
-| **持久化与断点库** | `src/video_scribe/state/store.py` | SQLite WAL 事务 + `PRAGMA user_version`（v2）前向迁移框架 + 线程隔离可重入 `session()` 连接复用 + `post_commit` 延迟 JSON 镜像落盘，支撑中断重启后扫描与 VLM 识别零重复调用。 |
+| **持久化与断点库** | `src/video_scribe/state/store.py` | SQLite WAL 事务 + `PRAGMA user_version`（v3，含 7 张 Privacy Shield 表与全外键/CHECK 约束）前向迁移框架 + 线程隔离可重入 `session()` 连接复用 + `post_commit` 延迟 JSON 镜像落盘 + 禁落盘 `local_full` 视图守卫。 |
+| **本地隐私预处理与安全网关** | `src/video_scribe/privacy/`、`src/video_scribe/schemas/privacy.py`、`config/privacy_default.yaml` | 全仓唯一 `httpx` 客户端工厂（`privacy/gateway.py`）+ 强 AST 外发守卫（0 非网关例外）、10 重原子 SQLite CAS 与 wire stream 防 TOCTOU、`OrgLockedPolicy` 单调收紧+交集、持久化隐私任务防静默降级、EXIF/元数据白名单剥离、中英文简繁 PII/凭证/保护标记检测、Z1 预处理冻结与 `ManualRedactionBox` 复用、`EG-01..EG-18` 全量接管。 |
 | **流式采集与图像增强** | `src/video_scribe/ingest/` | `probe.py`、`stream.py`（FFmpeg 管道）、`roi.py`、`motion.py`、`extractor.py`、`images.py`（照片/HEIC 序列，默认 WebP q=92 + 批量 SQLite 提交）、`dewarp.py`、`enhance.py`、`subtitles.py`。 |
 | **识别后端** | `src/video_scribe/recognition/` | `base.py`、`batcher.py`（异步并发 + 防双计预算守卫 + 8 维确定性 `cache_fingerprint` 校验，兼容旧无指纹缓存）、`openai_vlm.py`、`sidecar.py`（RapidOCR / PaddleOCR / Surya / MinerU）、`prompts.py`。 |
 | **拼接与跨页愈合** | `src/video_scribe/stitching/` | `dedup.py`、`merger.py`、`arbiter.py`、`heading.py`、`table_heal.py`、`latex_heal.py`、`reading_order.py`、`cross_doc.py`。 |
@@ -77,7 +78,8 @@
 | 16 | [16-phase14-m2-modularization-and-typing.md](16-phase14-m2-modularization-and-typing.md) | Phase 14 · M2：模块化拆分 `web/server.py` 与 `pipeline.py`、共享 `web/http_security.py` 与核心包 `mypy` CI | 已实现（Phase 14 M2） |
 | 17 | [17-phase14-m3-sqlite-migration-and-dual-lane.md](17-phase14-m3-sqlite-migration-and-dual-lane.md) | Phase 14 · M3：SQLite `PRAGMA user_version` 迁移与 `session()` 复用、VLM 缓存指纹、Web Studio 轻/重双车道队列与同 `job_id` 互斥 | 已实现（Phase 14 M3） |
 | 18 | [18-phase14-5-ci-hardening-and-cleanup.md](18-phase14-5-ci-hardening-and-cleanup.md) | Phase 14.5：Windows CI 双并发根因根治（路径级 WAL 锁 + 8.3 短路径两遍校验）、`batch.py` 指纹与拆分、离线报告 P2-3 大文档保护、Web Studio 双车道/取消/容器感知与 `v0.4.1` 收口 | 已实现（`v0.4.1`） |
-| 19 | [19-privacy-shield-p0-contract.md](19-privacy-shield-p0-contract.md) / [video-scribe-privacy-shield-spec.md](video-scribe-privacy-shield-spec.md) | **Phase 15 — Privacy Shield（P0 冻结 + P1 统一安全网关与基础预处理 MVP）**：18 处外发/泄露边界全接管（EG-01..18）、ADR-01..12、Pydantic v2 隐私契约、SQLite v3 7 表迁移、全链路缓存 v2 失效、强 AST 外发守卫、CLI/Web Studio/MCP 隐私入口与全量单元/对抗/E2E 测试 | **P0 已冻结；P1 施工与交叉红队验收闭环（待 P1 人工门禁审批）** |
+| 19 | [19-privacy-shield-p0-contract.md](19-privacy-shield-p0-contract.md) / [video-scribe-privacy-shield-spec.md](video-scribe-privacy-shield-spec.md) | **Phase 15 — Privacy Shield（P0 审计与冻结架构总纲）**：18 处外发/泄露边界穷举、ADR-01..12、Pydantic v2 隐私契约、SQLite v3 DDL、缓存 v2 失效、强 AST 外发守卫与 P0–P4 施工白名单 | **P0 已冻结签收** |
+| 20 | [20-privacy-shield-p1-closure-report.md](20-privacy-shield-p1-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P1 最终关闭报告**：P1 全部 9 项门禁核验、EG-01..18 非 httpx/子进程/动态证据矩阵、2 项 skipped 审计、ADR-03 防降级边界、PR-001..20 需求追溯矩阵、3+1 任务台账与 Hydrogen 最终冷上下文 `APPROVE` 记录 | **P1 已正式关闭（`CLOSED / ACCEPTED`）；P2 已获授权** |
 
 ---
 

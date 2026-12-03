@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：`v0.4.1`（Phase 13 零教程 Web Studio v3 / PDF·Obsidian·Notion 导出 / MCP 一键安装 + Phase 14/14.5 架构收敛、协作取消、SQLite 迁移、VLM 缓存指纹、双车道队列、大报告渐进渲染与 Windows CI 并发加固）已全部落地。
+> 最近更新：`v0.4.2`（Phase 14/14.5 架构收敛与 CI 根治完成；**Phase 15 — Privacy Shield · Milestone P0 & P1 已正式关闭签收**，已授权开启 P2）。
 
 ---
 
@@ -31,12 +31,16 @@
 - **Phase 12（已完成）**：MCP Server、Docker 全栈镜像、Web Studio v2 闭环与 CI 现代升级（[13-phase12-mcp-docker-studio-contract.md](architecture/13-phase12-mcp-docker-studio-contract.md)）— 新增零外部依赖内置 MCP Server（`video-scribe mcp`，JSON-RPC 2.0 双帧 stdio + 8 个核心工具 + `--allowed-root` 沙箱与 `stdout` 零污染）、开箱即用 `Dockerfile` / `docker-compose.yml`（预装 FFmpeg/Pandoc/Chromium/Noto CJK 字体与容器沙箱自动适配）、Web Studio v2（补齐 `batch_collection` 批量合集提交、`inspection_report.html` 内存注入实时写回 `review.json` 与一键 `plan_only`/`apply_patch`/`vlm` 回修闭环）、以及 GitHub Actions CI/Release 升级至原生 Node 24 精确版本标签。
 - **Phase 13（已完成 · `v0.4.0`）**：零教程 Web Studio v3、C 盘保护与生态导出（[14-phase13-studio-v3-export-mcp-contract.md](architecture/14-phase13-studio-v3-export-mcp-contract.md)）— 5 阶段小白工作流（扫描先选帧 + ROI 拖框裁切 + 15 秒视觉诊断）、离线 Chromium PDF / Obsidian ZIP / Notion ZIP 导出、`video-scribe mcp install` 四大 AI 客户端一键接入与 MCP Resources/Progress。
 - **Phase 14 & 14.5（已完成 · `v0.4.1`）**：长期可维护性收敛与 10x 规模稳定性加固（[15](architecture/15-phase14-m1-contracts-and-cancellation.md) / [16](architecture/16-phase14-m2-modularization-and-typing.md) / [17](architecture/17-phase14-m3-sqlite-migration-and-dual-lane.md) / [18](architecture/18-phase14-5-ci-hardening-and-cleanup.md)）— 22 预设单一真源与 `studio.env` 跨入口统一发现、声明式导出注册表、全链路协作取消与进程树即时回收、`web/server.py`·`pipeline.py`·`batch.py`·`cli.py` 模块化拆分与核心包四矩阵 `mypy` CI、SQLite `PRAGMA user_version` v2 原子迁移与路径级并发 WAL 加固、8 维确定性 VLM/合集缓存指纹、Web Studio 轻/重双车道队列与容器目录感知、以及离线报告 200 帧自动降级保护与大文档渐进渲染。
+- **Phase 15 — Privacy Shield · Milestone P0 & P1（已关闭签收 `CLOSED / ACCEPTED`）**：[19-privacy-shield-p0-contract.md](architecture/19-privacy-shield-p0-contract.md) / [20-privacy-shield-p1-closure-report.md](architecture/20-privacy-shield-p1-closure-report.md) — 统一安全网关（`privacy/gateway.py` 唯一 `httpx` 客户端工厂 + 10 重原子 SQLite CAS + 流消费防 TOCTOU + DNS 防重绑定 + 凭证-端点绑定 + `UNKNOWN_REQUEST_OUTCOME` 禁盲重试）、`OrgLockedPolicy` 单调收紧与集合交集、全仓 `EG-01..EG-18` 外发与泄露边界接管（含 Pandoc `--sandbox` + 远程资源剥离、Chromium CSP + `--host-resolver-rules`、FFmpeg 禁 URI/UNC、MCP 全 8 工具/4 Resources/进度/stderr 过滤、CLI `privacy` 子命令与退出码 10/11/12/13、Web Studio `routes_privacy.py` + `privacy_views.py`）、EXIF/元数据白名单剥离与中英文简繁 PII/凭证/保护标记检测、Z1 预处理冻结与 `ManualRedactionBox` 复用不覆写、持久化隐私任务防静默降级、SQLite v3 7 表迁移与全链路 `v2` 缓存失效、以及 `config/default.yaml` 保持 `privacy.enabled: false` 零破坏兼容；全量 1,105 测试、强 AST 守卫、四矩阵 `mypy`（53 文件）与 6 基准全绿，并经独立冷上下文 Hydrogen 最终签收 `APPROVE`（0 P0 / 0 P1）。
 
 ---
 
 ## 下一阶段排期（Planned Roadmap）
 
-- **Phase 15 — Privacy Shield（本地隐私预处理与受控云端 AI 协同 · P0 已冻结，待启 P1）**：[19-privacy-shield-p0-contract.md](architecture/19-privacy-shield-p0-contract.md) / [video-scribe-privacy-shield-spec.md](architecture/video-scribe-privacy-shield-spec.md) — 已完成 P0 全仓 18 处外发/泄露边界审计、ADR-01..12 与 Pydantic v2/SQLite v3 契约冻结（经 Hydrogen 冷上下文复审 `APPROVE` 及人工门禁批准），按 `P1`（统一安全网关 + 基础隐私 MVP）→ `P2`（视觉检测与质量评估）→ `P3`（可逆加密假名化与 MIT/BSD 原生文档适配器）→ `P4`（企业锁定治理与发布验收）分阶段推进；`config/default.yaml` 保持 `privacy.enabled: false` 向后兼容，所有 Privacy Shield 入口默认 `strict + fail_closed`。
+- **Phase 15 — Privacy Shield · Milestone P2–P4（P2 已获维护者启动授权）**：
+  - **P2（下一开启里程碑）**：智能视觉隐私检测（普通可见/半透明重复标记与 Logo 候选）、动态视频关键帧逐帧隐私校验、多阶段变换链坐标映射、局部图表与衍生资产再验证、隐私检测质量/正文与结构保真评测基准、Web Studio 并排审校面板与流式内存优化（先完成技术调研、P2 架构契约与基准冻结及独立审查后再编码）。
+  - **P3**：AES-256-GCM 可逆假名化与 `LocalKeyProvider`、结构化文本投影优先、MIT/BSD 原生 PDF/DOCX/PPTX 安全输入适配器（禁用 AGPL）与完整/脱敏导出闭环。
+  - **P4**：企业级系统只读锁定策略治理、全 Z0/Z1 留存清理、Privacy Center 双语完整体验、Docker `--network=none` 与 Windows PyInstaller 便携包终审发布。
 - **后续候选（Phase 16+）**：EPUB/Anki/LaTeX 导出扩展、复杂科学文档低置信度块定向重识、讲师口播与正文深度结构化融合。
 
 ---

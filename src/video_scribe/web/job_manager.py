@@ -538,6 +538,7 @@ class StudioJobManager:
         factory = self._pipeline_factory
         from video_scribe.web import privacy_views
 
+        job_config = privacy_views.hydrate_job_config_privacy(self._work_root, job_id, job_config)
         privacy_kwargs = privacy_views.build_pipeline_privacy_kwargs(self._work_root, job_id)
         if factory is None:
             return VideoScribePipeline(

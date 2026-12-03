@@ -1231,3 +1231,196 @@ def test_batch_extract_fresh_video_asr_does_not_hit_unbound_store(tmp_path, monk
             continue_on_error=False,
         )
     assert seen_asr == []
+
+
+def test_condition6_persisted_privacy_job_cannot_silently_downgrade(tmp_path):
+    """Condition 6: A job persisted with privacy_jobs MUST NOT silently downgrade to
+    privacy.enabled=False when resume/confirm-extract/revise/Web/MCP omits --privacy-mode.
+    """
+    from video_scribe.pipeline import VideoScribePipeline
+    from video_scribe.pipeline_common import _prepare_privacy_stage
+    from video_scribe.pipeline_revision import _prepare_revision_privacy
+    from video_scribe.privacy.policy import (
+        PrivacyPolicyEngine,
+        resolve_effective_job_privacy_config,
+    )
+    from video_scribe.schemas.pipeline import JobManifest, JobStatus, StageName
+    from video_scribe.schemas.video import FrameTriggerKind, KeyframeRecord, VideoMeta
+    from video_scribe.web.privacy_views import hydrate_job_config_privacy
+
+    work_root = tmp_path / "work"
+    job_id = "job_no_downgrade"
+    work_dir = work_root / job_id
+    store = JobStore(work_dir)
+    z0_path = store.keyframes_dir / "kf_0001.png"
+    z0_path.write_bytes(_png_bytes())
+    kf = KeyframeRecord(
+        frame_id="kf_0001",
+        seq_index=0,
+        timestamp_sec=0.0,
+        trigger_kind=FrameTriggerKind.INITIAL,
+        image_path=str(z0_path),
+        width=16,
+        height=16,
+    )
+    store.upsert_keyframe(kf)
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+    manifest = JobManifest(
+        job_id=job_id,
+        video_meta=VideoMeta(
+            path=LOCAL_PATH_MARK,
+            duration_sec=2.0,
+            width=16,
+            height=16,
+            fps=30.0,
+            avg_fps=30.0,
+            codec="h264",
+            file_size_bytes=128,
+            sha256_head="deadbeef1234",
+        ),
+        created_at=now_iso,
+        updated_at=now_iso,
+        current_stage=StageName.EXTRACT_FRAMES,
+        status=JobStatus.PAUSED,
+        total_keyframes=1,
+    )
+    store.save_manifest(manifest)
+
+    offline_cfg = _config(mode=PrivacyMode.OFFLINE)
+    offline_fp = PrivacyPolicyEngine(offline_cfg).policy_fingerprint
+    store.upsert_privacy_job(
+        job_id=job_id,
+        privacy_mode=PrivacyMode.OFFLINE,
+        state="NEW",
+        source_classification=SourceClassification.UNKNOWN,
+        policy_fingerprint=offline_fp,
+        policy_snapshot=offline_cfg.model_dump(mode="json"),
+    )
+
+    # 1. Policy helper refuses downgrade from persisted offline job to enabled=False.
+    default_disabled = AppConfig().privacy
+    assert default_disabled.enabled is False
+    hydrated = resolve_effective_job_privacy_config(store, job_id, default_disabled)
+    assert hydrated.enabled is True
+    assert hydrated.mode == PrivacyMode.OFFLINE
+
+    # 2. _prepare_privacy_stage (used by extract_from_scan / continue_job / resume) blocks
+    #    with PrivacyPolicyError instead of returning None!
+    host = VideoScribePipeline(AppConfig(), work_root=work_root)
+    with pytest.raises(PrivacyError):
+        _prepare_privacy_stage(host, store, manifest, [kf])
+
+    # 3. _prepare_revision_privacy enforces persisted offline privacy even when caller passes
+    #    default disabled config!
+    doc = _document(
+        job_id=job_id,
+        privacy_view=PrivacyViewMetadata(
+            view_kind="sanitized",
+            policy_fingerprint=offline_fp,
+            shareable_external=False,
+        ),
+    )
+    rev_cfg, rev_gw, _auth, rev_fp, _frozen, _cls = _prepare_revision_privacy(
+        host,
+        store=store,
+        manifest=manifest,
+        document=doc,
+        keyframes=[kf],
+        plan=SimpleNamespace(targets=[]),
+        reviser=None,
+        privacy_config=None,
+        privacy_gateway=None,
+        privacy_authorization=None,
+        cancel_token=None,
+        allow_untrusted_external_revision=False,
+    )
+    assert rev_cfg.enabled is True
+    assert rev_cfg.mode == PrivacyMode.OFFLINE
+    assert rev_gw is not None
+    assert rev_fp == offline_fp
+
+    # 4. Web Studio hydrate_job_config_privacy upgrades disabled AppConfig to offline.
+    web_cfg = hydrate_job_config_privacy(work_root, job_id, AppConfig())
+    assert web_cfg.privacy.enabled is True
+    assert web_cfg.privacy.mode == PrivacyMode.OFFLINE
+
+    # 5. MCP plan_only revision on a persisted privacy job with default-disabled server config
+    #    still treats the job as private and returns an opaque plan!
+    store.update_manifest(current_stage=StageName.DONE, status=JobStatus.COMPLETED)
+    store.save_merged_document(doc)
+    review_path = work_dir / "review.json"
+    review_path.write_text(
+        json.dumps(
+            {
+                "schema": "video-scribe-review/1.1",
+                "job_id": job_id,
+                "reviews": [
+                    {
+                        "block_id": doc.blocks[0].block_id or "blk_1",
+                        "status": "flagged",
+                        "note": f"contains {CANARY_EMAIL}",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_root = tmp_path / "output"
+    out_root.mkdir()
+    mcp_server = VideoScribeMCPServer(
+        config=AppConfig(),  # server default privacy.enabled=False!
+        work_root=work_root,
+        output_root=out_root,
+    )
+    resp = mcp_server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "video_scribe_revise",
+                "arguments": {
+                    "mode": "plan_only",
+                    "job_id": job_id,
+                    "review_path": str(review_path),
+                },
+            },
+        }
+    )
+    serialized = json.dumps(resp)
+    assert "privacy-protected-revision-plan" in serialized
+    assert CANARY_EMAIL not in serialized
+
+
+def test_apply_import_privacy_hydrates_persisted_job_and_persists_snapshot(tmp_path):
+    store = JobStore(tmp_path / "imp_job")
+    offline_cfg = _config(mode=PrivacyMode.OFFLINE)
+    offline_fp = PrivacyPolicyEngine(offline_cfg).policy_fingerprint
+    store.upsert_privacy_job(
+        job_id="imp_job",
+        privacy_mode=PrivacyMode.OFFLINE,
+        state="NEW",
+        source_classification=SourceClassification.UNKNOWN,
+        policy_fingerprint=offline_fp,
+        policy_snapshot=offline_cfg.model_dump(mode="json"),
+    )
+    # Caller host has default privacy.enabled=False -> MUST hydrate persisted offline job!
+    host = SimpleNamespace(config=AppConfig())
+    manifest = SimpleNamespace(job_id="imp_job")
+    batch = BatchRecognitionResult(
+        batch_id="batch_0000",
+        batch_index=0,
+        frame_ids=["frame_0001"],
+        timestamp_start=0.0,
+        timestamp_end=1.0,
+        blocks=[DocumentBlock(block_id="blk_1", block_type=BlockType.PARAGRAPH, text="safe")],
+        model_name="external",
+    )
+    updated = _apply_import_privacy(host, store, manifest, [batch], _document(job_id="imp_job"))
+    assert updated.privacy_view is not None
+    assert updated.privacy_view.origin_kind == "untrusted_external_import"
+    assert updated.privacy_view.policy_fingerprint == offline_fp
+    persisted = store.load_privacy_job("imp_job")
+    assert persisted is not None
+    assert persisted["policy_snapshot"].get("mode") == "offline"
+    assert persisted["policy_snapshot"].get("enabled") is True

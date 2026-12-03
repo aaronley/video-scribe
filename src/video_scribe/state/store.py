@@ -1158,6 +1158,26 @@ class JobStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def delete_privacy_artifact_refs(
+        self,
+        job_id: str,
+        *,
+        zone: str | None = None,
+        frame_id: str | None = None,
+    ) -> int:
+        clauses = ["job_id = ?"]
+        params: list[Any] = [job_id]
+        if zone is not None:
+            clauses.append("zone = ?")
+            params.append(zone)
+        if frame_id is not None:
+            clauses.append("frame_id = ?")
+            params.append(frame_id)
+        sql = "DELETE FROM privacy_artifact_refs WHERE " + " AND ".join(clauses)
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(sql, tuple(params))
+            return int(cursor.rowcount)
+
     def save_privacy_findings(
         self, job_id: str, findings: Sequence[PrivacyFinding]
     ) -> None:

@@ -127,7 +127,11 @@ def _apply_import_privacy(
     document: MergedDocument,
 ) -> MergedDocument:
     """Mark imported documents untrusted and flag credential-looking content."""
-    privacy_config = host.config.privacy
+    from video_scribe.privacy.policy import resolve_effective_job_privacy_config
+
+    privacy_config = resolve_effective_job_privacy_config(
+        store, manifest.job_id, host.config.privacy
+    )
     if not privacy_config.enabled:
         return document
     policy = PrivacyPolicyEngine(privacy_config)
@@ -138,6 +142,7 @@ def _apply_import_privacy(
         state="imported",
         source_classification=SourceClassification.UNKNOWN,
         policy_fingerprint=fingerprint,
+        policy_snapshot=privacy_config.model_dump(mode="json"),
     )
     flagged: list[str] = []
     for batch in batches:
@@ -206,8 +211,13 @@ def _stitch_and_export_imported_batches(
                 if photo_enhance is not None
                 else host.config.ingest.photo_enhance
             )
-        if host.config.privacy.enabled:
-            privacy_policy = PrivacyPolicyEngine(host.config.privacy)
+        from video_scribe.privacy.policy import resolve_effective_job_privacy_config
+
+        effective_privacy = resolve_effective_job_privacy_config(
+            store, manifest.job_id, host.config.privacy
+        )
+        if effective_privacy.enabled:
+            privacy_policy = PrivacyPolicyEngine(effective_privacy)
             privacy_fingerprint = privacy_policy.policy_fingerprint
             stitch_kwargs["privacy_view"] = PrivacyViewMetadata(
                 view_kind="sanitized",

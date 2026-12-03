@@ -925,3 +925,284 @@ def test_review_server_exposes_and_validates_privacy_view(tmp_path: Path) -> Non
         assert state["external_writeback_allowed"] is False
     finally:
         server.stop()
+
+
+def test_condition8_manual_box_prepare_approve_recognize_stitch_closed_loop(
+    tmp_path: Path,
+) -> None:
+    """Full Condition 8 closed loop: manual box -> prepare -> preview -> approve ->
+    pipeline Z1 reuse (no overwrite!) -> validator -> mock cloud VLM -> Z1 figure crop.
+    """
+    import base64
+    import io
+
+    from video_scribe.config import AppConfig
+    from video_scribe.pipeline import VideoScribePipeline
+    from video_scribe.pipeline_common import _prepare_privacy_stage
+    from video_scribe.schemas.pipeline import JobManifest, JobStatus, StageName
+    from video_scribe.web.privacy_views import (
+        approve_job_privacy,
+        prepare_job_privacy,
+        resolve_privacy_preview_image,
+    )
+
+    work_root = tmp_path / "work"
+    job_id = "job_closed_loop"
+    work_dir = work_root / job_id
+    store = JobStore(work_dir)
+    z0_path = store.keyframes_dir / "kf_0001.png"
+
+    # Build a synthetic Z0 frame with a bright red sensitive box in [0.1..0.4, 0.1..0.4].
+    img = Image.new("RGB", (200, 200), color=(255, 255, 255))
+    arr = np.array(img)
+    arr[20:80, 20:80] = (255, 0, 0)
+    Image.fromarray(arr).save(z0_path, format="PNG")
+    z0_sha_before = hashlib.sha256(z0_path.read_bytes()).hexdigest()
+
+    kf = KeyframeRecord(
+        frame_id="kf_0001",
+        seq_index=0,
+        timestamp_sec=1.0,
+        trigger_kind=FrameTriggerKind.INITIAL,
+        image_path=str(z0_path),
+        width=200,
+        height=200,
+    )
+    store.upsert_keyframe(kf)
+    now_iso = NOW.isoformat(timespec="seconds")
+    manifest = JobManifest(
+        job_id=job_id,
+        video_meta=VideoMeta(
+            path=LOCAL_PATH_MARK,
+            duration_sec=5.0,
+            width=200,
+            height=200,
+            fps=30.0,
+            avg_fps=30.0,
+            codec="h264",
+            file_size_bytes=1024,
+            sha256_head="abcdef123456",
+        ),
+        created_at=now_iso,
+        updated_at=now_iso,
+        current_stage=StageName.EXTRACT_FRAMES,
+        status=JobStatus.PAUSED,
+        total_keyframes=1,
+    )
+    store.save_manifest(manifest)
+
+    cfg = _config()
+    # 1. Prepare with ManualRedactionBox covering the red sensitive region.
+    prep = prepare_job_privacy(
+        work_root,
+        job_id,
+        privacy_config=cfg,
+        source_classification="internal_authorized",
+        manual_boxes=[
+            {"x1": 0.1, "y1": 0.1, "x2": 0.4, "y2": 0.4, "category": "VIS_TEXT"},
+        ],
+    )
+    assert prep["prepare"]["artifact_count"] == 1
+
+    # 2. Preview Z1 candidate and verify red sensitive pixels are completely masked.
+    preview_status, preview_path, _mime = resolve_privacy_preview_image(
+        work_root, job_id, "kf_0001", zone="z1"
+    )
+    assert preview_status == "ok" and preview_path is not None
+    prepared_z1_bytes = preview_path.read_bytes()
+    prepared_z1_sha = hashlib.sha256(prepared_z1_bytes).hexdigest()
+    with Image.open(io.BytesIO(prepared_z1_bytes)) as z1_img:
+        patch = np.array(z1_img.convert("RGB"))[25:75, 25:75]
+        assert int(np.max(patch[:, :, 0])) < 100, "ManualRedactionBox must mask red region"
+
+    # 3. Server-side approval.
+    approve_job_privacy(
+        work_root,
+        job_id,
+        grantor_role="owner",
+        source_classification="internal_authorized",
+        allowed_categories=["VIS_TEXT", "IMG_METADATA", "TEXT_ENTITY"],
+        allowed_purposes=["recognize_batch"],
+        allowed_destination_ids=["cloud1"],
+    )
+
+    # 4. Run pipeline privacy stage WITHOUT passing privacy.enabled=True on AppConfig:
+    #    - Must hydrate persisted privacy job config (Condition 6: no silent downgrade!)
+    #    - Must pick up persisted approval
+    #    - Must reuse the EXACT prepared ManualRedactionBox Z1 artifact (Condition 8: no overwrite!)
+    rec_cfg = RecognitionConfig(
+        provider="openai_compatible",
+        base_url="https://api.example.com/v1",
+        model="gpt-x",
+        api_key=CANARY_KEY,
+    )
+    host = VideoScribePipeline(
+        AppConfig(recognition=rec_cfg),  # privacy.enabled=False on caller config!
+        work_root=work_root,
+    )
+    runtime = _prepare_privacy_stage(host, store, manifest, [kf])
+    assert runtime is not None
+    assert runtime.artifacts["kf_0001"].artifact_ref.sha256 == prepared_z1_sha
+    assert runtime.artifacts["kf_0001"].frozen_bytes == prepared_z1_bytes
+
+    # 5. Dispatch through OpenAIVLMRecognizer + PrivacyGateway Mock Transport Spy.
+    captured: list[bytes] = []
+
+    def _mock_vlm(request: httpx.Request) -> httpx.Response:
+        captured.append(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "blocks": [
+                                        {
+                                            "block_type": "figure",
+                                            "text": "Sanitized Figure",
+                                            "figure_type": "diagram",
+                                            "figure_bbox": {
+                                                "x1": 0.05,
+                                                "y1": 0.05,
+                                                "x2": 0.45,
+                                                "y2": 0.45,
+                                            },
+                                            "figure_frame_id": "kf_0001",
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    runtime.gateway.dns_resolver = lambda _h, _p: [PUBLIC_IP]
+    runtime.gateway.inner_async_transport = httpx.MockTransport(_mock_vlm)
+    recognizer = OpenAIVLMRecognizer(
+        rec_cfg,
+        privacy_gateway=runtime.gateway,
+        privacy_authorization=runtime.authorization,
+        privacy_validator=runtime.validator,
+        source_classification=runtime.source_classification,
+        sanitized_artifacts=runtime.artifacts,
+    )
+    batch = _run(recognizer.recognize_batch("batch_0000", 0, (kf,)))
+    assert len(captured) == 1
+    body_json = json.loads(captured[0].decode("utf-8"))
+    data_uri = next(
+        part["image_url"]["url"]
+        for part in body_json["messages"][1]["content"]
+        if isinstance(part, dict) and part.get("type") == "image_url"
+    )
+    wire_img_bytes = base64.b64decode(data_uri.split(",", 1)[1])
+    with Image.open(io.BytesIO(wire_img_bytes)) as wire_img:
+        assert not wire_img.getexif()
+        wire_patch = np.array(wire_img.convert("RGB"))[25:75, 25:75]
+        assert int(np.max(wire_patch[:, :, 0])) < 100
+
+    # 6. Local reconstruction/stitching crops strictly from Z1 masked frame; Z0 untouched.
+    stitcher = DocumentStitcher()
+    doc, _decisions = stitcher.stitch(
+        [batch],
+        job_id=job_id,
+        source_video=LOCAL_PATH_MARK,
+        keyframes_by_id={"kf_0001": kf},
+        assets_dir=store.assets_dir,
+        z1_frame_paths=runtime.z1_frame_paths,
+        privacy_view=PrivacyViewMetadata(
+            view_kind="sanitized",
+            policy_fingerprint=runtime.policy_fingerprint,
+            shareable_external=False,
+            origin_kind="cloud_sanitized",
+        ),
+        opaque_source_id="src_closed_loop",
+    )
+    assert doc.privacy_view is not None and doc.privacy_view.view_kind == "sanitized"
+    assert doc.source_video == "src_closed_loop"
+    fig_block = next(b for b in doc.blocks if b.block_type == BlockType.FIGURE)
+    assert fig_block.figure_asset_path
+    crop_file = store.assets_dir / Path(fig_block.figure_asset_path).name
+    with Image.open(crop_file) as crop_img:
+        crop_arr = np.array(crop_img.convert("RGB"))
+        # Zero bright-red Z0 pixels leaked into the Z1 figure crop!
+        red_mask = (crop_arr[:, :, 0] > 200) & (crop_arr[:, :, 1] < 50) & (crop_arr[:, :, 2] < 50)
+        assert not np.any(red_mask)
+    assert hashlib.sha256(z0_path.read_bytes()).hexdigest() == z0_sha_before
+
+
+def test_reprepare_replaces_stale_z1_and_supports_frame_scoped_manual_boxes(
+    tmp_path: Path,
+) -> None:
+    """Re-preparing replaces older unmasked Z1 refs and scopes ManualRedactionBox per frame."""
+    import io
+
+    from video_scribe.privacy.engine import load_verified_z1_artifacts
+    from video_scribe.web.privacy_views import (
+        prepare_job_privacy,
+        resolve_privacy_preview_image,
+    )
+
+    work_root = tmp_path / "work"
+    job_id = "job_multiframe_reprepare"
+    store = JobStore(work_root / job_id)
+    for idx, fid in enumerate(("kf_0001", "kf_0002")):
+        p = store.keyframes_dir / f"{fid}.png"
+        arr = np.full((100, 100, 3), 255, dtype=np.uint8)
+        arr[10:40, 10:40] = (255, 0, 0)
+        Image.fromarray(arr).save(p, format="PNG")
+        store.upsert_keyframe(
+            KeyframeRecord(
+                frame_id=fid,
+                seq_index=idx,
+                timestamp_sec=float(idx),
+                trigger_kind=FrameTriggerKind.INITIAL,
+                image_path=str(p),
+                width=100,
+                height=100,
+            )
+        )
+
+    cfg = _config()
+    fp = PrivacyPolicyEngine(cfg).policy_fingerprint
+    # 1. First prepare WITHOUT manual boxes (leaves red box unmasked).
+    prepare_job_privacy(
+        work_root, job_id, privacy_config=cfg, source_classification="internal_authorized"
+    )
+    # 2. Re-prepare WITH a frame-scoped ManualRedactionBox targeting ONLY kf_0001.
+    prepare_job_privacy(
+        work_root,
+        job_id,
+        privacy_config=cfg,
+        source_classification="internal_authorized",
+        manual_boxes=[
+            {
+                "x1": 0.1,
+                "y1": 0.1,
+                "x2": 0.4,
+                "y2": 0.4,
+                "category": "VIS_TEXT",
+                "frame_id": "kf_0001",
+            }
+        ],
+    )
+    # Only the latest 2 Z1 refs remain (no stale unmasked duplicate for kf_0001).
+    z1_rows = [r for r in store.list_privacy_artifact_refs(job_id) if r["zone"] == "Z1"]
+    assert len(z1_rows) == 2
+
+    reused = load_verified_z1_artifacts(store, job_id, policy_fingerprint=fp)
+    assert set(reused) == {"kf_0001", "kf_0002"}
+    with Image.open(io.BytesIO(reused["kf_0001"].frozen_bytes)) as img1:
+        assert int(np.max(np.array(img1.convert("RGB"))[15:35, 15:35, 0])) < 100
+    with Image.open(io.BytesIO(reused["kf_0002"].frozen_bytes)) as img2:
+        assert int(np.max(np.array(img2.convert("RGB"))[15:35, 15:35, 0])) > 200
+
+    status, preview_path, _mime = resolve_privacy_preview_image(
+        work_root, job_id, "kf_0001", zone="z1"
+    )
+    assert status == "ok" and preview_path is not None
+    with Image.open(preview_path) as prev_img:
+        assert int(np.max(np.array(prev_img.convert("RGB"))[15:35, 15:35, 0])) < 100
