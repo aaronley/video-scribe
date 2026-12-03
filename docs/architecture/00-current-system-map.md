@@ -77,6 +77,7 @@
 | 16 | [16-phase14-m2-modularization-and-typing.md](16-phase14-m2-modularization-and-typing.md) | Phase 14 · M2：模块化拆分 `web/server.py` 与 `pipeline.py`、共享 `web/http_security.py` 与核心包 `mypy` CI | 已实现（Phase 14 M2） |
 | 17 | [17-phase14-m3-sqlite-migration-and-dual-lane.md](17-phase14-m3-sqlite-migration-and-dual-lane.md) | Phase 14 · M3：SQLite `PRAGMA user_version` 迁移与 `session()` 复用、VLM 缓存指纹、Web Studio 轻/重双车道队列与同 `job_id` 互斥 | 已实现（Phase 14 M3） |
 | 18 | [18-phase14-5-ci-hardening-and-cleanup.md](18-phase14-5-ci-hardening-and-cleanup.md) | Phase 14.5：Windows CI 双并发根因根治（路径级 WAL 锁 + 8.3 短路径两遍校验）、`batch.py` 指纹与拆分、离线报告 P2-3 大文档保护、Web Studio 双车道/取消/容器感知与 `v0.4.1` 收口 | 已实现（`v0.4.1`） |
+| 19 | [19-privacy-shield-p0-contract.md](19-privacy-shield-p0-contract.md) / [video-scribe-privacy-shield-spec.md](video-scribe-privacy-shield-spec.md) | **Phase 15 — Privacy Shield（P0 审计与架构总纲）**：18 处外发/泄露边界穷举、ADR-01..12、Pydantic v2 隐私契约、SQLite v3 DDL、缓存 v2 失效、强 AST 外发守卫与 P0–P4 施工白名单 | **P0 已冻结（Hydrogen 复审 `APPROVE` + 人工门禁批准，待新会话启 P1）** |
 
 ---
 

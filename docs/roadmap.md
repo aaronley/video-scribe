@@ -36,7 +36,8 @@
 
 ## 下一阶段排期（Planned Roadmap）
 
-> 原定 Phase 1–14.5 核心能力与可维护性里程碑已全部完成并收敛至 `v0.4.1`，后续 Phase 15 按真实使用反馈与社区需求排期（候选：EPUB/Anki/LaTeX 导出扩展、复杂科学文档低置信度块定向重识、讲师口播与正文深度结构化融合）。
+- **Phase 15 — Privacy Shield（本地隐私预处理与受控云端 AI 协同 · P0 已冻结，待启 P1）**：[19-privacy-shield-p0-contract.md](architecture/19-privacy-shield-p0-contract.md) / [video-scribe-privacy-shield-spec.md](architecture/video-scribe-privacy-shield-spec.md) — 已完成 P0 全仓 18 处外发/泄露边界审计、ADR-01..12 与 Pydantic v2/SQLite v3 契约冻结（经 Hydrogen 冷上下文复审 `APPROVE` 及人工门禁批准），按 `P1`（统一安全网关 + 基础隐私 MVP）→ `P2`（视觉检测与质量评估）→ `P3`（可逆加密假名化与 MIT/BSD 原生文档适配器）→ `P4`（企业锁定治理与发布验收）分阶段推进；`config/default.yaml` 保持 `privacy.enabled: false` 向后兼容，所有 Privacy Shield 入口默认 `strict + fail_closed`。
+- **后续候选（Phase 16+）**：EPUB/Anki/LaTeX 导出扩展、复杂科学文档低置信度块定向重识、讲师口播与正文深度结构化融合。
 
 ---
 
