@@ -45,6 +45,12 @@ def output_stem(document: MergedDocument) -> str:
     return slug
 
 
+_REDACTION_UNCERTAIN_WARNING = (
+    "> [!WARNING] [redaction_uncertain] Portions of this block overlap a masked region; "
+    "occluded content was not fabricated. Verify against the local original."
+)
+
+
 def format_heading_text(block: DocumentBlock) -> str:
     """Format heading text with optional ``heading_numbering`` without duplicating prefixes.
 
@@ -476,6 +482,8 @@ def render_markdown(
             note = _timestamp_note(block)
             if note:
                 rendered = f"{rendered}\n\n{note}"
+        if block.redaction_uncertain:
+            rendered = f"{rendered}\n\n{_REDACTION_UNCERTAIN_WARNING}"
         sections.append(rendered)
         if toc_section and not toc_inserted and block_index == opening_h1_index:
             sections.append(toc_section)

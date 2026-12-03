@@ -42,6 +42,21 @@ _RESTRICTED_SOURCES = {
     SourceClassification.SECRET_BODY,
 }
 _HARD_BLOCK_MARKS = {MarkCategory.PROTECTED, MarkCategory.SECRET_BODY}
+_LOW_CONFIDENCE_REASONS = {
+    ReasonCode.LOW_CONFIDENCE,
+    ReasonCode.CONTENT_LOSS,
+    ReasonCode.DETECTOR_UNAVAILABLE,
+    ReasonCode.UNSUPPORTED_FORMAT,
+}
+_ORG_RULE_PREFIX = "privacy.semantic.org_rule."
+
+
+def _org_rule_id(detector_id: str) -> str | None:
+    marker = detector_id.find(_ORG_RULE_PREFIX)
+    if marker < 0:
+        return None
+    rule_id = detector_id[marker + len(_ORG_RULE_PREFIX) :].strip()
+    return rule_id or None
 
 
 def _tighten(current: PrivacyDecision, candidate: PrivacyDecision) -> PrivacyDecision:
@@ -135,6 +150,10 @@ class PrivacyPolicyEngine:
             )
 
         restricted_mark_seen = False
+        rules_by_id = {
+            rule.rule_id: rule for rule in self.config.semantic.custom_rules
+        }
+        min_confidence = self.config.semantic.min_confidence_for_auto_redact
         for finding in findings:
             category = finding.category
             if category in _HARD_BLOCK_MARKS:
@@ -149,6 +168,17 @@ class PrivacyPolicyEngine:
                 require(PrivacyDecision.LOCAL_ONLY, ReasonCode.UNKNOWN_MARK_RISK)
             if finding.policy_reason == ReasonCode.CREDENTIAL_DETECTED:
                 require(PrivacyDecision.BLOCK, ReasonCode.CREDENTIAL_DETECTED)
+
+            rule_id = _org_rule_id(finding.detector_id)
+            rule = rules_by_id.get(rule_id) if rule_id else None
+            if rule is not None and rule.decision_floor is not None:
+                codes = (rule.policy_reason,) if rule.policy_reason else ()
+                require(rule.decision_floor, *codes)
+
+            if finding.policy_reason in _LOW_CONFIDENCE_REASONS:
+                require(PrivacyDecision.REVIEW, finding.policy_reason)
+            if finding.confidence is not None and finding.confidence < min_confidence:
+                require(PrivacyDecision.REVIEW, ReasonCode.LOW_CONFIDENCE)
 
         if authorization is not None:
             self._apply_authorization(

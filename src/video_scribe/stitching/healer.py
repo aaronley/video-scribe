@@ -234,6 +234,7 @@ def _heal_table(left: DocumentBlock, right: DocumentBlock) -> DocumentBlock:
         continued_from_prev=left.continued_from_prev,
         provenance=merge_provenance(left.provenance, right.provenance),
         confidence=min(left.confidence, right.confidence),
+        redaction_uncertain=left.redaction_uncertain or right.redaction_uncertain,
     )
 
 
@@ -259,6 +260,7 @@ def _heal_code(left: DocumentBlock, right: DocumentBlock) -> DocumentBlock:
         continued_from_prev=left.continued_from_prev,
         provenance=merge_provenance(left.provenance, right.provenance),
         confidence=min(left.confidence, right.confidence),
+        redaction_uncertain=left.redaction_uncertain or right.redaction_uncertain,
     )
 
 
@@ -407,6 +409,7 @@ def heal_boundary(
             continued_from_prev=left.continued_from_prev,
             provenance=merge_provenance(left.provenance, right.provenance),
             confidence=min(left.confidence, right.confidence),
+            redaction_uncertain=left.redaction_uncertain or right.redaction_uncertain,
         )
         detail = f"Healed split {left.block_type.value}"
 

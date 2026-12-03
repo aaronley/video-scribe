@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：`v0.4.2`（Phase 14/14.5 架构收敛与 CI 根治完成；**Phase 15 — Privacy Shield · Milestone P0 & P1 已正式关闭签收**，已授权开启 P2）。
+> 最近更新：`v0.4.2`（Phase 14/14.5 架构收敛与 CI 根治完成；**Phase 15 — Privacy Shield · Milestone P0 & P1 已关闭签收，Milestone P2 已完成交付、独立红队 0 P0/0 P1 复核与 8 场景基准验证，待人工门禁关闭**）。
 
 ---
 
@@ -33,13 +33,14 @@
 - **Phase 14 & 14.5（已完成 · `v0.4.1`）**：长期可维护性收敛与 10x 规模稳定性加固（[15](architecture/15-phase14-m1-contracts-and-cancellation.md) / [16](architecture/16-phase14-m2-modularization-and-typing.md) / [17](architecture/17-phase14-m3-sqlite-migration-and-dual-lane.md) / [18](architecture/18-phase14-5-ci-hardening-and-cleanup.md)）— 22 预设单一真源与 `studio.env` 跨入口统一发现、声明式导出注册表、全链路协作取消与进程树即时回收、`web/server.py`·`pipeline.py`·`batch.py`·`cli.py` 模块化拆分与核心包四矩阵 `mypy` CI、SQLite `PRAGMA user_version` v2 原子迁移与路径级并发 WAL 加固、8 维确定性 VLM/合集缓存指纹、Web Studio 轻/重双车道队列与容器目录感知、以及离线报告 200 帧自动降级保护与大文档渐进渲染。
 - **Phase 15 — Privacy Shield · Milestone P0 & P1（已关闭签收 `CLOSED / ACCEPTED`）**：[19-privacy-shield-p0-contract.md](architecture/19-privacy-shield-p0-contract.md) / [20-privacy-shield-p1-closure-report.md](architecture/20-privacy-shield-p1-closure-report.md) — 统一安全网关（`privacy/gateway.py` 唯一 `httpx` 客户端工厂 + 10 重原子 SQLite CAS + 流消费防 TOCTOU + DNS 防重绑定 + 凭证-端点绑定 + `UNKNOWN_REQUEST_OUTCOME` 禁盲重试）、`OrgLockedPolicy` 单调收紧与集合交集、全仓 `EG-01..EG-18` 外发与泄露边界接管（含 Pandoc `--sandbox` + 远程资源剥离、Chromium CSP + `--host-resolver-rules`、FFmpeg 禁 URI/UNC、MCP 全 8 工具/4 Resources/进度/stderr 过滤、CLI `privacy` 子命令与退出码 10/11/12/13、Web Studio `routes_privacy.py` + `privacy_views.py`）、EXIF/元数据白名单剥离与中英文简繁 PII/凭证/保护标记检测、Z1 预处理冻结与 `ManualRedactionBox` 复用不覆写、持久化隐私任务防静默降级、SQLite v3 7 表迁移与全链路 `v2` 缓存失效、以及 `config/default.yaml` 保持 `privacy.enabled: false` 零破坏兼容；全量 1,105 测试、强 AST 守卫、四矩阵 `mypy`（53 文件）与 6 基准全绿，并经独立冷上下文 Hydrogen 最终签收 `APPROVE`（0 P0 / 0 P1）。
 
+- **Phase 15 — Privacy Shield · Milestone P2（已完成交付与独立红队 0 P0/0 P1 签收，待人工门禁关闭）**：[21-privacy-shield-p2-contract.md](architecture/21-privacy-shield-p2-contract.md) / [22-privacy-shield-p2-closure-report.md](architecture/22-privacy-shield-p2-closure-report.md) — 多引擎语义检测增强（`privacy/semantic_engines.py`：7 语种保护标记与标签实体、全引擎与 `PrivacyValidator` 共享 `Cf`+`NFKC` 抗混淆、组织定制 AST ReDoS 校验规则与单调收紧、OCR 跨框行融合与低置信度保守降级）、高级图像视觉匿名化（`privacy/visual_detector.py`：`VIS_REPEAT`/`VIS_LOGO`/`VIS_DYNAMIC`/前景重叠损伤/Z1 图表裁剪再分类与不安全图 `unlink` 隔离、`verify_transform_chain_consistency` 3×3 & 2×3 变换链校验）、SQLite v4 迁移（持久化 `unreadable_regions_json` 与 `manual_boxes_sha256` 原子防 Stale-Z1 TOCTOU）、PR-009 `redaction_uncertain` 全链路闭环（中性 Prompt → IR 解析 → 对齐/缝合保留 → Markdown `[!WARNING]` 标注与离线报告徽章）、Web Studio 交互式 Privacy Center（Opus 单轮蓝图落地：Topbar 状态胶囊、Compose 隐私与组织锁横幅、3 栏并排/滑块 Z0/Z1 `X-VS-Token` Blob 预览画框审阅台与 `/boxes` 持久化防 TOCTOU）、以及零 `httpx` 导入的 `privacy_pii_video` & `privacy_protected_photo` 合成对抗基准；全量 1,184 passed（+79 P2 测试 0 跳过）、4 矩阵 `mypy`（58 文件）0 错、8/8 基准全绿，独立冷上下文 Hydrogen 终审 0 P0 / 0 P1。
+
 ---
 
 ## 下一阶段排期（Planned Roadmap）
 
-- **Phase 15 — Privacy Shield · Milestone P2–P4（P2 已获维护者启动授权）**：
-  - **P2（下一开启里程碑）**：智能视觉隐私检测（普通可见/半透明重复标记与 Logo 候选）、动态视频关键帧逐帧隐私校验、多阶段变换链坐标映射、局部图表与衍生资产再验证、隐私检测质量/正文与结构保真评测基准、Web Studio 并排审校面板与流式内存优化（先完成技术调研、P2 架构契约与基准冻结及独立审查后再编码）。
-  - **P3**：AES-256-GCM 可逆假名化与 `LocalKeyProvider`、结构化文本投影优先、MIT/BSD 原生 PDF/DOCX/PPTX 安全输入适配器（禁用 AGPL）与完整/脱敏导出闭环。
+- **Phase 15 — Privacy Shield · Milestone P3–P4**：
+  - **P3（下一里程碑）**：AES-256-GCM 可逆假名化与 `LocalKeyProvider`、结构化文本投影优先、MIT/BSD 原生 PDF/DOCX/PPTX 安全输入适配器（禁用 AGPL）与完整/脱敏导出闭环。
   - **P4**：企业级系统只读锁定策略治理、全 Z0/Z1 留存清理、Privacy Center 双语完整体验、Docker `--network=none` 与 Windows PyInstaller 便携包终审发布。
 - **后续候选（Phase 16+）**：EPUB/Anki/LaTeX 导出扩展、复杂科学文档低置信度块定向重识、讲师口播与正文深度结构化融合。
 

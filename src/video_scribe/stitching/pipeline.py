@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from video_scribe.cancellation import JobCancelledError
 from video_scribe.config import StitchingConfig
-from video_scribe.privacy.models import PrivacyError
+from video_scribe.privacy.models import PrivacyError, VisualDetectionConfig
 from video_scribe.schemas.document_ir import (
     BatchRecognitionResult,
     BlockType,
     DiagramMode,
     DocumentBlock,
     MergedDocument,
+    NormBBox,
     PrivacyViewMetadata,
 )
 from video_scribe.schemas.pipeline import StitchDecision, StitchDecisionKind
+from video_scribe.schemas.privacy import SourceRef
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
 from video_scribe.stitching.aligner import align_overlap
 from video_scribe.stitching.healer import heal_boundary, merge_adjacent_tables
@@ -57,6 +60,10 @@ class DocumentStitcher:
         z1_frame_paths: Mapping[str, Path] | None = None,
         privacy_view: PrivacyViewMetadata | None = None,
         opaque_source_id: str | None = None,
+        frame_unreadable_regions: Mapping[str, Sequence[NormBBox]] | None = None,
+        content_loss_frame_ids: Collection[str] | None = None,
+        semantic_policy: Any | None = None,
+        visual_config: VisualDetectionConfig | None = None,
     ) -> tuple[MergedDocument, list[StitchDecision]]:
         """Run Level 1 Healing -> Level 2 Deterministic Suffix-Prefix Dedup ->
         Level 3 Optional Sync Arbiter -> Global Heading Normalization & Always-Crop Figures."""
@@ -230,6 +237,21 @@ class DocumentStitcher:
             photo_enhance=photo_enhance,
         )
 
+        privacy_view = _apply_privacy_postprocessing(
+            merged_blocks,
+            job_id=job_id,
+            effective_source=effective_source,
+            assets_dir=assets_dir,
+            sanitized=sanitized,
+            keyframes_by_id=crop_keyframes,
+            frame_unreadable_regions=frame_unreadable_regions,
+            content_loss_frame_ids=content_loss_frame_ids,
+            semantic_policy=semantic_policy,
+            visual_config=visual_config,
+            warnings=warnings,
+            privacy_view=privacy_view,
+        )
+
         title = ""
         for blk in merged_blocks:
             if blk.block_type == BlockType.HEADING and blk.text.strip():
@@ -251,3 +273,127 @@ class DocumentStitcher:
             privacy_view=privacy_view,
         )
         return doc, decisions
+
+
+def _apply_privacy_postprocessing(
+    merged_blocks: list[DocumentBlock],
+    *,
+    job_id: str,
+    effective_source: str,
+    assets_dir: Path | None,
+    sanitized: bool,
+    keyframes_by_id: Mapping[str, KeyframeRecord] | None,
+    frame_unreadable_regions: Mapping[str, Sequence[NormBBox]] | None,
+    content_loss_frame_ids: Collection[str] | None,
+    semantic_policy: Any | None,
+    visual_config: VisualDetectionConfig | None,
+    warnings: list[str],
+    privacy_view: PrivacyViewMetadata | None,
+) -> PrivacyViewMetadata | None:
+    """Quarantine unsafe figure crops and propagate PR-009 uncertainty across all blocks."""
+    from video_scribe.privacy.visual_detector import inspect_cropped_figure_z1
+
+    if sanitized and assets_dir is not None:
+        assets_root = assets_dir.resolve()
+        regions_by_frame = frame_unreadable_regions or {}
+        for block in merged_blocks:
+            if (
+                block.block_type != BlockType.FIGURE
+                or not block.figure_asset_path
+                or block.figure_bbox is None
+            ):
+                continue
+            crop_path = Path(block.figure_asset_path)
+            if not crop_path.is_absolute():
+                if crop_path.parts and crop_path.parts[0] == assets_dir.name:
+                    crop_path = assets_dir.parent / crop_path
+                else:
+                    crop_path = assets_dir / crop_path
+            try:
+                resolved = crop_path.resolve()
+                resolved.relative_to(assets_root)
+            except (OSError, ValueError):
+                continue
+            if not resolved.is_file():
+                continue
+            frame_ids = block.provenance.frame_ids if block.provenance else []
+            frame_id = block.figure_frame_id or (frame_ids[-1] if frame_ids else "")
+            if not frame_id:
+                continue
+            record = (keyframes_by_id or {}).get(frame_id)
+            frame_size = (
+                (record.width, record.height)
+                if record is not None
+                else (1, 1)
+            )
+            try:
+                crop_bytes = resolved.read_bytes()
+                crop_res = inspect_cropped_figure_z1(
+                    crop_bytes,
+                    frame_source=SourceRef(
+                        job_id=job_id,
+                        source_id=effective_source,
+                        frame_id=frame_id,
+                    ),
+                    figure_bbox=block.figure_bbox,
+                    frame_size=frame_size,
+                    frame_unreadable_regions=tuple(regions_by_frame.get(frame_id, ())),
+                    visual_config=visual_config,
+                    semantic_policy=semantic_policy,
+                )
+            except Exception as exc:
+                block.redaction_uncertain = True
+                warnings.append(
+                    f"Figure crop inspection failed for frame {frame_id} "
+                    f"({type(exc).__name__}); marked redaction_uncertain"
+                )
+                continue
+            if not crop_res.safe_to_emit:
+                try:
+                    resolved.unlink()
+                except OSError as exc:
+                    warnings.append(
+                        f"Quarantined figure crop for frame {frame_id} but could not "
+                        f"delete it ({type(exc).__name__}); marked redaction_uncertain"
+                    )
+                else:
+                    warnings.append(
+                        f"Quarantined figure crop for frame {frame_id}: protected "
+                        "content detected inside crop; marked redaction_uncertain"
+                    )
+                block.figure_asset_path = None
+                block.redaction_uncertain = True
+            elif crop_res.redaction_uncertain:
+                block.redaction_uncertain = True
+
+    loss_ids = set(content_loss_frame_ids or ())
+    for block in merged_blocks:
+        text_hit = "[REDACTED" in (block.text or "")
+        if not text_hit:
+            text_hit = any("[REDACTED" in cell for cell in block.table_headers)
+        if not text_hit:
+            text_hit = any(
+                "[REDACTED" in cell
+                for row in block.table_rows
+                for cell in row
+            )
+        frame_hit = bool(
+            loss_ids
+            and block.provenance is not None
+            and loss_ids.intersection(block.provenance.frame_ids)
+        )
+        if text_hit or frame_hit:
+            block.redaction_uncertain = True
+
+    if privacy_view is None:
+        return None
+    existing = list(privacy_view.unverified_block_ids)
+    uncertain_ids = [
+        block.block_id
+        for block in merged_blocks
+        if block.redaction_uncertain and block.block_id
+    ]
+    merged_ids = tuple(dict.fromkeys((*existing, *uncertain_ids)))
+    if merged_ids != privacy_view.unverified_block_ids:
+        return privacy_view.model_copy(update={"unverified_block_ids": merged_ids})
+    return privacy_view

@@ -571,6 +571,7 @@ def parse_blocks_payload(
                 truncated_top=bool(raw.get("truncated_top", False)),
                 truncated_bottom=bool(raw.get("truncated_bottom", False)),
                 continued_from_prev=bool(raw.get("continued_from_prev", False)),
+                redaction_uncertain=bool(raw.get("redaction_uncertain", False)),
                 provenance=ProvenanceRef(
                     frame_ids=provenance_frame_ids,
                     timestamp_start=provenance_start,
@@ -900,14 +901,35 @@ class OpenAIVLMRecognizer:
             return self._encode_sanitized_frame(record.frame_id)
         return self._encode_image(Path(record.image_path))
 
+    def _redacted_frame_regions(
+        self, keyframes: Sequence[KeyframeRecord]
+    ) -> dict[int, int]:
+        regions: dict[int, int] = {}
+        for index, record in enumerate(keyframes):
+            artifact = self.sanitized_artifacts.get(record.frame_id)
+            if isinstance(artifact, PreparedFrameArtifact):
+                count = len(artifact.artifact_ref.unreadable_regions)
+                if count:
+                    regions[index] = count
+        return regions
+
     def _build_messages(
         self,
         batch_index: int,
         keyframes: Sequence[KeyframeRecord],
         anchor: BatchAnchorContext | None,
     ) -> list[dict[str, Any]]:
+        redacted_frame_regions = self._redacted_frame_regions(keyframes)
         content: list[dict[str, Any]] = [
-            {"type": "text", "text": build_user_prompt(batch_index, keyframes, anchor)}
+            {
+                "type": "text",
+                "text": build_user_prompt(
+                    batch_index,
+                    keyframes,
+                    anchor,
+                    redacted_frame_regions=redacted_frame_regions or None,
+                ),
+            }
         ]
         for index, record in enumerate(keyframes):
             content.append(

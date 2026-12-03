@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from video_scribe.schemas.document_ir import (
     BatchAnchorContext,
@@ -83,6 +83,8 @@ def build_user_prompt(
     batch_index: int,
     keyframes: Sequence[KeyframeRecord],
     anchor: BatchAnchorContext | None = None,
+    *,
+    redacted_frame_regions: Mapping[int, int] | None = None,
 ) -> str:
     """Build the user message accompanying the batch keyframe images."""
     lines = [
@@ -110,6 +112,31 @@ def build_user_prompt(
                 f"- open code block language: {anchor.open_code_language} "
                 "(continue the code, do not repeat lines)"
             )
+    if redacted_frame_regions:
+        lines.append("")
+        lines.append("REDACTION NOTICE")
+        lines.append(
+            "Some frames contain masked redaction regions. Treat every masked, redacted, "
+            "or occluded area as unavailable content:"
+        )
+        lines.append(
+            "- Do not guess or fabricate any text, table cell, equation, figure label, "
+            "or value inside a masked region."
+        )
+        lines.append(
+            "- If a block overlaps a masked region, transcribe only the visible parts and "
+            "write [REDACTED] for the occluded span."
+        )
+        lines.append(
+            '- Add "redaction_uncertain": true to every block that overlaps a masked region.'
+        )
+        lines.append(
+            "Frames with masked regions: "
+            + "; ".join(
+                f"Frame {index} ({count} region(s))"
+                for index, count in sorted(redacted_frame_regions.items())
+            )
+        )
     lines.append("")
     lines.append(
         "Transcribe all document content in reading order and return the JSON object now."

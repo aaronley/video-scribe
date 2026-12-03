@@ -7,7 +7,6 @@ sanitized Z1 artifact store with strict containment checks.
 
 from __future__ import annotations
 
-import json
 import mimetypes
 import os
 from collections.abc import Mapping, Sequence
@@ -29,14 +28,12 @@ from video_scribe.privacy import (
     ManualRedactionBox,
     PrivacyPolicyEngine,
     build_job_audit_summary,
-    redact_secrets_from_mapping,
 )
 from video_scribe.privacy.engine import FramePrepareInput, PrivacyEngine
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     MarkCategory,
     PrivacyDecision,
-    PrivacyFinding,
     ReasonCode,
     RequestPurpose,
     SourceClassification,
@@ -44,6 +41,35 @@ from video_scribe.schemas.privacy import (
 )
 from video_scribe.state.store import JobStore
 from video_scribe.web.job_models import _validate_studio_job_id
+from video_scribe.web.privacy_review_helpers import (
+    build_frame_entries,
+    build_quality_summary,
+    coerce_manual_boxes,
+    manual_boxes_payload,
+    semantic_policy_summary,
+    stale_z1,
+)
+from video_scribe.web.privacy_review_helpers import (
+    finding_payload as _finding_payload,
+)
+from video_scribe.web.privacy_review_helpers import (
+    load_approval_rows as _load_approval_rows,
+)
+from video_scribe.web.privacy_review_helpers import (
+    load_authorization_rows as _load_authorization_rows,
+)
+from video_scribe.web.privacy_review_helpers import (
+    load_validation_rows as _load_validation_rows,
+)
+from video_scribe.web.privacy_review_helpers import (
+    parse_enum_list as _parse_enum_list,
+)
+from video_scribe.web.privacy_review_helpers import (
+    validate_destinations_and_purposes as _validate_destinations_and_purposes,
+)
+from video_scribe.web.privacy_review_helpers import (
+    view_payload as _view_payload,
+)
 
 PRIVACY_LIMITATION_STATEMENT = (
     "Privacy Shield minimizes risk but cannot guarantee absolute anonymization. "
@@ -221,85 +247,6 @@ def _open_store(work_root: Path | str, job_id: str) -> tuple[Path, JobStore]:
     return work_dir, JobStore(work_dir)
 
 
-def _finding_payload(finding: PrivacyFinding) -> dict[str, Any]:
-    bbox = finding.bbox_norm
-    return {
-        "finding_id": finding.finding_id,
-        "source_id": finding.source.source_id,
-        "frame_id": finding.source.frame_id,
-        "page_index": finding.source.page_index,
-        "category": finding.category.value,
-        "confidence": finding.confidence,
-        "bbox_norm": list(bbox) if bbox is not None else None,
-        "detector_id": finding.detector_id,
-        "detector_version": finding.detector_version,
-        "reason": finding.policy_reason.value if finding.policy_reason else None,
-    }
-
-
-def _load_authorization_rows(store: JobStore, job_id: str) -> list[dict[str, Any]]:
-    with store.session() as connection:
-        rows = connection.execute(
-            "SELECT * FROM privacy_authorizations WHERE job_id = ? "
-            "ORDER BY issued_at_utc ASC, authorization_id ASC",
-            (job_id,),
-        ).fetchall()
-    payloads: list[dict[str, Any]] = []
-    for row in rows:
-        data = dict(row)
-        try:
-            raw = json.loads(str(data.pop("payload_json", "{}")))
-        except ValueError:
-            raw = {}
-        if isinstance(raw, dict):
-            data.update(raw)
-        payloads.append(redact_secrets_from_mapping(data))
-    return payloads
-
-
-def _load_approval_rows(store: JobStore, job_id: str) -> list[dict[str, Any]]:
-    with store.session() as connection:
-        rows = connection.execute(
-            "SELECT approval_id, purpose, destination_id, model_id, request_sha256, "
-            "policy_fingerprint, authorization_id, validation_id, dispatch_state, "
-            "issued_at_utc, expires_at_utc, consumed_at_utc "
-            "FROM privacy_approvals WHERE job_id = ? "
-            "ORDER BY issued_at_utc ASC, approval_id ASC",
-            (job_id,),
-        ).fetchall()
-    return [dict(row) for row in rows]
-
-
-def _load_validation_rows(store: JobStore, job_id: str) -> list[dict[str, Any]]:
-    with store.session() as connection:
-        rows = connection.execute(
-            "SELECT * FROM privacy_validations WHERE job_id = ? "
-            "ORDER BY checked_at_utc ASC, validation_id ASC",
-            (job_id,),
-        ).fetchall()
-    payloads: list[dict[str, Any]] = []
-    for row in rows:
-        data = dict(row)
-        raw_codes = data.pop("reason_codes_json", "[]")
-        try:
-            codes = json.loads(str(raw_codes))
-        except ValueError:
-            codes = []
-        data["reason_codes"] = codes if isinstance(codes, list) else []
-        payloads.append(data)
-    return payloads
-
-
-def _view_payload(store: JobStore) -> dict[str, Any] | None:
-    try:
-        document = store.load_merged_document()
-    except Exception:
-        return None
-    if document is None or document.privacy_view is None:
-        return None
-    return document.privacy_view.model_dump(mode="json")
-
-
 def get_effective_privacy_policy_payload(config_dir: Path | str | None) -> dict[str, Any]:
     """Return a sanitized summary of the effective privacy and org policy."""
     try:
@@ -339,6 +286,7 @@ def get_effective_privacy_policy_payload(config_dir: Path | str | None) -> dict[
         "checks": config.checks.model_dump(mode="json"),
         "retention": config.retention.model_dump(mode="json"),
         "approved_destinations": destinations,
+        "semantic_policy_summary": semantic_policy_summary(config.semantic),
         "limitation_statement": PRIVACY_LIMITATION_STATEMENT,
         "limitations": [
             "Sanitization reduces, but does not eliminate, re-identification risk.",
@@ -352,6 +300,7 @@ def get_job_privacy_payload(work_root: Path | str, job_id: str) -> dict[str, Any
     """Read the local privacy state for one job; never returns plaintext secrets."""
     _, store = _open_store(work_root, job_id)
     record = store.load_privacy_job(job_id)
+    refs = store.list_privacy_artifact_refs(job_id)
     findings = [_finding_payload(f) for f in store.list_privacy_findings(job_id)]
     artifacts = [
         {
@@ -363,10 +312,44 @@ def get_job_privacy_payload(work_root: Path | str, job_id: str) -> dict[str, Any
             "sha256": row.get("sha256"),
             "size_bytes": row.get("size_bytes"),
             "policy_fingerprint": row.get("policy_fingerprint"),
+            "manual_boxes_sha256": row.get("manual_boxes_sha256"),
+            "unreadable_regions": row.get("unreadable_regions") or [],
         }
-        for row in store.list_privacy_artifact_refs(job_id)
+        for row in refs
     ]
     privacy_block = record or {}
+    keyframes = store.load_keyframes()
+    persisted_boxes, computed_sha = store.load_privacy_manual_boxes(job_id)
+    boxes_sha = str(privacy_block.get("manual_boxes_sha256") or computed_sha)
+    boxes_payload = manual_boxes_payload(persisted_boxes)
+    policy_fingerprint = str(privacy_block.get("policy_fingerprint") or "")
+    frames = build_frame_entries(
+        keyframes,
+        refs,
+        findings,
+        boxes_payload,
+        job_id=job_id,
+        policy_fingerprint=policy_fingerprint,
+        manual_sha=boxes_sha,
+    )
+    is_stale = bool(
+        record is None
+        if not keyframes
+        else stale_z1(
+            keyframes,
+            refs,
+            policy_fingerprint=policy_fingerprint,
+            manual_sha=boxes_sha,
+        )
+    )
+    quality_summary = build_quality_summary(
+        keyframes,
+        refs,
+        findings,
+        frames,
+        policy_fingerprint=policy_fingerprint,
+        manual_sha=boxes_sha,
+    )
     return {
         "job_id": job_id,
         "active": record is not None,
@@ -374,9 +357,14 @@ def get_job_privacy_payload(work_root: Path | str, job_id: str) -> dict[str, Any
         "privacy_mode": privacy_block.get("privacy_mode"),
         "state": privacy_block.get("state"),
         "source_classification": privacy_block.get("source_classification"),
-        "policy_fingerprint": privacy_block.get("policy_fingerprint"),
+        "policy_fingerprint": policy_fingerprint or None,
         "findings": findings,
         "artifacts": artifacts,
+        "frames": frames,
+        "manual_boxes": boxes_payload,
+        "manual_boxes_sha256": boxes_sha,
+        "stale_z1": is_stale,
+        "quality_summary": quality_summary,
         "validations": _load_validation_rows(store, job_id),
         "authorizations": _load_authorization_rows(store, job_id),
         "approvals": _load_approval_rows(store, job_id),
@@ -389,36 +377,25 @@ def get_job_privacy_payload(work_root: Path | str, job_id: str) -> dict[str, Any
 def _coerce_manual_boxes(
     manual_boxes: Sequence[ManualRedactionBox | Mapping[str, Any]] | None,
 ) -> tuple[ManualRedactionBox, ...]:
-    from video_scribe.schemas.document_ir import NormBBox
+    """Backwards-compatible wrapper around the hardened validator."""
+    return coerce_manual_boxes(manual_boxes)
 
-    boxes: list[ManualRedactionBox] = []
-    for item in manual_boxes or ():
-        if isinstance(item, ManualRedactionBox):
-            boxes.append(item)
-        else:
-            raw_bbox = item.get("bbox_norm") or item.get("bbox")
-            if raw_bbox is None and all(k in item for k in ("x1", "y1", "x2", "y2")):
-                raw_bbox = {k: item[k] for k in ("x1", "y1", "x2", "y2")}
-            if raw_bbox is None:
-                raise ValueError("manual redaction box requires bbox_norm")
-            if isinstance(raw_bbox, NormBBox):
-                bbox = raw_bbox
-            elif isinstance(raw_bbox, Mapping):
-                bbox = NormBBox.model_validate(dict(raw_bbox))
-            else:
-                coords = [float(v) for v in raw_bbox]
-                if len(coords) != 4:
-                    raise ValueError("bbox_norm sequence must have 4 coordinates")
-                bbox = NormBBox(x1=coords[0], y1=coords[1], x2=coords[2], y2=coords[3])
-            boxes.append(
-                ManualRedactionBox(
-                    bbox_norm=bbox,
-                    category=MarkCategory(str(item.get("category") or MarkCategory.VIS_TEXT)),
-                    frame_id=str(item["frame_id"]) if item.get("frame_id") else None,
-                    label=str(item.get("label") or ""),
-                )
-            )
-    return tuple(boxes)
+
+def save_job_privacy_boxes(
+    work_root: Path | str,
+    job_id: str,
+    *,
+    manual_boxes: Sequence[ManualRedactionBox | Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    """Persist manual boxes and invalidate any stale Z1/authorization state."""
+    boxes = _coerce_manual_boxes(manual_boxes)
+    _, store = _open_store(work_root, job_id)
+    sha, changed = store.save_privacy_manual_boxes(job_id, boxes)
+    payload = get_job_privacy_payload(work_root, job_id)
+    payload["manual_boxes_sha256"] = sha
+    payload["stale_z1"] = True
+    payload["boxes_changed"] = changed
+    return payload
 
 
 def prepare_job_privacy(
@@ -432,6 +409,15 @@ def prepare_job_privacy(
 ) -> dict[str, Any]:
     """Build local Z1 candidates for a job.  This function performs zero egress."""
     work_dir, store = _open_store(work_root, job_id)
+    if policy_overrides:
+        semantic_override = policy_overrides.get("semantic")
+        if "logo_template_paths" in policy_overrides or (
+            isinstance(semantic_override, Mapping)
+            and "logo_template_paths" in semantic_override
+        ):
+            raise ValueError(
+                "policy_overrides may not change logo_template_paths"
+            )
     from video_scribe.privacy.policy import resolve_effective_job_privacy_config
 
     base_policy = (
@@ -457,7 +443,13 @@ def prepare_job_privacy(
     keyframes = store.load_keyframes()
     if not keyframes:
         raise ValueError("job has no local keyframes to sanitize")
-    boxes = _coerce_manual_boxes(manual_boxes)
+    if manual_boxes is not None:
+        boxes = _coerce_manual_boxes(manual_boxes)
+        boxes_sha, _boxes_changed = store.save_privacy_manual_boxes(job_id, boxes)
+    else:
+        loaded_boxes, loaded_sha = store.load_privacy_manual_boxes(job_id)
+        boxes = tuple(loaded_boxes)
+        boxes_sha = loaded_sha
     frames = []
     for index, record in enumerate(keyframes):
         image_path = Path(record.image_path)
@@ -508,8 +500,7 @@ def prepare_job_privacy(
         policy_fingerprint=outcome.policy_fingerprint,
         policy_snapshot=policy.model_dump(mode="json"),
     )
-    if outcome.findings:
-        store.save_privacy_findings(job_id, outcome.findings)
+    store.replace_privacy_findings(job_id, outcome.findings)
     with store.session():
         store.delete_privacy_artifact_refs(job_id, zone="Z1")
         for artifact in outcome.artifacts:
@@ -518,7 +509,11 @@ def prepare_job_privacy(
             except ValueError:
                 rel_path = os.path.relpath(artifact.output_path, work_dir).replace(os.sep, "/")
             store.save_privacy_artifact_ref(
-                artifact.artifact_ref, job_id=job_id, zone="Z1", rel_path=rel_path
+                artifact.artifact_ref,
+                job_id=job_id,
+                zone="Z1",
+                rel_path=rel_path,
+                manual_boxes_sha256=boxes_sha,
             )
     if outcome.validation is not None:
         store.save_privacy_validation(outcome.validation, job_id=job_id)
@@ -535,45 +530,6 @@ def prepare_job_privacy(
     payload["decision"] = outcome.decision.value
     payload["reason_codes"] = [code.value for code in outcome.reason_codes]
     return payload
-
-
-def _parse_enum_list(
-    values: Sequence[str] | str | None, enum_type: type[Any], *, field: str
-) -> tuple[Any, ...]:
-    if values is None:
-        return ()
-    raw_values = [values] if isinstance(values, str) else list(values)
-    parsed: list[Any] = []
-    for value in raw_values:
-        try:
-            parsed.append(enum_type(str(value)))
-        except ValueError as exc:
-            raise ValueError(f"invalid {field}: {value!r}") from exc
-    return tuple(dict.fromkeys(parsed))
-
-
-def _validate_destinations_and_purposes(
-    policy_engine: PrivacyPolicyEngine,
-    destination_ids: Sequence[str],
-    purposes: Sequence[RequestPurpose],
-) -> None:
-    if not destination_ids:
-        raise ValueError("at least one allowed destination id is required")
-    if not purposes:
-        raise ValueError("at least one allowed purpose is required")
-    destinations = {
-        destination.destination_id: destination
-        for destination in policy_engine.approved_destinations
-    }
-    for destination_id in destination_ids:
-        destination = destinations.get(destination_id)
-        if destination is None:
-            raise ValueError(f"destination {destination_id!r} is not approved by policy")
-        allowed = set(destination.allowed_purposes)
-        if allowed and any(purpose not in allowed for purpose in purposes):
-            raise ValueError(
-                f"destination {destination_id!r} does not allow every requested purpose"
-            )
 
 
 def approve_job_privacy(
@@ -593,6 +549,19 @@ def approve_job_privacy(
     record = store.load_privacy_job(job_id)
     if record is None:
         raise ValueError("privacy job has not been prepared locally")
+    keyframes = store.load_keyframes()
+    refs = store.list_privacy_artifact_refs(job_id)
+    _boxes, current_sha = store.load_privacy_manual_boxes(job_id)
+    current_fingerprint = str(record.get("policy_fingerprint") or "")
+    if not keyframes or stale_z1(
+        keyframes,
+        refs,
+        policy_fingerprint=current_fingerprint,
+        manual_sha=current_sha,
+    ):
+        raise ValueError(
+            "sanitized Z1 artifacts are stale; run local prepare before approving"
+        )
     from video_scribe.privacy.policy import resolve_effective_job_privacy_config
 
     base_policy = (
@@ -735,12 +704,14 @@ def resolve_privacy_preview_image(
         raise ValueError("invalid frame id")
     if normalized_zone == "z1":
         for row in store.list_privacy_artifact_refs(job_id):
+            if str(row.get("zone") or "").upper() != "Z1":
+                continue
             if str(row.get("frame_id") or "") != safe_frame_id:
                 continue
             rel_path = Path(str(row.get("rel_path") or ""))
             candidate = (work_dir / rel_path).resolve()
             if not candidate.is_relative_to(work_dir) or not candidate.is_file():
-                break
+                continue
             mime, _ = mimetypes.guess_type(candidate.name)
             return "ok", candidate, mime or "application/octet-stream"
         return "not_found", None, None
@@ -794,6 +765,11 @@ def get_job_privacy_report_payload(
         "egress": {"events": egress_events, "total": sum(egress_events.values())},
         "destinations": destinations,
         "findings": payload.get("findings") or [],
+        "frames": payload.get("frames") or [],
+        "manual_boxes": payload.get("manual_boxes") or [],
+        "manual_boxes_sha256": payload.get("manual_boxes_sha256") or "",
+        "stale_z1": bool(payload.get("stale_z1")),
+        "quality_summary": payload.get("quality_summary") or {},
         "validations": payload.get("validations") or [],
         "view": payload.get("view"),
         "limitation_statement": PRIVACY_LIMITATION_STATEMENT,
@@ -861,5 +837,6 @@ __all__ = [
     "prepare_job_privacy",
     "resolve_privacy_preview_image",
     "revoke_job_privacy",
+    "save_job_privacy_boxes",
     "sanitize_job_source_name_if_private",
 ]

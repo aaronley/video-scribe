@@ -9,11 +9,11 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
 from video_scribe.cancellation import CancelToken
-from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
 from video_scribe.privacy.metadata import (
     _maybe_register_heif,
     strip_image_metadata,
@@ -38,6 +38,9 @@ from video_scribe.schemas.privacy import (
     SourceRef,
 )
 
+if TYPE_CHECKING:
+    from video_scribe.ingest.enhance import EnhanceMode
+
 __all__ = [
     "LocalOcrProvider",
     "OcrTextBox",
@@ -45,6 +48,7 @@ __all__ = [
     "sanitize_text",
     "transform_bbox_chain",
     "transform_bbox_step",
+    "verify_transform_chain_consistency",
 ]
 
 _OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -240,6 +244,124 @@ def transform_bbox_chain(
     return current
 
 
+def _validate_step_matrix(step: CoordinateTransformStep) -> None:
+    matrix = step.matrix
+    if matrix is None:
+        return
+    if len(matrix) not in (6, 9) or not all(math.isfinite(v) for v in matrix):
+        raise PrivacyValidationError(
+            f"Transform step {step.transform_id!r} has invalid or non-finite matrix",
+            reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+        )
+    if len(matrix) == 6:
+        det = matrix[0] * matrix[4] - matrix[1] * matrix[3]
+    else:
+        m00, m01, m02, m10, m11, m12, m20, m21, m22 = matrix
+        det = (
+            m00 * (m11 * m22 - m12 * m21)
+            - m01 * (m10 * m22 - m12 * m20)
+            + m02 * (m10 * m21 - m11 * m20)
+        )
+    if not math.isfinite(det) or abs(det) <= 1e-12:
+        raise PrivacyValidationError(
+            f"Transform step {step.transform_id!r} has singular/degenerate matrix (det={det})",
+            reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+        )
+
+
+def _validate_crop_bounds(step: CoordinateTransformStep) -> None:
+    if step.kind not in {"roi_crop", "figure_crop"}:
+        return
+    sw, sh = float(step.src_size[0]), float(step.src_size[1])
+    params = step.params
+
+    for norm_key in ("crop_box_norm", "roi_norm"):
+        if norm_key in params:
+            raw = params[norm_key]
+            if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+                raise PrivacyValidationError(
+                    f"Transform step {step.transform_id!r} has malformed {norm_key}",
+                    reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                )
+            vals = [float(v) for v in raw]
+            if not all(math.isfinite(v) for v in vals):
+                raise PrivacyValidationError(
+                    f"Transform step {step.transform_id!r} has non-finite {norm_key}",
+                    reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                )
+            x1, y1, x2, y2 = vals
+            if x1 < 0.0 or y1 < 0.0 or x2 > 1.0 or y2 > 1.0 or x2 <= x1 or y2 <= y1:
+                raise PrivacyValidationError(
+                    f"Transform step {step.transform_id!r} has invalid {norm_key} bounds {vals}",
+                    reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                )
+
+    if "crop_box_px" in params:
+        raw_px = params["crop_box_px"]
+        if not isinstance(raw_px, (list, tuple)) or len(raw_px) != 4:
+            raise PrivacyValidationError(
+                f"Transform step {step.transform_id!r} has malformed crop_box_px",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+            )
+        vals_px = [float(v) for v in raw_px]
+        if not all(math.isfinite(v) for v in vals_px):
+            raise PrivacyValidationError(
+                f"Transform step {step.transform_id!r} has non-finite crop_box_px",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+            )
+        px1, py1, px2, py2 = vals_px
+        if px1 < 0.0 or py1 < 0.0 or px2 > sw or py2 > sh or px2 <= px1 or py2 <= py1:
+            raise PrivacyValidationError(
+                f"Transform step {step.transform_id!r} has invalid crop_box_px bounds {vals_px}",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+            )
+
+    if all(k in params for k in ("x1", "y1", "x2", "y2")):
+        raw_xy = (params["x1"], params["y1"], params["x2"], params["y2"])
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in raw_xy):
+            raise PrivacyValidationError(
+                f"Transform step {step.transform_id!r} has non-numeric crop bounds",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+            )
+        x1, y1, x2, y2 = (float(v) for v in raw_xy if isinstance(v, (int, float)))
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+            raise PrivacyValidationError(
+                f"Transform step {step.transform_id!r} has non-finite crop bounds",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+            )
+        is_px = params.get("unit") == "px" or max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.0
+        max_w = sw if is_px else 1.0
+        max_h = sh if is_px else 1.0
+        if x1 < 0.0 or y1 < 0.0 or x2 > max_w or y2 > max_h or x2 <= x1 or y2 <= y1:
+            raise PrivacyValidationError(
+                f"Transform step {step.transform_id!r} has invalid crop bounds",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+            )
+
+
+def verify_transform_chain_consistency(steps: Sequence[CoordinateTransformStep]) -> None:
+    """Validate dimension chaining, finite invertible matrices, and clean crop bounds."""
+    for idx, step in enumerate(steps):
+        if step.src_size[0] <= 0 or step.src_size[1] <= 0:
+            raise PrivacyValidationError(
+                f"Transform step {step.transform_id!r} must have positive src_size",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+            )
+        if step.dst_size[0] <= 0 or step.dst_size[1] <= 0:
+            raise PrivacyValidationError(
+                f"Transform step {step.transform_id!r} must have positive dst_size",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+            )
+        if idx > 0 and steps[idx - 1].dst_size != step.src_size:
+            raise PrivacyValidationError(
+                f"Transform chain dimension mismatch at step {idx} ({step.transform_id!r}): "
+                f"prev dst_size={steps[idx - 1].dst_size} != src_size={step.src_size}",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+            )
+        _validate_step_matrix(step)
+        _validate_crop_bounds(step)
+
+
 def _project_from_chain(
     bbox: NormBBox,
     chain: Sequence[CoordinateTransformStep],
@@ -298,7 +420,7 @@ def sanitize_frame_to_z1(
     artifact_id: str | None = None,
     image_format: str = "PNG",
     quality: int = 92,
-    enhance_mode: EnhanceMode | str = EnhanceMode.AUTO,
+    enhance_mode: EnhanceMode | str = "auto",
     enable_deskew: bool = True,
     max_image_long_edge: int | None = None,
     redaction_boxes: Sequence[NormBBox] = (),
@@ -417,6 +539,8 @@ def sanitize_frame_to_z1(
             cancel_token.raise_if_cancelled()
 
         # ADR-04 / RT-11: enhance (including deskew) inside Z1 BEFORE validation & freeze
+        from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
+
         parsed_enhance = (
             enhance_mode
             if isinstance(enhance_mode, EnhanceMode)
@@ -475,6 +599,7 @@ def sanitize_frame_to_z1(
                 parent_id = tf_id
 
         full_chain = tuple(upstream_transforms) + tuple(local_steps)
+        verify_transform_chain_consistency(full_chain)
 
         # Project all authorized non-protected redaction boxes into Z1 coordinates
         projected_boxes: list[NormBBox] = []

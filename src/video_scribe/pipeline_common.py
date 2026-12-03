@@ -6,7 +6,7 @@ import inspect
 import json
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +19,7 @@ from video_scribe.ingest.extractor import RoiDetectorFn
 from video_scribe.privacy.engine import FramePrepareInput
 from video_scribe.privacy.gateway import PrivacyGateway
 from video_scribe.privacy.models import (
+    ManualRedactionBox,
     PreparedFrameArtifact,
     PrivacyContext,
     PrivacyDecision,
@@ -31,6 +32,7 @@ from video_scribe.schemas.export import ExportOptions, ExportResult
 from video_scribe.schemas.pipeline import JobManifest, StageName
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
+    ReasonCode,
     RequestPurpose,
     SourceClassification,
     SourceRef,
@@ -480,8 +482,11 @@ def _raise_privacy_block(
 
 
 def _privacy_frame_inputs(
-    manifest: JobManifest, keyframes: Sequence[KeyframeRecord]
+    manifest: JobManifest,
+    keyframes: Sequence[KeyframeRecord],
+    manual_boxes_by_frame: Mapping[str, Sequence[ManualRedactionBox]] | None = None,
 ) -> list[FramePrepareInput]:
+    boxes_by_frame = manual_boxes_by_frame or {}
     return [
         FramePrepareInput(
             image_path=Path(record.image_path),
@@ -492,6 +497,7 @@ def _privacy_frame_inputs(
                 page_index=record.seq_index,
                 timestamp_ms=int(round(record.timestamp_sec * 1000.0)),
             ),
+            manual_boxes=tuple(boxes_by_frame.get(record.frame_id, ())),
         )
         for record in keyframes
     ]
@@ -546,6 +552,9 @@ def _prepare_missing_z1_artifacts(
     base_url: str,
     fingerprint: str,
     cancel_token: CancelToken | None,
+    manual_boxes_by_frame: Mapping[str, Sequence[ManualRedactionBox]] | None = None,
+    manual_boxes_sha256: str = "",
+    ocr_provider: Any | None = None,
 ) -> dict[str, PreparedFrameArtifact]:
     from video_scribe.privacy.engine import PrivacyEngine
     from video_scribe.privacy.models import PrivacyError
@@ -555,8 +564,9 @@ def _prepare_missing_z1_artifacts(
     engine = PrivacyEngine(
         policy_engine=policy,
         validator=PrivacyValidator(policy, config=privacy_config),
+        ocr_provider=ocr_provider,
     )
-    frames = _privacy_frame_inputs(manifest, missing_keyframes)
+    frames = _privacy_frame_inputs(manifest, missing_keyframes, manual_boxes_by_frame)
     try:
         outcome = engine.prepare_job(
             job_id=manifest.job_id,
@@ -581,6 +591,7 @@ def _prepare_missing_z1_artifacts(
             outcome.decision, outcome.reason_codes,
         )
     built: dict[str, PreparedFrameArtifact] = {}
+    store.save_privacy_findings(manifest.job_id, outcome.findings)
     for artifact in outcome.artifacts:
         if not artifact.artifact_ref.frame_id:
             continue
@@ -594,6 +605,7 @@ def _prepare_missing_z1_artifacts(
             job_id=manifest.job_id,
             zone="Z1",
             rel_path=rel_path,
+            manual_boxes_sha256=manual_boxes_sha256,
         )
     return built
 
@@ -623,12 +635,6 @@ def _prepare_privacy_stage(
     if not privacy_config.enabled:
         return None
     policy = PrivacyPolicyEngine(privacy_config)
-    gateway = PrivacyGateway(
-        store=store,
-        policy_engine=policy,
-        config=privacy_config,
-        cancel_token=cancel_token,
-    )
     authorization = getattr(host, "privacy_authorization", None) or (
         load_active_job_authorization(store, manifest.job_id)
     )
@@ -637,6 +643,19 @@ def _prepare_privacy_stage(
     )
     fingerprint = policy.policy_fingerprint
 
+    # P0-1: read persisted findings/manual boxes BEFORE any write that could
+    # downgrade the job or erase the evidence that must keep it blocked.
+    persisted_findings = store.list_privacy_findings(manifest.job_id)
+    persisted_boxes, persisted_boxes_sha = store.load_privacy_manual_boxes(manifest.job_id)
+
+    gateway = PrivacyGateway(
+        store=store,
+        policy_engine=policy,
+        config=privacy_config,
+        cancel_token=cancel_token,
+        inner_async_transport=getattr(host, "privacy_gateway_transport", None),
+        dns_resolver=getattr(host, "privacy_dns_resolver", None),
+    )
     store.upsert_privacy_job(
         job_id=manifest.job_id,
         privacy_mode=privacy_config.mode,
@@ -647,9 +666,8 @@ def _prepare_privacy_stage(
     )
     try:
         evaluation = policy.evaluate_findings(
-            (),
-            source_classification=source_classification,
-            authorization=authorization,
+            tuple(persisted_findings),
+            source_classification=source_classification, authorization=authorization,
             purpose=RequestPurpose.RECOGNIZE_BATCH,
         )
     except PrivacyError as exc:
@@ -671,8 +689,15 @@ def _prepare_privacy_stage(
         RequestPurpose.RECOGNIZE_BATCH,
     )
     reused = load_verified_z1_artifacts(
-        store, manifest.job_id, policy_fingerprint=fingerprint
+        store,
+        manifest.job_id,
+        policy_fingerprint=fingerprint,
+        expected_manual_boxes_sha256=persisted_boxes_sha,
     )
+    boxes_by_frame: dict[str, list[ManualRedactionBox]] = {}
+    for box in persisted_boxes:
+        if box.frame_id:
+            boxes_by_frame.setdefault(box.frame_id, []).append(box)
     missing_keyframes = [kf for kf in keyframes if kf.frame_id not in reused]
     artifacts: dict[str, PreparedFrameArtifact] = {
         kf.frame_id: reused[kf.frame_id] for kf in keyframes if kf.frame_id in reused
@@ -680,18 +705,17 @@ def _prepare_privacy_stage(
     if missing_keyframes:
         artifacts.update(
             _prepare_missing_z1_artifacts(
-                store=store,
-                manifest=manifest,
+                store=store, manifest=manifest,
                 missing_keyframes=missing_keyframes,
-                policy=policy,
-                privacy_config=privacy_config,
+                policy=policy, privacy_config=privacy_config,
                 source_classification=source_classification,
                 authorization=authorization,
-                destination_id=destination_id,
-                model_id=effective.model,
-                base_url=effective.base_url,
-                fingerprint=fingerprint,
+                destination_id=destination_id, model_id=effective.model,
+                base_url=effective.base_url, fingerprint=fingerprint,
                 cancel_token=cancel_token,
+                manual_boxes_by_frame=boxes_by_frame,
+                manual_boxes_sha256=persisted_boxes_sha,
+                ocr_provider=getattr(host, "privacy_ocr_provider", None),
             )
         )
     store.upsert_privacy_job(
@@ -781,3 +805,86 @@ def _z1_frame_paths_from_store(store: JobStore, job_id: str) -> dict[str, Path]:
             path = store.work_dir / path
         paths[frame_id] = path
     return paths
+
+
+def build_stitch_privacy_kwargs(
+    store: JobStore,
+    job_id: str,
+    privacy_runtime: _PrivacyRuntime | None = None,
+    privacy_config: Any | None = None,
+) -> dict[str, Any]:
+    """Collect PR-009 inputs for ``DocumentStitcher.stitch`` from runtime or persisted rows."""
+    from video_scribe.privacy.models import VisualDetectionConfig
+    from video_scribe.schemas.document_ir import NormBBox
+
+    regions: dict[str, tuple[NormBBox, ...]] = {}
+    for frame_id, artifact in (getattr(privacy_runtime, "artifacts", None) or {}).items():
+        unreadable = getattr(artifact.artifact_ref, "unreadable_regions", ()) or ()
+        if unreadable:
+            regions[frame_id] = tuple(unreadable)
+    if not regions:
+        for row in store.list_privacy_artifact_refs(job_id):
+            if str(row.get("zone") or "").upper() != "Z1":
+                continue
+            frame_id = str(row.get("frame_id") or "")
+            raw = row.get("unreadable_regions")
+            if raw is None:
+                raw = row.get("unreadable_regions_json")
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw) if raw.strip() else ()
+                except ValueError:
+                    raw = ()
+            parsed: list[NormBBox] = []
+            for item in raw or ():
+                try:
+                    payload = item if isinstance(item, dict) else {
+                        "x1": item[0], "y1": item[1], "x2": item[2], "y2": item[3]
+                    }
+                    parsed.append(
+                        item if isinstance(item, NormBBox) else NormBBox.model_validate(payload)
+                    )
+                except Exception:
+                    continue
+            if frame_id and parsed:
+                regions[frame_id] = tuple(parsed)
+
+    loss_frames = {
+        finding.source.frame_id
+        for finding in store.list_privacy_findings(job_id)
+        if str(finding.policy_reason) == str(ReasonCode.CONTENT_LOSS)
+        and finding.source.frame_id
+    }
+    semantic = getattr(privacy_config, "semantic", None)
+    checks = getattr(privacy_config, "checks", None)
+    raw_overlap = getattr(semantic, "max_body_overlap_ratio", 0.25)
+    raw_conf = getattr(semantic, "min_confidence_for_auto_redact", 0.75)
+    visual_config = VisualDetectionConfig(
+        enable_repeat=bool(getattr(checks, "visual_repeat", True)),
+        enable_logo=bool(getattr(checks, "visual_logo", True)),
+        enable_dynamic=bool(getattr(checks, "visual_dynamic", True)),
+        logo_template_paths=tuple(
+            str(path) for path in (getattr(semantic, "logo_template_paths", ()) or ())
+        ),
+        max_body_overlap_ratio=float(0.25 if raw_overlap is None else raw_overlap),
+        low_confidence_threshold=float(0.75 if raw_conf is None else raw_conf),
+    )
+    return {
+        "frame_unreadable_regions": regions,
+        "content_loss_frame_ids": tuple(sorted(loss_frames)),
+        "semantic_policy": semantic,
+        "visual_config": visual_config,
+    }
+
+
+def build_host_stitch_privacy_kwargs(
+    host: Any,
+    store: JobStore,
+    job_id: str,
+    privacy_runtime: _PrivacyRuntime | None,
+) -> dict[str, Any]:
+    """Resolve effective job privacy config, then collect stitcher PR-009 kwargs."""
+    from video_scribe.privacy.policy import resolve_effective_job_privacy_config
+
+    privacy_config = resolve_effective_job_privacy_config(store, job_id, host.config.privacy)
+    return build_stitch_privacy_kwargs(store, job_id, privacy_runtime, privacy_config)

@@ -117,6 +117,9 @@ class VideoScribePipeline:
         stitcher_factory: Callable[..., Any] | None = None,
         progress: Callable[[str], None] | None = None,
         privacy_authorization: Any | None = None,
+        privacy_gateway_transport: Any | None = None,
+        privacy_ocr_provider: Any | None = None,
+        privacy_dns_resolver: Any | None = None,
     ) -> None:
         self.config = config if config is not None else AppConfig()
         self.work_root = Path(work_root) if work_root is not None else Path("work")
@@ -125,6 +128,9 @@ class VideoScribePipeline:
         self.roi_detector = roi_detector
         self.stitcher_factory = stitcher_factory
         self.privacy_authorization = privacy_authorization
+        self.privacy_gateway_transport = privacy_gateway_transport
+        self.privacy_ocr_provider = privacy_ocr_provider
+        self.privacy_dns_resolver = privacy_dns_resolver
         self._progress = progress or (lambda _message: None)
         self._active_arbiter: SyncOpenAIBoundaryArbiter | None = None
 

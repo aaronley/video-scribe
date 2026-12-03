@@ -26,8 +26,15 @@ from urllib.parse import quote
 from PIL import Image
 
 from video_scribe.export.markdown import format_heading_text
+from video_scribe.export.report_privacy import (
+    RISK_KINDS,
+    RISK_TAG_ORDER,
+    SEAM_RISK_TAGS,
+    order_risk_tags,
+    redaction_risk_tags,
+)
 from video_scribe.schemas.document_ir import BlockType, DocumentBlock, MergedDocument
-from video_scribe.schemas.pipeline import JobManifest, StitchDecision, StitchDecisionKind
+from video_scribe.schemas.pipeline import JobManifest, StitchDecision
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
 from video_scribe.stitching.validators import (
     detect_reading_order_anomalies,
@@ -52,26 +59,6 @@ SUPPORTED_REPORT_LOCALES: tuple[str, ...] = ("zh", "en")
 EMBED_KEYFRAMES_AUTO_DEGRADE_THRESHOLD: int = 200
 
 #: Risk tags in the order the blueprint renders them.
-_RISK_TAG_ORDER = (
-    "healed_split",
-    "fuzzy_dedup",
-    "llm_arbitrated",
-    "low_confidence",
-    "figure_fallback",
-    "empty_provenance",
-    "latex_syntax",
-    "reading_order",
-)
-_RISK_KINDS = {
-    StitchDecisionKind.HEALED_SPLIT,
-    StitchDecisionKind.FUZZY_DEDUP,
-    StitchDecisionKind.LLM_ARBITRATED,
-}
-_SEAM_RISK_TAGS = {
-    StitchDecisionKind.HEALED_SPLIT.value,
-    StitchDecisionKind.FUZZY_DEDUP.value,
-    StitchDecisionKind.LLM_ARBITRATED.value,
-}
 _LOW_CONFIDENCE_THRESHOLD = 0.85
 _GAP_FLOOR_SEC = 15.0
 _GAP_MEDIAN_FACTOR = 2.5
@@ -364,6 +351,7 @@ def _build_blocks(
                 latex_error = reason
         if order in ro_anomaly_indices:
             risk_tags.append("reading_order")
+        risk_tags.extend(redaction_risk_tags(block))
         rendered_text = (
             format_heading_text(block)
             if block_type == BlockType.HEADING and block.heading_numbering
@@ -400,7 +388,7 @@ def _build_blocks(
     index_by_id = {entry["block_id"]: entry for entry in blocks}
     seams: list[dict[str, Any]] = []
     for seam_index, decision in enumerate(decisions):
-        is_risk = decision.kind in _RISK_KINDS or decision.dropped_right_blocks > 0
+        is_risk = decision.kind in RISK_KINDS or decision.dropped_right_blocks > 0
         anchor_id = _resolve_seam_anchor(decision, doc.blocks)
         seams.append(
             {
@@ -420,14 +408,13 @@ def _build_blocks(
         if anchored is None:
             continue
         anchored["seam_indices"].append(seam_index)
-        if is_risk and decision.kind.value in _SEAM_RISK_TAGS:
+        if is_risk and decision.kind.value in SEAM_RISK_TAGS:
             anchor_tags: list[str] = anchored["risk_tags"]
             if decision.kind.value not in anchor_tags:
                 anchor_tags.append(decision.kind.value)
 
     for entry in blocks:
-        tags = set(entry["risk_tags"])
-        entry["risk_tags"] = [tag for tag in _RISK_TAG_ORDER if tag in tags]
+        entry["risk_tags"] = order_risk_tags(entry["risk_tags"], RISK_TAG_ORDER)
     return blocks, seams
 
 
@@ -522,6 +509,9 @@ def build_report_payload(
         "code_count": type_counts.get(BlockType.CODE, 0),
         "equation_count": type_counts.get(BlockType.EQUATION, 0),
         "footnote_count": type_counts.get(BlockType.FOOTNOTE, 0),
+        "uncertain_block_count": sum(
+            1 for entry in blocks if "redaction_uncertain" in entry["risk_tags"]
+        ),
         "revised_count": sum(1 for entry in blocks if entry["revision"] is not None),
     }
 

@@ -40,6 +40,7 @@ from video_scribe.pipeline_common import (
     _record_scan_privacy_if_enabled,
     _roi_equal,
     _write_json_atomic,
+    build_host_stitch_privacy_kwargs,
     make_job_id,
     normalize_roi_norm,
 )
@@ -612,13 +613,13 @@ def run_stitching_stage(
             stitch_kwargs["privacy_view"] = PrivacyViewMetadata(
                 view_kind="sanitized",
                 policy_fingerprint=privacy_runtime.policy_fingerprint,
-                restored=False,
-                shareable_external=True,
+                restored=False, shareable_external=True,
                 origin_kind="cloud_sanitized",
             )
             stitch_kwargs["z1_frame_paths"] = dict(privacy_runtime.z1_frame_paths)
-            stitch_kwargs["opaque_source_id"] = _opaque_source_id(
-                manifest.job_id, source_video
+            stitch_kwargs["opaque_source_id"] = _opaque_source_id(manifest.job_id, source_video)
+            stitch_kwargs.update(
+                build_host_stitch_privacy_kwargs(host, store, manifest.job_id, privacy_runtime)
             )
         stitched = stitcher.stitch(batches, **stitch_kwargs)
     finally:

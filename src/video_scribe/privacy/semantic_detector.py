@@ -5,9 +5,14 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
 
+from video_scribe.config import PrivacySemanticPolicyConfig
 from video_scribe.privacy.models import TextRedactionOp
+from video_scribe.privacy.semantic_engines import (
+    CompositeSemanticDetector,
+    CustomPrivacyDictionary,
+    SemanticDetectionContext,
+)
 from video_scribe.schemas.privacy import (
     MarkCategory,
     PrivacyFinding,
@@ -89,7 +94,7 @@ _PROTECTED_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 # 3. Structured PII & Internal Identifiers
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-/:])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._%+-])"
+    r"(?<![A-Za-z0-9._%+-/])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._%+-])"
 )
 
 _CN_MOBILE_RE = re.compile(
@@ -126,7 +131,7 @@ _INTERNAL_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _INTERNAL_DOMAIN_RE = re.compile(
-    r"(?<![@A-Za-z0-9_.:/\\-])(?:"
+    r"(?<![@A-Za-z0-9_./\\-])(?:"
     r"intranet\.[a-z0-9-]+(?:\.[a-z0-9-]+)*"
     r"|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:internal|corp|local|invalid)"
     r")(?::\d{1,5})?(?![A-Za-z0-9_.-])",
@@ -150,30 +155,6 @@ _CATEGORY_PRIORITY: dict[MarkCategory, int] = {
     MarkCategory.CODE_ID: 60,
     MarkCategory.TEXT_ENTITY: 50,
 }
-
-
-@dataclass(frozen=True)
-class CustomPrivacyDictionary:
-    """User-configured custom sensitive terms for local semantic detection."""
-
-    company_names: Sequence[str] = ()
-    person_names: Sequence[str] = ()
-    project_codes: Sequence[str] = ()
-    internal_domains: Sequence[str] = ()
-    custom_terms: Sequence[str] = ()
-
-    def __post_init__(self) -> None:
-        for attr in (
-            "company_names",
-            "person_names",
-            "project_codes",
-            "internal_domains",
-            "custom_terms",
-        ):
-            raw = getattr(self, attr)
-            cleaned = tuple(dict.fromkeys(str(v).strip() for v in raw if str(v).strip()))
-            object.__setattr__(self, attr, cleaned)
-
 
 def _is_valid_cn_national_id(candidate: str) -> bool:
     if len(candidate) != 18 or not candidate[:17].isdigit():
@@ -224,7 +205,7 @@ def _compile_dictionary_pattern(term: str) -> re.Pattern[str]:
     return re.compile(escaped)
 
 
-def detect_text_findings(
+def _detect_p1_findings(
     text: str,
     *,
     source: SourceRef,
@@ -276,8 +257,17 @@ def detect_text_findings(
                 ReasonCode.PROTECTED_MARK,
             )
 
+    cred_spans = [
+        (h[0], h[1]) for h in raw_hits if h[2] == MarkCategory.SECRET_BODY
+    ]
+
+    def _inside_cred(start: int, end: int) -> bool:
+        return any(cs <= start and end <= ce for cs, ce in cred_spans)
+
     # 3. Emails (TEXT_ENTITY)
     for match in _EMAIL_RE.finditer(text):
+        if _inside_cred(match.start(), match.end()):
+            continue
         _add_hit(
             match.start(),
             match.end(),
@@ -423,6 +413,30 @@ def detect_text_findings(
         )
         for idx, (start, end, cat, det_id, conf, reason) in enumerate(deduped)
     ]
+
+
+def detect_text_findings(
+    text: str,
+    *,
+    source: SourceRef,
+    dictionary: CustomPrivacyDictionary | None = None,
+    semantic_policy: PrivacySemanticPolicyConfig | None = None,
+) -> list[PrivacyFinding]:
+    """Run the deterministic P2 multi-engine detector (100% backward compatible)."""
+    if not text:
+        return []
+    enabled = tuple(semantic_policy.enabled_languages) if semantic_policy else ()
+    context = SemanticDetectionContext(
+        semantic_policy=semantic_policy,
+        dictionary=dictionary,
+        enabled_languages=enabled,
+        min_confidence_for_auto_redact=(
+            semantic_policy.min_confidence_for_auto_redact if semantic_policy else 0.75
+        ),
+    )
+    return CompositeSemanticDetector().detect_text_findings(
+        text, source=source, context=context
+    )
 
 
 def _placeholder_for_finding(finding: PrivacyFinding) -> str:

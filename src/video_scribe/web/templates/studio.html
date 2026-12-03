@@ -563,6 +563,132 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .lb-bar button { background: #2a2723; color: #ece7de; border: 0; border-radius: var(--radius-s); padding: 8px 12px; cursor: pointer; }
 .lb-bar #lbToggle[aria-pressed="false"] { background: #5a2330; color: #f7d5dd; }
 
+/* Privacy Center */
+.privacy-pill {
+  display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px;
+  border: 1px solid var(--line-strong); border-radius: 999px; background: var(--paper);
+  color: var(--ink-2); font-size: 0.78rem; font-weight: 650; cursor: pointer;
+}
+.privacy-pill .shield { font-size: 0.9rem; line-height: 1; color: #8a5a12; }
+.privacy-pill[data-mode="standard"] .shield { color: #2d5f8a; }
+.privacy-pill[data-mode="offline"] .shield { color: #4b5563; }
+.privacy-pill[data-mode="off"] { border-color: #b56a6a; color: #8c2f3b; background: #fbefef; }
+.privacy-pill[data-mode="off"] .shield { color: #a3273a; }
+.privacy-lock { padding: 1px 7px; border-radius: 999px; background: #f3e4c2; color: #6d4910; font-size: 0.68rem; letter-spacing: 0.02em; }
+.privacy-step { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 12px; margin-top: 12px; }
+.privacy-step h2 { margin-bottom: 6px; }
+.privacy-step .privacy-mode-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.86rem; }
+.privacy-step .privacy-mode-chip { padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line-strong); font-weight: 700; }
+.privacy-step .privacy-grid-mini { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; margin: 8px 0; font-size: 0.78rem; color: var(--muted); }
+.privacy-notice { border-left: 3px solid #b7791f; background: rgba(183, 121, 31, 0.09); padding: 8px 10px; border-radius: 4px; font-size: 0.78rem; color: var(--ink-2); margin: 8px 0; }
+.privacy-notice.danger { border-left-color: #a3273a; background: rgba(163, 39, 58, 0.1); }
+.privacy-modal {
+  inline-size: min(1500px, 97vw); block-size: 92vh; max-inline-size: none; max-block-size: 94vh;
+  border: 1px solid var(--line); border-radius: var(--radius-l); padding: 0;
+  background: var(--paper); color: var(--ink); box-shadow: var(--shadow-3); overflow: hidden;
+}
+.privacy-modal::backdrop { background: var(--scrim); }
+.privacy-modal-shell { display: flex; flex-direction: column; block-size: 100%; }
+.privacy-modal-head { display: flex; align-items: center; gap: 10px; padding: 13px 18px; border-bottom: 1px solid var(--line); }
+.privacy-modal-head h2 { margin: 0; font-size: 1.05rem; }
+.privacy-modal-head .spacer { flex: 1; }
+.privacy-modal-body { flex: 1; min-block-size: 0; display: grid; grid-template-columns: 272px minmax(0, 1fr) 340px; }
+.privacy-col { min-block-size: 0; overflow: auto; padding: 14px; }
+.privacy-left { border-inline-end: 1px solid var(--line); background: var(--panel); }
+.privacy-right { border-inline-start: 1px solid var(--line); background: var(--panel); }
+.privacy-col h3 { margin: 12px 0 7px; font-size: 0.8rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.privacy-col h3:first-child { margin-top: 0; }
+.privacy-filters { display: grid; gap: 7px; margin-bottom: 10px; }
+.privacy-filters label { font-size: 0.76rem; color: var(--muted); display: grid; gap: 3px; }
+.privacy-filters select, .privacy-filters input { inline-size: 100%; padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--paper); color: var(--ink); font-size: 0.8rem; }
+.privacy-filters .checks { display: flex; flex-wrap: wrap; gap: 8px; }
+.privacy-filters .checks label { display: flex; align-items: center; gap: 4px; }
+.privacy-filmstrip { display: flex; flex-direction: column; gap: 5px; }
+.privacy-frame-item {
+  display: grid; grid-template-columns: 58px 1fr; gap: 8px; align-items: center; text-align: start;
+  border: 1px solid var(--line); background: var(--paper); border-radius: 6px; padding: 5px;
+  color: var(--ink); cursor: pointer;
+}
+.privacy-frame-item[aria-selected="true"] { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.privacy-frame-thumb { inline-size: 58px; block-size: 36px; object-fit: cover; border-radius: 3px; background: #171512; }
+.privacy-frame-meta { min-inline-size: 0; display: grid; gap: 2px; }
+.privacy-frame-meta b { font-size: 0.74rem; font-weight: 650; }
+.privacy-frame-meta small { font-size: 0.68rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.privacy-risk { display: inline-flex; gap: 3px; flex-wrap: wrap; }
+.privacy-badge { display: inline-block; padding: 0 5px; border-radius: 999px; font-size: 0.64rem; font-weight: 700; line-height: 1.5; }
+.privacy-badge.high { background: #f8d9df; color: #8c1d35; }
+.privacy-badge.medium { background: #f7e6c4; color: #7a4c05; }
+.privacy-badge.low { background: #dceee2; color: #24603a; }
+.privacy-badge.none { background: var(--line); color: var(--muted); }
+.privacy-badge.protected { background: #f4c6d2; color: #83112f; border: 1px solid #b03253; }
+.privacy-badge.z1 { background: #dbe8f5; color: #234f78; }
+.privacy-center-col { display: flex; flex-direction: column; gap: 9px; overflow: hidden; }
+.privacy-viewer-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.privacy-seg { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 5px; overflow: hidden; }
+.privacy-seg button { border: 0; border-inline-end: 1px solid var(--line-strong); background: var(--paper); color: var(--ink-2); padding: 5px 9px; font-size: 0.74rem; cursor: pointer; }
+.privacy-seg button:last-child { border-inline-end: 0; }
+.privacy-seg button[aria-pressed="true"] { background: var(--primary); color: #fff; }
+.privacy-toolbar-label { font-size: 0.72rem; color: var(--muted); }
+.privacy-viewer { flex: 1; min-block-size: 0; display: flex; gap: 8px; background: #0d0c0b; border-radius: 8px; padding: 8px; overflow: hidden; }
+.privacy-viewer[data-view="z0"] .privacy-stage-wrap.z1 { display: none; }
+.privacy-viewer[data-view="z1"] .privacy-stage-wrap.z0 { display: none; }
+.privacy-viewer[data-view="split"] { flex-direction: column; }
+.privacy-stage-wrap { position: relative; flex: 1; min-inline-size: 0; min-block-size: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.privacy-stage-wrap img { display: block; max-inline-size: 100%; max-block-size: 100%; object-fit: contain; user-select: none; -webkit-user-drag: none; }
+.privacy-stage-wrap .privacy-stage-badge { position: absolute; left: 8px; top: 8px; background: rgba(13, 12, 11, 0.78); color: #e7e0d4; border-radius: 999px; padding: 2px 8px; font-size: 0.66rem; }
+.privacy-overlay { position: absolute; cursor: crosshair; touch-action: none; }
+.privacy-overlay[data-tool="select"] { cursor: default; }
+.privacy-box { position: absolute; border: 2px solid #e8b84b; background: rgba(232, 184, 75, 0.16); box-sizing: border-box; cursor: move; }
+.privacy-box[data-selected="true"] { outline: 2px solid #fff; outline-offset: 1px; }
+.privacy-box[data-severity="high"] { border-color: #e2556f; background: rgba(226, 85, 111, 0.17); }
+.privacy-box[data-severity="medium"] { border-color: #e8a33d; background: rgba(232, 163, 61, 0.16); }
+.privacy-box[data-severity="low"] { border-color: #58a978; background: rgba(88, 169, 120, 0.13); }
+.privacy-box[data-kind="manual"] { border-style: dashed; border-color: #59b4e8; background: rgba(89, 180, 232, 0.16); }
+.privacy-box[data-protected="true"] { border-style: double; border-width: 4px; border-color: #c9264a; background: repeating-linear-gradient(45deg, rgba(201, 38, 74, 0.18) 0 5px, rgba(201, 38, 74, 0.03) 5px 10px); cursor: not-allowed; }
+.privacy-box .privacy-box-label { position: absolute; left: -2px; top: -17px; padding: 0 4px; border-radius: 2px; background: #171512; color: #fff; font-size: 0.6rem; line-height: 1.5; white-space: nowrap; }
+.privacy-handle { position: absolute; inline-size: 10px; block-size: 10px; margin: -5px; border: 1px solid #222; background: #fff; border-radius: 2px; }
+.privacy-handle[data-handle="nw"] { left: 0; top: 0; cursor: nwse-resize; }
+.privacy-handle[data-handle="ne"] { right: 0; top: 0; cursor: nesw-resize; }
+.privacy-handle[data-handle="se"] { right: 0; bottom: 0; cursor: nwse-resize; }
+.privacy-handle[data-handle="sw"] { left: 0; bottom: 0; cursor: nesw-resize; }
+.privacy-unreadable { position: absolute; border: 2px dashed #f0a3b5; background: rgba(240, 163, 181, 0.07); pointer-events: none; }
+.privacy-draw-box { position: absolute; border: 2px dashed #59b4e8; background: rgba(89, 180, 232, 0.12); pointer-events: none; }
+.privacy-viewer-hint { font-size: 0.72rem; color: var(--muted); min-block-size: 18px; }
+.privacy-nav { display: flex; align-items: center; gap: 8px; }
+.privacy-nav .spacer { flex: 1; }
+.privacy-inspector, .privacy-quality { border: 1px solid var(--line); border-radius: 6px; background: var(--paper); padding: 9px 10px; font-size: 0.78rem; }
+.privacy-inspector dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0; }
+.privacy-inspector dt { color: var(--muted); }
+.privacy-inspector dd { margin: 0; overflow-wrap: anywhere; }
+.privacy-quality ul { margin: 5px 0 0; padding-inline-start: 16px; }
+.privacy-box-list { display: grid; gap: 5px; max-block-size: 150px; overflow: auto; }
+.privacy-box-row { display: flex; align-items: center; gap: 6px; font-size: 0.73rem; padding: 4px 5px; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+.privacy-box-row[data-selected="true"] { border-color: var(--primary); }
+.privacy-box-row .spacer { flex: 1; }
+.privacy-form { display: grid; gap: 7px; }
+.privacy-form label { display: grid; gap: 3px; font-size: 0.74rem; color: var(--muted); }
+.privacy-form select, .privacy-form input { inline-size: 100%; padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--paper); color: var(--ink); font-size: 0.78rem; }
+.privacy-form .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 8px; max-block-size: 120px; overflow: auto; }
+.privacy-form .checks label { display: flex; align-items: center; gap: 4px; color: var(--ink-2); }
+.privacy-auth-list { display: grid; gap: 5px; }
+.privacy-auth-row { border: 1px solid var(--line); border-radius: 4px; padding: 5px 6px; font-size: 0.7rem; display: flex; gap: 5px; align-items: center; }
+.privacy-auth-row .spacer { flex: 1; }
+.privacy-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.privacy-actions button { flex: 1 1 auto; }
+.privacy-modal-status { padding: 5px 18px; border-bottom: 1px solid var(--line); font-size: 0.76rem; color: var(--muted); min-block-size: 26px; }
+.privacy-modal-status[data-tone="warn"] { color: #8a5a12; background: rgba(183, 121, 31, 0.09); }
+.privacy-modal-status[data-tone="danger"] { color: #8c1d35; background: rgba(163, 39, 58, 0.1); }
+.privacy-recent-action { margin-inline-start: 6px; border: 1px solid var(--line-strong); background: var(--panel); color: var(--ink-2); border-radius: 4px; padding: 2px 6px; font-size: 0.66rem; cursor: pointer; }
+@media (max-width: 1080px) {
+  .privacy-modal-body { grid-template-columns: 220px minmax(0, 1fr) 290px; }
+}
+@media (max-width: 860px) {
+  .privacy-modal-body { grid-template-columns: 1fr; overflow: auto; }
+  .privacy-left, .privacy-right { border: 0; border-top: 1px solid var(--line); }
+  .privacy-center-col { min-block-size: 52vh; }
+  .privacy-pill .privacy-pill-text { display: none; }
+}
+
 /* Setup drawer */
 .scrim { position: fixed; inset: 0; z-index: 40; background: var(--scrim); opacity: 0; pointer-events: none; transition: opacity 0.2s; }
 .drawer {
@@ -754,6 +880,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
       <button type="button" id="aiDot" class="ai-dot" data-action="open-drawer" data-tab="ai">
         <span class="dot" aria-hidden="true"></span>
         <span id="aiDotLabel" data-i18n="hdr.ai.missing"></span>
+      </button>
+      <button type="button" id="privacyPill" class="privacy-pill" data-action="open-privacy-review" data-mode="strict" aria-haspopup="dialog" title="Privacy Shield status">
+        <span class="shield" aria-hidden="true">◆</span>
+        <span class="privacy-pill-text" id="privacyPillLabel">Privacy: Strict</span>
+        <span id="privacyLockBadge" class="privacy-lock" hidden>Org-Lock</span>
       </button>
       <button type="button" id="langToggleBtn" class="ghost hide-narrow" data-action="toggle-lang" lang="zh" aria-label="中文 / English">中 | EN</button>
       <button type="button" id="themeToggleBtn" class="ghost icon hide-narrow" data-action="toggle-theme" data-i18n-attr="aria-label:hdr.theme.dark">☾</button>
@@ -970,6 +1101,30 @@ button, input, select, textarea { font: inherit; color: inherit; }
           </button>
           <p id="ctaInline" class="inline-prompt" role="status" hidden></p>
         </section>
+
+        <section class="privacy-step" id="stepPrivacy" data-pr-rule="PR-020" data-adr="ADR-03 C6" aria-labelledby="privacyStepHeading">
+          <h2 id="privacyStepHeading" class="step-h"><span class="step-n" aria-hidden="true">P</span><span data-i18n="privacy.step.title">Privacy Shield</span></h2>
+          <div class="privacy-mode-line">
+            <span class="privacy-mode-chip" id="stepPrivacyMode" data-i18n="privacy.mode.checking">Checking policy…</span>
+            <span id="stepPrivacyLock" class="privacy-lock" hidden>Org-Lock</span>
+          </div>
+          <div class="privacy-grid-mini" id="stepPrivacySummary">
+            <span data-i18n="privacy.step.destinations">Approved destinations</span><b id="stepPrivacyDestinations">-</b>
+            <span data-i18n="privacy.step.terms">Semantic terms</span><b id="stepPrivacyTerms">-</b>
+            <span data-i18n="privacy.step.languages">Languages</span><b id="stepPrivacyLanguages">-</b>
+          </div>
+          <div class="privacy-notice" id="stepPrivacyNotice" role="note">
+            <b data-i18n="privacy.notice.title">Limits of sanitization.</b>
+            <span data-i18n="privacy.notice.body">Privacy Shield reduces risk but cannot guarantee anonymity. Implicit watermarks, steganographic marks, and unmodelled signals may survive. Review every sanitized artifact before sharing.</span>
+          </div>
+          <div class="privacy-notice danger" id="privacyLegacyWarn" hidden role="alert">
+            <b data-i18n="privacy.legacy.title">Legacy direct mode is unprotected.</b>
+            <span data-i18n="privacy.legacy.body">Original frames may leave this machine. Re-enable Privacy Shield before processing sensitive material.</span>
+          </div>
+          <button type="button" class="btn-outline sm" id="stepPrivacyReviewBtn" data-action="open-privacy-review" disabled>
+            <span data-i18n="privacy.open">Open Privacy Review</span>
+          </button>
+        </section>
       </form>
 
       <!-- Locked summary for non-compose stages -->
@@ -1074,6 +1229,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
               <span data-i18n="fp.roi"></span>
             </button>
             <span id="roiCurrent" class="muted small"></span>
+            <span class="sep" aria-hidden="true"></span>
+            <button type="button" class="btn-chip" id="fpPrivacyBtn" data-action="open-privacy-review" aria-haspopup="dialog">
+              <span data-i18n="privacy.open">Open Privacy Review</span>
+            </button>
           </div>
           <p id="roiRescanHint" class="help" hidden></p>
         </div>
@@ -1144,6 +1303,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
         <div class="row">
           <button type="button" class="btn-primary" id="openInspectBtn" data-action="open-inspect" data-i18n="done.inspect"></button>
+          <button type="button" class="btn-outline" id="donePrivacyBtn" data-action="open-privacy-review" aria-haspopup="dialog">
+            <span data-i18n="privacy.open">Open Privacy Review</span>
+          </button>
           <button type="button" class="btn-outline" data-action="new-job" data-i18n="done.new"></button>
           <button type="button" class="link" data-action="toggle-export-more" data-i18n="done.more"></button>
         </div>
@@ -1392,6 +1554,140 @@ button, input, select, textarea { font: inherit; color: inherit; }
     </div>
   </dialog>
 
+  <!-- ───────── PRIVACY REVIEW (L5) ───────── -->
+  <dialog id="privacyReviewModal" class="privacy-modal" aria-labelledby="privacyReviewTitle">
+    <div class="privacy-modal-shell">
+      <header class="privacy-modal-head">
+        <span class="shield" aria-hidden="true" style="color:#b7791f;">◆</span>
+        <h2 id="privacyReviewTitle" data-i18n="privacy.review.title">Privacy Review</h2>
+        <span class="privacy-badge z1" id="privacyStateBadge">LOCAL_PREPARING</span>
+        <span class="privacy-lock" id="privacyModalLock" hidden>Org-Lock</span>
+        <span class="spacer"></span>
+        <button type="button" class="ghost sm" id="privacyRefreshBtn" data-action="privacy-refresh" data-i18n="privacy.refresh">Refresh</button>
+        <button type="button" class="ghost icon" data-action="privacy-close" aria-label="Close" data-i18n-attr="aria-label:privacy.close">✕</button>
+      </header>
+      <div class="privacy-modal-status" id="privacyModalStatus" role="status" aria-live="polite"></div>
+      <div class="privacy-modal-body">
+        <aside class="privacy-col privacy-left" aria-label="Frames and filters">
+          <h3 data-i18n="privacy.filters">Filters</h3>
+          <div class="privacy-filters">
+            <label><span data-i18n="privacy.filter.category">Category</span>
+              <select id="privacyCategoryFilter"><option value="" data-i18n="privacy.filter.allCategories">All categories</option></select>
+            </label>
+            <label><span data-i18n="privacy.filter.severity">Severity</span>
+              <select id="privacySeverityFilter">
+                <option value="" data-i18n="privacy.filter.allSeverity">All severities</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </select>
+            </label>
+            <div class="checks">
+              <label><input type="checkbox" id="privacyOnlyOverlap"> <span data-i18n="privacy.filter.overlap">Overlap warnings</span></label>
+              <label><input type="checkbox" id="privacyOnlyUnreadable"> <span data-i18n="privacy.filter.unreadable">Unreadable regions</span></label>
+            </div>
+          </div>
+          <h3 data-i18n="privacy.frames">Frames</h3>
+          <div id="privacyFilmstrip" class="privacy-filmstrip" role="listbox" aria-label="Frames"></div>
+          <h3 data-i18n="privacy.legend">Categories</h3>
+          <div id="privacyCategoryLegend" class="privacy-risk"></div>
+        </aside>
+
+        <section class="privacy-col privacy-center privacy-center-col" aria-label="Preview and box editor">
+          <div class="privacy-viewer-toolbar">
+            <div class="privacy-seg" role="group" aria-label="View mode">
+              <button type="button" data-action="privacy-view" data-view="sbs" aria-pressed="true" data-i18n="privacy.view.sbs">Side-by-side</button>
+              <button type="button" data-action="privacy-view" data-view="split" aria-pressed="false" data-i18n="privacy.view.split">Split</button>
+              <button type="button" data-action="privacy-view" data-view="z0" aria-pressed="false">Z0</button>
+              <button type="button" data-action="privacy-view" data-view="z1" aria-pressed="false">Z1</button>
+            </div>
+            <div class="privacy-seg" role="group" aria-label="Box tool">
+              <button type="button" data-action="privacy-tool" data-tool="select" aria-pressed="true" data-i18n="privacy.tool.select">Select (V)</button>
+              <button type="button" data-action="privacy-tool" data-tool="draw" aria-pressed="false" data-i18n="privacy.tool.draw">Draw (D)</button>
+            </div>
+            <span class="privacy-toolbar-label"><span data-i18n="privacy.scope">Scope</span>
+              <select id="privacyScope">
+                <option value="current" data-i18n="privacy.scope.current">Current frame</option>
+                <option value="all" data-i18n="privacy.scope.all">All frames</option>
+              </select>
+            </span>
+            <span class="privacy-toolbar-label"><span data-i18n="privacy.manualCategory">Manual category</span>
+              <select id="privacyManualCategory"></select>
+            </span>
+            <button type="button" class="btn-outline sm" id="privacyDeleteBtn" data-action="privacy-delete-box" data-i18n="privacy.deleteBox">Delete box</button>
+          </div>
+
+          <div class="privacy-viewer" id="privacyViewer" data-view="sbs">
+            <div class="privacy-stage-wrap z0" id="privacyZ0Wrap">
+              <img id="privacyZ0Img" alt="Local Z0 source frame" draggable="false">
+              <div id="privacyZ0Overlay" class="privacy-overlay" data-tool="select" tabindex="0" aria-label="Interactive box editor"></div>
+              <span class="privacy-stage-badge">Z0 · <span data-i18n="privacy.localOnly">local restricted</span></span>
+            </div>
+            <div class="privacy-stage-wrap z1" id="privacyZ1Wrap">
+              <img id="privacyZ1Img" alt="Sanitized Z1 preview" draggable="false">
+              <span class="privacy-stage-badge">Z1 · <span data-i18n="privacy.sanitized">sanitized</span></span>
+            </div>
+          </div>
+          <div id="privacyViewerHint" class="privacy-viewer-hint"></div>
+          <div class="privacy-nav">
+            <button type="button" class="btn-outline sm" id="privacyPrevBtn" data-action="privacy-prev" data-i18n="privacy.prev">Previous</button>
+            <span id="privacyFramePosition" class="muted small"></span>
+            <span class="spacer"></span>
+            <button type="button" class="btn-outline sm" id="privacyNextBtn" data-action="privacy-next" data-i18n="privacy.next">Next</button>
+          </div>
+        </section>
+
+        <aside class="privacy-col privacy-right" aria-label="Inspector and approval">
+          <h3 data-i18n="privacy.inspector">Inspector</h3>
+          <div id="privacyInspector" class="privacy-inspector"></div>
+          <h3 data-i18n="privacy.quality">Quality</h3>
+          <div id="privacyQuality" class="privacy-quality"></div>
+          <h3 data-i18n="privacy.manualBoxes">Manual boxes <span id="privacyBoxCount" class="muted"></span></h3>
+          <div id="privacyBoxList" class="privacy-box-list"></div>
+          <div class="privacy-actions" style="margin-top:8px;">
+            <button type="button" class="btn-primary sm" id="privacySaveBoxesBtn" data-action="privacy-save-boxes" data-i18n="privacy.saveBoxes">Save boxes</button>
+            <button type="button" class="btn-outline sm" id="privacyPrepareBtn" data-action="privacy-prepare" data-i18n="privacy.prepare">Re-prepare Z1 (local)</button>
+          </div>
+
+          <h3 data-i18n="privacy.approval">Server approval</h3>
+          <div class="privacy-form">
+            <label><span data-i18n="privacy.role">Grantor role</span>
+              <select id="privacyGrantorRole">
+                <option value="user_confirmed">user_confirmed</option>
+                <option value="owner">owner</option>
+                <option value="org_admin">org_admin</option>
+              </select>
+            </label>
+            <label><span data-i18n="privacy.classification">Source classification</span>
+              <select id="privacyClassification">
+                <option value="public">public</option>
+                <option value="internal_authorized" selected>internal_authorized</option>
+                <option value="confidential_restricted">confidential_restricted</option>
+                <option value="protected_third_party">protected_third_party</option>
+                <option value="secret_body">secret_body</option>
+                <option value="unknown">unknown</option>
+              </select>
+            </label>
+            <label><span data-i18n="privacy.ttl">TTL (seconds)</span>
+              <input id="privacyTtl" type="number" min="60" max="604800" step="60" value="3600">
+            </label>
+            <label><span data-i18n="privacy.categories">Allowed categories</span></label>
+            <div id="privacyApprovalCategories" class="checks"></div>
+            <label><span data-i18n="privacy.purposes">Allowed purposes</span></label>
+            <div id="privacyApprovalPurposes" class="checks"></div>
+            <label><span data-i18n="privacy.destinations">Allowed destinations</span></label>
+            <div id="privacyApprovalDestinations" class="checks"></div>
+            <button type="button" class="btn-primary sm" id="privacyApproveBtn" data-action="privacy-approve" disabled data-i18n="privacy.approve">Approve for approved destinations</button>
+            <p id="privacyApproveHint" class="help" data-i18n="privacy.approve.hint">Save boxes and re-prepare Z1 before approving.</p>
+          </div>
+
+          <h3 data-i18n="privacy.authorizations">Authorizations</h3>
+          <div id="privacyAuthList" class="privacy-auth-list"></div>
+        </aside>
+      </div>
+    </div>
+  </dialog>
+
   <div id="toasts" class="toasts" aria-live="polite"></div>
 </div>
 
@@ -1429,6 +1725,56 @@ button, input, select, textarea { font: inherit; color: inherit; }
   var I18N = {
     "zh": {
       "app.title": "Video-Scribe 工作室",
+      "privacy.open": "隐私审查",
+      "privacy.close": "关闭隐私审查",
+      "privacy.refresh": "刷新",
+      "privacy.review.title": "隐私审查与框选",
+      "privacy.step.title": "隐私防护",
+      "privacy.mode.checking": "正在读取策略…",
+      "privacy.step.destinations": "已批准目标",
+      "privacy.step.terms": "语义词条",
+      "privacy.step.languages": "语言",
+      "privacy.notice.title": "脱敏的边界。",
+      "privacy.notice.body": "隐私防护可降低风险，但无法保证匿名。隐式水印、隐写标记与未建模信号可能残留。对外分享前请逐张审查脱敏产物。",
+      "privacy.legacy.title": "旧版直连模式不受保护。",
+      "privacy.legacy.body": "原始画面可能离开本机。处理敏感材料前请重新启用隐私防护。",
+      "privacy.filters": "筛选",
+      "privacy.filter.category": "类别",
+      "privacy.filter.allCategories": "全部类别",
+      "privacy.filter.severity": "严重度",
+      "privacy.filter.allSeverity": "全部严重度",
+      "privacy.filter.overlap": "重叠警告",
+      "privacy.filter.unreadable": "不可读区域",
+      "privacy.frames": "画面",
+      "privacy.legend": "类别图例",
+      "privacy.view.sbs": "并排",
+      "privacy.view.split": "上下",
+      "privacy.tool.select": "选择 (V)",
+      "privacy.tool.draw": "框选 (D)",
+      "privacy.scope": "范围",
+      "privacy.scope.current": "当前画面",
+      "privacy.scope.all": "全部画面",
+      "privacy.manualCategory": "手动类别",
+      "privacy.deleteBox": "删除选框",
+      "privacy.localOnly": "仅本地受限",
+      "privacy.sanitized": "已脱敏",
+      "privacy.prev": "上一张",
+      "privacy.next": "下一张",
+      "privacy.inspector": "检查器",
+      "privacy.quality": "质量",
+      "privacy.manualBoxes": "手动选框",
+      "privacy.saveBoxes": "保存选框",
+      "privacy.prepare": "本地重新生成 Z1",
+      "privacy.approval": "服务端授权",
+      "privacy.role": "授权角色",
+      "privacy.classification": "来源分级",
+      "privacy.ttl": "有效期（秒）",
+      "privacy.categories": "允许类别",
+      "privacy.purposes": "允许用途",
+      "privacy.destinations": "允许目标",
+      "privacy.approve": "批准发往已批准目标",
+      "privacy.approve.hint": "请先保存选框并重新生成 Z1，再提交授权。",
+      "privacy.authorizations": "授权记录",
       "hdr.settings": "设置",
       "hdr.ai.ready": "AI 已就绪",
       "hdr.ai.missing": "AI 未配置",
@@ -1741,6 +2087,56 @@ button, input, select, textarea { font: inherit; color: inherit; }
     },
     "en": {
       "app.title": "Video-Scribe Studio",
+      "privacy.open": "Privacy Review",
+      "privacy.close": "Close privacy review",
+      "privacy.refresh": "Refresh",
+      "privacy.review.title": "Privacy Review & Box Selection",
+      "privacy.step.title": "Privacy Shield",
+      "privacy.mode.checking": "Checking policy…",
+      "privacy.step.destinations": "Approved destinations",
+      "privacy.step.terms": "Semantic terms",
+      "privacy.step.languages": "Languages",
+      "privacy.notice.title": "Limits of sanitization.",
+      "privacy.notice.body": "Privacy Shield reduces risk but cannot guarantee anonymity. Implicit watermarks, steganographic marks, and unmodelled signals may survive. Review every sanitized artifact before sharing.",
+      "privacy.legacy.title": "Legacy direct mode is unprotected.",
+      "privacy.legacy.body": "Original frames may leave this machine. Re-enable Privacy Shield before processing sensitive material.",
+      "privacy.filters": "Filters",
+      "privacy.filter.category": "Category",
+      "privacy.filter.allCategories": "All categories",
+      "privacy.filter.severity": "Severity",
+      "privacy.filter.allSeverity": "All severities",
+      "privacy.filter.overlap": "Overlap warnings",
+      "privacy.filter.unreadable": "Unreadable regions",
+      "privacy.frames": "Frames",
+      "privacy.legend": "Categories",
+      "privacy.view.sbs": "Side-by-side",
+      "privacy.view.split": "Split",
+      "privacy.tool.select": "Select (V)",
+      "privacy.tool.draw": "Draw (D)",
+      "privacy.scope": "Scope",
+      "privacy.scope.current": "Current frame",
+      "privacy.scope.all": "All frames",
+      "privacy.manualCategory": "Manual category",
+      "privacy.deleteBox": "Delete box",
+      "privacy.localOnly": "local restricted",
+      "privacy.sanitized": "sanitized",
+      "privacy.prev": "Previous",
+      "privacy.next": "Next",
+      "privacy.inspector": "Inspector",
+      "privacy.quality": "Quality",
+      "privacy.manualBoxes": "Manual boxes",
+      "privacy.saveBoxes": "Save boxes",
+      "privacy.prepare": "Re-prepare Z1 (local)",
+      "privacy.approval": "Server approval",
+      "privacy.role": "Grantor role",
+      "privacy.classification": "Source classification",
+      "privacy.ttl": "TTL (seconds)",
+      "privacy.categories": "Allowed categories",
+      "privacy.purposes": "Allowed purposes",
+      "privacy.destinations": "Allowed destinations",
+      "privacy.approve": "Approve for approved destinations",
+      "privacy.approve.hint": "Save boxes and re-prepare Z1 before approving.",
+      "privacy.authorizations": "Authorizations",
       "hdr.settings": "Settings",
       "hdr.ai.ready": "AI ready",
       "hdr.ai.missing": "AI not set up",
@@ -2116,7 +2512,26 @@ button, input, select, textarea { font: inherit; color: inherit; }
     busy: false,
     confirmInFlight: false,
     lastConfirmKey: null,
-    lastDiagText: ""
+    lastDiagText: "",
+    privacyPolicy: null,
+    privacyPolicyLoaded: false,
+    privacy: {
+      open: false,
+      jobId: null,
+      payload: null,
+      frameIndex: 0,
+      view: "sbs",
+      tool: "select",
+      scope: "current",
+      manualCategory: "VIS_TEXT",
+      selected: null,
+      boxes: [],
+      dirty: false,
+      busy: false,
+      requestSeq: 0,
+      draft: null,
+      cacheBust: ""
+    }
   };
 
   var studioEl = document.getElementById("studio");
@@ -2187,6 +2602,75 @@ button, input, select, textarea { font: inherit; color: inherit; }
       showGlobalAlert("err", t("err.csrf"));
     }
     return { status: resp.status, ok: resp.ok, data: data || {}, resp: resp };
+  }
+
+  function privacyModeLabel(policy) {
+    if (!policy || policy.enabled === false || String(policy.mode || "") === "off") {
+      return "Off — Legacy Direct (Unprotected)";
+    }
+    if (String(policy.mode || "") === "strict") return "Strict";
+    if (String(policy.mode || "") === "offline") return "Offline";
+    return "Standard";
+  }
+
+  function updatePrivacyActionButtons() {
+    var hasJob = Boolean(state.activeJobId);
+    ["stepPrivacyReviewBtn", "fpPrivacyBtn", "donePrivacyBtn"].forEach(function (id) {
+      var btn = $(id);
+      if (btn) btn.disabled = !hasJob;
+    });
+  }
+
+  function applyPrivacyPolicy(policy) {
+    state.privacyPolicy = policy || null;
+    state.privacyPolicyLoaded = Boolean(policy);
+    var label = privacyModeLabel(policy);
+    var modeKey = !policy || policy.enabled === false || String(policy.mode || "") === "off"
+      ? "off"
+      : String(policy.mode || "strict");
+    var pill = $("privacyPill");
+    if (pill) {
+      pill.setAttribute("data-mode", modeKey);
+      pill.setAttribute("title", "Privacy Shield: " + label);
+    }
+    var pillLabel = $("privacyPillLabel");
+    if (pillLabel) pillLabel.textContent = "Privacy: " + label;
+    var lock = Boolean(policy && policy.org_policy_locked);
+    ["privacyLockBadge", "stepPrivacyLock", "privacyModalLock"].forEach(function (id) {
+      var el = $(id);
+      if (el) el.hidden = !lock;
+    });
+    var modeEl = $("stepPrivacyMode");
+    if (modeEl) modeEl.textContent = label;
+    var destinations = $("stepPrivacyDestinations");
+    if (destinations) {
+      destinations.textContent = policy && Array.isArray(policy.approved_destinations)
+        ? String(policy.approved_destinations.length)
+        : "-";
+    }
+    var semantic = (policy && policy.semantic_policy_summary) || {};
+    var terms = $("stepPrivacyTerms");
+    if (terms) terms.textContent = semantic.term_count != null ? String(semantic.term_count) : "-";
+    var languages = $("stepPrivacyLanguages");
+    if (languages) {
+      languages.textContent = Array.isArray(semantic.enabled_languages) && semantic.enabled_languages.length
+        ? semantic.enabled_languages.join(", ")
+        : "-";
+    }
+    var legacy = $("privacyLegacyWarn");
+    if (legacy) legacy.hidden = modeKey !== "off";
+    updatePrivacyActionButtons();
+  }
+
+  async function loadPrivacyPolicy() {
+    try {
+      var res = await api("GET", "/api/privacy/policy");
+      if (res.ok && res.data) {
+        applyPrivacyPolicy(res.data);
+        return res.data;
+      }
+    } catch (e) {}
+    return null;
   }
 
   function applyStudioAttrs() {
@@ -2946,6 +3430,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
       $("mdDone").textContent = job.markdown_preview || "";
       renderReviewCard(job);
     }
+    updatePrivacyActionButtons();
   }
 
   function updateScanPhases(phase) {
@@ -3054,6 +3539,16 @@ button, input, select, textarea { font: inherit; color: inherit; }
             loadJob(job.job_id);
           });
           li.appendChild(btn);
+          var privacyBtn = document.createElement("button");
+          privacyBtn.type = "button";
+          privacyBtn.className = "privacy-recent-action";
+          privacyBtn.setAttribute("data-job-id", job.job_id);
+          privacyBtn.textContent = t("privacy.open");
+          privacyBtn.addEventListener("click", function (ev) {
+            ev.stopPropagation();
+            openPrivacyReview(job.job_id);
+          });
+          li.appendChild(privacyBtn);
           ul.appendChild(li);
         })(jobs[i]);
       }
@@ -3065,6 +3560,1015 @@ button, input, select, textarea { font: inherit; color: inherit; }
       var res = await api("GET", "/api/jobs");
       if (res.ok && res.data) renderRecentJobs(res.data.jobs || []);
     } catch (e) {}
+  }
+
+  /* ── Privacy Review ─────────────────────────────────────────────────── */
+  function privacyText(zh, en) { return lang === "zh" ? zh : en; }
+
+  function setPrivacyStatus(message, tone) {
+    var el = $("privacyModalStatus");
+    if (!el) return;
+    el.textContent = message || "";
+    if (tone) el.setAttribute("data-tone", tone);
+    else el.removeAttribute("data-tone");
+  }
+
+  function privacyJobPath(suffix) {
+    return "/api/jobs/" + encodeURIComponent(String(state.privacy.jobId || "")) + "/privacy" + (suffix || "");
+  }
+
+  function clonePrivacyBoxes(boxes) {
+    return (Array.isArray(boxes) ? boxes : []).map(function (box) {
+      var bbox = Array.isArray(box.bbox_norm) ? box.bbox_norm.slice(0, 4).map(Number) : [0, 0, 0, 0];
+      return {
+        bbox_norm: bbox,
+        category: String(box.category || "VIS_TEXT"),
+        frame_id: box.frame_id == null ? null : String(box.frame_id),
+        label: String(box.label || "")
+      };
+    });
+  }
+
+  function revokePrivacyBlobs() {
+    ["privacyZ0Img", "privacyZ1Img"].forEach(function (id) {
+      var img = $(id);
+      if (!img) return;
+      var url = img.getAttribute("data-object-url");
+      if (url) {
+        try { URL.revokeObjectURL(url); } catch (e) {}
+        img.removeAttribute("data-object-url");
+      }
+      img.removeAttribute("src");
+      img.removeAttribute("data-req");
+    });
+  }
+
+  async function loadPrivacyBlobImage(img, url) {
+    if (!img) return;
+    var req = String(Date.now()) + "-" + Math.random().toString(36).slice(2);
+    img.setAttribute("data-req", req);
+    try {
+      var resp = await fetch(url, {
+        headers: { "X-VS-Token": TOKEN },
+        cache: "no-store",
+        credentials: "same-origin"
+      });
+      if (img.getAttribute("data-req") !== req) return;
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      var blob = await resp.blob();
+      if (img.getAttribute("data-req") !== req) return;
+      var previous = img.getAttribute("data-object-url");
+      if (previous) {
+        try { URL.revokeObjectURL(previous); } catch (e) {}
+      }
+      var objUrl = URL.createObjectURL(blob);
+      img.setAttribute("data-object-url", objUrl);
+      img.src = objUrl;
+    } catch (e) {
+      var staleUrl = img.getAttribute("data-object-url");
+      if (staleUrl) {
+        try { URL.revokeObjectURL(staleUrl); } catch (err) {}
+        img.removeAttribute("data-object-url");
+      }
+      img.removeAttribute("src");
+    }
+  }
+
+  function currentPrivacyFrame() {
+    var p = state.privacy;
+    var frames = (p.payload && p.payload.frames) || [];
+    return frames[p.frameIndex] || null;
+  }
+
+  function filteredPrivacyFrames() {
+    var p = state.privacy;
+    var frames = (p.payload && p.payload.frames) || [];
+    var category = $("privacyCategoryFilter") ? $("privacyCategoryFilter").value : "";
+    var severity = $("privacySeverityFilter") ? $("privacySeverityFilter").value : "";
+    var onlyOverlap = $("privacyOnlyOverlap") && $("privacyOnlyOverlap").checked;
+    var onlyUnreadable = $("privacyOnlyUnreadable") && $("privacyOnlyUnreadable").checked;
+    var overlap = ((p.payload && p.payload.quality_summary) || {}).overlap_warning_frames || [];
+    var result = [];
+    for (var i = 0; i < frames.length; i += 1) {
+      var f = frames[i];
+      if (category && (f.categories || []).indexOf(category) === -1) continue;
+      if (severity && String(f.max_severity || "none") !== severity) continue;
+      if (onlyOverlap && overlap.indexOf(f.frame_id) === -1) continue;
+      if (onlyUnreadable && (!f.unreadable_regions || !f.unreadable_regions.length)) continue;
+      result.push({ frame: f, index: i });
+    }
+    return result;
+  }
+
+  function rebuildPrivacySelect(select, values, selected, allLabel) {
+    if (!select) return;
+    clearNode(select);
+    if (allLabel != null) {
+      var all = document.createElement("option");
+      all.value = "";
+      all.textContent = allLabel;
+      select.appendChild(all);
+    }
+    values.forEach(function (value) {
+      var option = document.createElement("option");
+      option.value = value;
+      option.textContent = value;
+      if (String(value) === String(selected)) option.selected = true;
+      select.appendChild(option);
+    });
+  }
+
+  function populatePrivacyFilters() {
+    var payload = state.privacy.payload || {};
+    var categories = [];
+    (payload.frames || []).forEach(function (frame) {
+      (frame.categories || []).forEach(function (category) {
+        if (categories.indexOf(category) === -1) categories.push(category);
+      });
+    });
+    categories.sort();
+    var filter = $("privacyCategoryFilter");
+    var current = filter ? filter.value : "";
+    rebuildPrivacySelect(filter, categories, current, t("privacy.filter.allCategories"));
+    var manual = $("privacyManualCategory");
+    var manualValues = categories.filter(function (category) {
+      return category !== "PROTECTED" && category !== "SECRET_BODY";
+    });
+    if (!manualValues.length) manualValues = ["VIS_TEXT", "VIS_REPEAT", "VIS_LOGO", "VIS_DYNAMIC", "DOC_METADATA", "IMG_METADATA", "HIDDEN_CONTENT", "TEXT_ENTITY", "CODE_ID"];
+    if (manualValues.indexOf(state.privacy.manualCategory) === -1) state.privacy.manualCategory = manualValues[0];
+    rebuildPrivacySelect(manual, manualValues, state.privacy.manualCategory, null);
+  }
+
+  function renderPrivacyFilmstrip() {
+    var list = $("privacyFilmstrip");
+    if (!list) return;
+    clearNode(list);
+    var items = filteredPrivacyFrames();
+    if (!items.length) {
+      var empty = document.createElement("p");
+      empty.className = "muted small";
+      empty.textContent = privacyText("没有符合筛选条件的画面。", "No frames match the current filters.");
+      list.appendChild(empty);
+      return;
+    }
+    items.forEach(function (item) {
+      var frame = item.frame;
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "privacy-frame-item";
+      button.setAttribute("role", "option");
+      button.setAttribute("aria-selected", item.index === state.privacy.frameIndex ? "true" : "false");
+      button.setAttribute("data-action", "privacy-select-frame");
+      button.setAttribute("data-index", String(item.index));
+      var thumb = document.createElement("span");
+      thumb.className = "privacy-frame-thumb";
+      thumb.textContent = String(item.index + 1);
+      thumb.setAttribute("aria-hidden", "true");
+      thumb.style.display = "flex";
+      thumb.style.alignItems = "center";
+      thumb.style.justifyContent = "center";
+      thumb.style.background = frame.has_z1 ? "#1d2a33" : "#2a2520";
+      thumb.style.color = "#d9d2c5";
+      thumb.style.fontSize = "0.68rem";
+      var meta = document.createElement("span");
+      meta.className = "privacy-frame-meta";
+      var title = document.createElement("b");
+      title.textContent = frame.frame_id;
+      var sub = document.createElement("small");
+      sub.textContent = (frame.timestamp_sec != null ? frame.timestamp_sec + "s" : "-") + " · " + frame.finding_count + " " + privacyText("项发现", "findings");
+      var risk = document.createElement("span");
+      risk.className = "privacy-risk";
+      var severity = document.createElement("span");
+      severity.className = "privacy-badge " + (frame.max_severity || "none");
+      severity.textContent = String(frame.max_severity || "none");
+      risk.appendChild(severity);
+      if (!frame.has_z1) {
+        var noZ1 = document.createElement("span");
+        noZ1.className = "privacy-badge high";
+        noZ1.textContent = "no Z1";
+        risk.appendChild(noZ1);
+      }
+      if (frame.unreadable_regions && frame.unreadable_regions.length) {
+        var unreadable = document.createElement("span");
+        unreadable.className = "privacy-badge medium";
+        unreadable.textContent = "unreadable";
+        risk.appendChild(unreadable);
+      }
+      meta.appendChild(title);
+      meta.appendChild(sub);
+      meta.appendChild(risk);
+      button.appendChild(thumb);
+      button.appendChild(meta);
+      list.appendChild(button);
+    });
+  }
+
+  function renderPrivacyLegend() {
+    var box = $("privacyCategoryLegend");
+    if (!box) return;
+    clearNode(box);
+    var counts = ((state.privacy.payload || {}).quality_summary || {}).findings_by_category || {};
+    var keys = Object.keys(counts).sort();
+    if (!keys.length) {
+      var none = document.createElement("span");
+      none.className = "muted small";
+      none.textContent = privacyText("暂无自动发现。", "No automatic findings.");
+      box.appendChild(none);
+      return;
+    }
+    keys.forEach(function (category) {
+      var badge = document.createElement("span");
+      badge.className = "privacy-badge " + (category === "PROTECTED" || category === "SECRET_BODY" ? "protected" : "z1");
+      badge.textContent = category + " · " + counts[category];
+      box.appendChild(badge);
+    });
+  }
+
+  function addPrivacyMeta(list, label, value) {
+    var dt = document.createElement("dt");
+    dt.textContent = label;
+    var dd = document.createElement("dd");
+    dd.textContent = value == null || value === "" ? "-" : String(value);
+    list.appendChild(dt);
+    list.appendChild(dd);
+  }
+
+  function renderPrivacyInspector() {
+    var box = $("privacyInspector");
+    if (!box) return;
+    clearNode(box);
+    var dl = document.createElement("dl");
+    var selected = state.privacy.selected;
+    var payload = state.privacy.payload || {};
+    if (selected && selected.kind === "manual") {
+      var manualBox = state.privacy.boxes[selected.index];
+      if (manualBox) {
+        addPrivacyMeta(dl, privacyText("类型", "Type"), privacyText("手动选框", "Manual box"));
+        addPrivacyMeta(dl, privacyText("类别", "Category"), manualBox.category);
+        addPrivacyMeta(dl, privacyText("范围", "Scope"), manualBox.frame_id || privacyText("全部画面", "All frames"));
+        addPrivacyMeta(dl, "bbox_norm", "[" + manualBox.bbox_norm.map(function (v) { return Number(v).toFixed(3); }).join(", ") + "]");
+        addPrivacyMeta(dl, privacyText("标签", "Label"), manualBox.label || "-");
+      }
+    } else if (selected && selected.kind === "finding") {
+      var frameForFinding = currentPrivacyFrame();
+      var finding = (payload.findings || [])[selected.index];
+      if (finding && frameForFinding && finding.frame_id !== frameForFinding.frame_id) finding = null;
+      if (finding) {
+        addPrivacyMeta(dl, privacyText("类型", "Type"), privacyText("自动发现", "Automatic finding"));
+        addPrivacyMeta(dl, privacyText("类别", "Category"), finding.category);
+        addPrivacyMeta(dl, privacyText("严重度", "Severity"), finding.severity);
+        addPrivacyMeta(dl, privacyText("来源", "Source"), finding.source);
+        addPrivacyMeta(dl, privacyText("置信度", "Confidence"), finding.confidence == null ? "-" : Number(finding.confidence).toFixed(3));
+        addPrivacyMeta(dl, "reason_codes", (finding.reason_codes || []).join(", ") || "-");
+        addPrivacyMeta(dl, privacyText("检测器", "Detector"), (finding.detector_id || "-") + " " + (finding.detector_version || ""));
+        if (finding.bbox_norm) {
+          addPrivacyMeta(dl, "bbox_norm", "[" + finding.bbox_norm.map(function (v) { return Number(v).toFixed(3); }).join(", ") + "]");
+        }
+      }
+    } else {
+      var frame = currentPrivacyFrame();
+      if (frame) {
+        addPrivacyMeta(dl, privacyText("画面", "Frame"), frame.frame_id);
+        addPrivacyMeta(dl, privacyText("时间", "Timestamp"), frame.timestamp_sec == null ? "-" : frame.timestamp_sec + "s");
+        addPrivacyMeta(dl, privacyText("发现数", "Findings"), frame.finding_count);
+        addPrivacyMeta(dl, privacyText("最大严重度", "Max severity"), frame.max_severity);
+        addPrivacyMeta(dl, privacyText("Z1", "Z1"), frame.has_z1 ? privacyText("已生成", "available") : privacyText("缺失", "missing"));
+      } else {
+        addPrivacyMeta(dl, privacyText("画面", "Frame"), privacyText("未选择", "none"));
+      }
+    }
+    box.appendChild(dl);
+    if (selected && selected.kind === "finding") {
+      var frameForProtected = currentPrivacyFrame();
+      var selectedFinding = (payload.findings || [])[selected.index];
+      if (selectedFinding && frameForProtected && selectedFinding.frame_id !== frameForProtected.frame_id) selectedFinding = null;
+      if (selectedFinding && selectedFinding.category === "PROTECTED") {
+        var protectedBadge = document.createElement("p");
+        protectedBadge.className = "privacy-badge protected";
+        protectedBadge.style.marginTop = "6px";
+        protectedBadge.textContent = "PROTECTED · non-maskable";
+        box.appendChild(protectedBadge);
+      }
+    }
+  }
+
+  function renderPrivacyQuality() {
+    var box = $("privacyQuality");
+    if (!box) return;
+    clearNode(box);
+    var q = (state.privacy.payload || {}).quality_summary || {};
+    var list = document.createElement("ul");
+    [
+      [privacyText("总画面", "Total frames"), q.total_frames],
+      [privacyText("已准备 Z1", "Prepared Z1"), q.prepared_frames],
+      [privacyText("不可读区域", "Unreadable regions"), q.unreadable_region_count],
+      [privacyText("不确定块", "Uncertain blocks"), q.uncertain_block_count],
+      [privacyText("重叠警告", "Overlap warnings"), (q.overlap_warning_frames || []).length]
+    ].forEach(function (pair) {
+      var li = document.createElement("li");
+      li.textContent = pair[0] + ": " + (pair[1] == null ? "-" : pair[1]);
+      list.appendChild(li);
+    });
+    box.appendChild(list);
+  }
+
+  function renderPrivacyBoxList() {
+    var list = $("privacyBoxList");
+    var count = $("privacyBoxCount");
+    if (count) count.textContent = "(" + state.privacy.boxes.length + ")";
+    if (!list) return;
+    clearNode(list);
+    if (!state.privacy.boxes.length) {
+      var empty = document.createElement("p");
+      empty.className = "muted small";
+      empty.textContent = privacyText("尚未添加手动选框。", "No manual boxes yet.");
+      list.appendChild(empty);
+      return;
+    }
+    state.privacy.boxes.forEach(function (box, index) {
+      var row = document.createElement("div");
+      row.className = "privacy-box-row";
+      row.setAttribute("role", "button");
+      row.setAttribute("tabindex", "0");
+      row.setAttribute("data-action", "privacy-select-box");
+      row.setAttribute("data-index", String(index));
+      if (state.privacy.selected && state.privacy.selected.kind === "manual" && state.privacy.selected.index === index) {
+        row.setAttribute("data-selected", "true");
+      }
+      var label = document.createElement("span");
+      label.textContent = box.category + (box.frame_id ? "" : " · " + privacyText("全部", "all"));
+      var spacer = document.createElement("span");
+      spacer.className = "spacer";
+      var remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "privacy-recent-action";
+      remove.setAttribute("data-action", "privacy-delete-box");
+      remove.setAttribute("data-index", String(index));
+      remove.textContent = "✕";
+      row.appendChild(label);
+      row.appendChild(spacer);
+      row.appendChild(remove);
+      list.appendChild(row);
+    });
+  }
+
+  function renderPrivacyAuth() {
+    var list = $("privacyAuthList");
+    if (!list) return;
+    clearNode(list);
+    var rows = ((state.privacy.payload || {}).authorizations) || [];
+    if (!rows.length) {
+      var empty = document.createElement("p");
+      empty.className = "muted small";
+      empty.textContent = privacyText("暂无授权。", "No authorizations.");
+      list.appendChild(empty);
+      return;
+    }
+    rows.forEach(function (row) {
+      var item = document.createElement("div");
+      item.className = "privacy-auth-row";
+      var text = document.createElement("span");
+      var role = String(row.grantor_role || "-");
+      var classification = String(row.source_classification || "-");
+      var revoked = Boolean(row.revoked_at_utc);
+      text.textContent = role + " · " + classification + (revoked ? " · revoked" : " · expires " + String(row.expires_at_utc || "-"));
+      var spacer = document.createElement("span");
+      spacer.className = "spacer";
+      item.appendChild(text);
+      item.appendChild(spacer);
+      if (!revoked) {
+        var revoke = document.createElement("button");
+        revoke.type = "button";
+        revoke.className = "privacy-recent-action";
+        revoke.setAttribute("data-action", "privacy-revoke");
+        revoke.setAttribute("data-id", String(row.authorization_id || ""));
+        revoke.textContent = privacyText("撤销", "Revoke");
+        item.appendChild(revoke);
+      }
+      list.appendChild(item);
+    });
+  }
+
+  function ensurePrivacyApprovalChoices() {
+    var p = state.privacy;
+    var jobId = String(p.jobId || "");
+    var categoriesBox = $("privacyApprovalCategories");
+    if (!categoriesBox || categoriesBox.getAttribute("data-job") === jobId) return;
+    categoriesBox.setAttribute("data-job", jobId);
+    clearNode(categoriesBox);
+    ["VIS_TEXT", "VIS_REPEAT", "VIS_LOGO", "VIS_DYNAMIC", "DOC_METADATA", "IMG_METADATA", "HIDDEN_CONTENT", "TEXT_ENTITY", "CODE_ID", "AUDIO_ENTITY", "UNKNOWN_MARK"].forEach(function (category) {
+      var label = document.createElement("label");
+      var input = document.createElement("input");
+      input.type = "checkbox";
+      input.name = "privacyApprovalCategory";
+      input.value = category;
+      input.checked = true;
+      var span = document.createElement("span");
+      span.textContent = category;
+      label.appendChild(input);
+      label.appendChild(span);
+      categoriesBox.appendChild(label);
+    });
+    var purposesBox = $("privacyApprovalPurposes");
+    clearNode(purposesBox);
+    ["recognize_batch", "boundary_arbiter", "block_revision", "audio_asr"].forEach(function (purpose) {
+      var label = document.createElement("label");
+      var input = document.createElement("input");
+      input.type = "checkbox";
+      input.name = "privacyApprovalPurpose";
+      input.value = purpose;
+      input.checked = purpose === "recognize_batch";
+      var span = document.createElement("span");
+      span.textContent = purpose;
+      label.appendChild(input);
+      label.appendChild(span);
+      purposesBox.appendChild(label);
+    });
+    var destinationsBox = $("privacyApprovalDestinations");
+    clearNode(destinationsBox);
+    var destinations = ((state.privacyPolicy || {}).approved_destinations) || [];
+    if (!destinations.length) {
+      var none = document.createElement("span");
+      none.className = "muted small";
+      none.textContent = privacyText("策略未配置目标。", "No approved destinations configured.");
+      destinationsBox.appendChild(none);
+    }
+    destinations.forEach(function (destination) {
+      var label = document.createElement("label");
+      var input = document.createElement("input");
+      input.type = "checkbox";
+      input.name = "privacyApprovalDestination";
+      input.value = String(destination.destination_id || "");
+      input.checked = true;
+      var span = document.createElement("span");
+      span.textContent = String(destination.destination_id || "-") + (destination.host ? " · " + destination.host : "");
+      label.appendChild(input);
+      label.appendChild(span);
+      destinationsBox.appendChild(label);
+    });
+  }
+
+  function renderPrivacyApprovalState() {
+    var p = state.privacy;
+    var stale = Boolean((p.payload || {}).stale_z1);
+    var disabled = p.busy || p.dirty || stale;
+    var button = $("privacyApproveBtn");
+    if (button) button.disabled = disabled;
+    var hint = $("privacyApproveHint");
+    if (hint) {
+      hint.textContent = p.dirty
+        ? privacyText("有未保存的选框，请先保存并重新生成 Z1。", "Unsaved boxes: save and re-prepare Z1 first.")
+        : (stale
+          ? privacyText("Z1 已过期或缺失，请重新生成后再授权。", "Z1 is stale or incomplete: re-prepare locally before approving.")
+          : privacyText("服务端会再次校验策略、分类与目标。", "The server re-validates policy, classification, and destinations."));
+    }
+  }
+
+  function privacyBoxStyle(el, bbox) {
+    el.style.left = (Number(bbox[0]) * 100) + "%";
+    el.style.top = (Number(bbox[1]) * 100) + "%";
+    el.style.width = (Math.max(0, bbox[2] - bbox[0]) * 100) + "%";
+    el.style.height = (Math.max(0, bbox[3] - bbox[1]) * 100) + "%";
+  }
+
+  function drawPrivacyOverlay() {
+    var overlay = $("privacyZ0Overlay");
+    if (!overlay) return;
+    clearNode(overlay);
+    var frame = currentPrivacyFrame();
+    if (!frame) return;
+    ((frame.unreadable_regions) || []).forEach(function (bbox) {
+      if (!Array.isArray(bbox) || bbox.length !== 4) return;
+      var region = document.createElement("div");
+      region.className = "privacy-unreadable";
+      privacyBoxStyle(region, bbox);
+      overlay.appendChild(region);
+    });
+    var payload = state.privacy.payload || {};
+    (payload.findings || []).forEach(function (finding, index) {
+      if (finding.frame_id !== frame.frame_id || !finding.bbox_norm) return;
+      var box = document.createElement("div");
+      box.className = "privacy-box";
+      box.setAttribute("data-kind", "finding");
+      box.setAttribute("data-index", String(index));
+      box.setAttribute("data-severity", String(finding.severity || "low"));
+      box.setAttribute("data-category", String(finding.category || ""));
+      if (finding.category === "PROTECTED" || finding.category === "SECRET_BODY") {
+        box.setAttribute("data-protected", "true");
+      }
+      privacyBoxStyle(box, finding.bbox_norm);
+      var label = document.createElement("span");
+      label.className = "privacy-box-label";
+      label.textContent = finding.category + " · " + (finding.severity || "low");
+      box.appendChild(label);
+      if (state.privacy.selected && state.privacy.selected.kind === "finding" && state.privacy.selected.index === index) {
+        box.setAttribute("data-selected", "true");
+      }
+      overlay.appendChild(box);
+    });
+    state.privacy.boxes.forEach(function (manualBox, index) {
+      if (manualBox.frame_id && manualBox.frame_id !== frame.frame_id) return;
+      var box = document.createElement("div");
+      box.className = "privacy-box";
+      box.setAttribute("data-kind", "manual");
+      box.setAttribute("data-index", String(index));
+      box.setAttribute("data-category", manualBox.category);
+      privacyBoxStyle(box, manualBox.bbox_norm);
+      var selected = state.privacy.selected && state.privacy.selected.kind === "manual" && state.privacy.selected.index === index;
+      if (selected) box.setAttribute("data-selected", "true");
+      var label = document.createElement("span");
+      label.className = "privacy-box-label";
+      label.textContent = (manualBox.category || "manual") + " · manual";
+      box.appendChild(label);
+      if (selected && state.privacy.tool === "select") {
+        ["nw", "ne", "se", "sw"].forEach(function (handleName) {
+          var handle = document.createElement("span");
+          handle.className = "privacy-handle";
+          handle.setAttribute("data-handle", handleName);
+          handle.setAttribute("data-box-index", String(index));
+          box.appendChild(handle);
+        });
+      }
+      overlay.appendChild(box);
+    });
+    if (state.privacy.draft) {
+      var draft = document.createElement("div");
+      draft.className = "privacy-draw-box";
+      draft.id = "privacyDrawBox";
+      privacyBoxStyle(draft, state.privacy.draft);
+      overlay.appendChild(draft);
+    }
+    layoutPrivacyOverlay();
+  }
+
+  function layoutPrivacyOverlay() {
+    var img = $("privacyZ0Img");
+    var wrap = $("privacyZ0Wrap");
+    var overlay = $("privacyZ0Overlay");
+    if (!img || !wrap || !overlay || !img.naturalWidth || !img.naturalHeight) return;
+    var wrapRect = wrap.getBoundingClientRect();
+    var imgRect = img.getBoundingClientRect();
+    if (!imgRect.width || !imgRect.height) return;
+    var scale = Math.min(imgRect.width / img.naturalWidth, imgRect.height / img.naturalHeight);
+    var contentW = img.naturalWidth * scale;
+    var contentH = img.naturalHeight * scale;
+    overlay.style.left = (imgRect.left - wrapRect.left + (imgRect.width - contentW) / 2) + "px";
+    overlay.style.top = (imgRect.top - wrapRect.top + (imgRect.height - contentH) / 2) + "px";
+    overlay.style.width = contentW + "px";
+    overlay.style.height = contentH + "px";
+  }
+
+  function renderPrivacyViewer() {
+    var p = state.privacy;
+    var frame = currentPrivacyFrame();
+    var viewer = $("privacyViewer");
+    if (viewer) viewer.setAttribute("data-view", p.view);
+    var position = $("privacyFramePosition");
+    if (position) {
+      var visible = filteredPrivacyFrames();
+      var found = 0;
+      for (var i = 0; i < visible.length; i += 1) if (visible[i].index === p.frameIndex) found = i + 1;
+      position.textContent = (p.frameIndex + 1) + " / " + ((p.payload && p.payload.frames) || []).length + (visible.length !== ((p.payload && p.payload.frames) || []).length ? " · " + found + "/" + visible.length : "");
+    }
+    var hint = $("privacyViewerHint");
+    if (hint) {
+      hint.textContent = p.tool === "draw"
+        ? privacyText("拖拽绘制红框；松开后写入当前范围。V 切换选择，Delete 删除。", "Drag to draw a box; release writes it to the selected scope. V selects, Delete removes.")
+        : privacyText("点击选框选择；拖动移动，角柄缩放。D 切换框选，Delete 删除。", "Click a box to select; drag to move, corner handles resize. D draws, Delete removes.");
+    }
+    ["privacyPrevBtn", "privacyNextBtn"].forEach(function (id) {
+      var btn = $(id);
+      if (btn) btn.disabled = !p.payload || !((p.payload.frames || []).length);
+    });
+    if (!frame) return;
+    var overlay = $("privacyZ0Overlay");
+    if (overlay) overlay.setAttribute("data-tool", p.tool);
+    var version = p.cacheBust ? "&v=" + encodeURIComponent(p.cacheBust) : "";
+    loadPrivacyBlobImage($("privacyZ0Img"), frame.z0_preview_url + version).then(function () {
+      drawPrivacyOverlay();
+    }).catch(function () {});
+    loadPrivacyBlobImage($("privacyZ1Img"), frame.z1_preview_url + version).catch(function () {});
+    drawPrivacyOverlay();
+  }
+
+  function renderPrivacyModal() {
+    var p = state.privacy;
+    var payload = p.payload || {};
+    var stateBadge = $("privacyStateBadge");
+    if (stateBadge) stateBadge.textContent = String(payload.state || "-");
+    populatePrivacyFilters();
+    renderPrivacyFilmstrip();
+    renderPrivacyLegend();
+    renderPrivacyViewer();
+    renderPrivacyInspector();
+    renderPrivacyQuality();
+    renderPrivacyBoxList();
+    renderPrivacyAuth();
+    ensurePrivacyApprovalChoices();
+    renderPrivacyApprovalState();
+    var stale = Boolean(payload.stale_z1);
+    if (p.dirty) {
+      setPrivacyStatus(privacyText("有未保存的选框；保存后需重新生成 Z1。", "Unsaved boxes; save them and re-prepare Z1."), "warn");
+    } else if (stale) {
+      setPrivacyStatus(privacyText("Z1 产物已过期或缺失；本地重新生成后才能授权。", "Z1 artifacts are stale or incomplete; re-prepare locally before approval."), "warn");
+    } else {
+      setPrivacyStatus(privacyText("本地状态已同步。", "Local privacy state is in sync."), "");
+    }
+  }
+
+  async function refreshPrivacyReview() {
+    var p = state.privacy;
+    if (!p.jobId) return;
+    p.requestSeq += 1;
+    var seq = p.requestSeq;
+    p.busy = true;
+    renderPrivacyApprovalState();
+    try {
+      var res = await api("GET", privacyJobPath(""));
+      if (seq !== p.requestSeq) return;
+      if (!res.ok) {
+        setPrivacyStatus(privacyText("读取失败：", "Load failed: ") + String(res.data.detail_safe || res.data.error || res.status), "danger");
+        return;
+      }
+      p.payload = res.data;
+      p.boxes = clonePrivacyBoxes(res.data.manual_boxes);
+      p.dirty = false;
+      p.selected = null;
+      var frames = res.data.frames || [];
+      if (p.frameIndex >= frames.length) p.frameIndex = Math.max(0, frames.length - 1);
+      renderPrivacyModal();
+    } catch (e) {
+      setPrivacyStatus(privacyText("读取失败：", "Load failed: ") + String((e && e.message) || e), "danger");
+    } finally {
+      if (seq === p.requestSeq) {
+        p.busy = false;
+        renderPrivacyApprovalState();
+      }
+    }
+  }
+
+  async function openPrivacyReview(jobId) {
+    var id = jobId || state.activeJobId;
+    if (!id) {
+      toast(privacyText("请先打开一个任务。", "Open a job first."));
+      return;
+    }
+    var p = state.privacy;
+    if (p.jobId !== id) {
+      p.jobId = id;
+      p.frameIndex = 0;
+      p.selected = null;
+      p.boxes = [];
+      p.payload = null;
+      p.dirty = false;
+    }
+    p.cacheBust = String(Date.now());
+    p.view = "sbs";
+    p.tool = "select";
+    var dialog = $("privacyReviewModal");
+    if (dialog && !dialog.open) dialog.showModal();
+    p.open = true;
+    var title = $("privacyReviewTitle");
+    if (title) title.textContent = t("privacy.review.title") + " · " + id;
+    setPrivacyStatus(privacyText("正在读取本地隐私状态…", "Loading local privacy state…"), "");
+    if (!state.privacyPolicyLoaded) await loadPrivacyPolicy();
+    await refreshPrivacyReview();
+    setTimeout(layoutPrivacyOverlay, 30);
+  }
+
+  function closePrivacyReview() {
+    var dialog = $("privacyReviewModal");
+    if (dialog && dialog.open) dialog.close();
+    state.privacy.open = false;
+    state.privacy.draft = null;
+    state.privacy.dragging = null;
+    revokePrivacyBlobs();
+    var overlay = $("privacyZ0Overlay");
+    if (overlay) clearNode(overlay);
+  }
+
+  function privacySelectFrame(index) {
+    state.privacy.frameIndex = index;
+    state.privacy.selected = null;
+    renderPrivacyFilmstrip();
+    renderPrivacyViewer();
+    renderPrivacyInspector();
+  }
+
+  function movePrivacyFrame(delta) {
+    var items = filteredPrivacyFrames();
+    if (!items.length) return;
+    var position = -1;
+    for (var i = 0; i < items.length; i += 1) if (items[i].index === state.privacy.frameIndex) position = i;
+    var next = position === -1 ? 0 : Math.max(0, Math.min(items.length - 1, position + delta));
+    privacySelectFrame(items[next].index);
+  }
+
+  function setPrivacyView(view) {
+    state.privacy.view = view;
+    document.querySelectorAll('[data-action="privacy-view"]').forEach(function (btn) {
+      btn.setAttribute("aria-pressed", btn.getAttribute("data-view") === view ? "true" : "false");
+    });
+    renderPrivacyViewer();
+  }
+
+  function setPrivacyTool(tool) {
+    state.privacy.tool = tool;
+    document.querySelectorAll('[data-action="privacy-tool"]').forEach(function (btn) {
+      btn.setAttribute("aria-pressed", btn.getAttribute("data-tool") === tool ? "true" : "false");
+    });
+    var overlay = $("privacyZ0Overlay");
+    if (overlay) overlay.setAttribute("data-tool", tool);
+    drawPrivacyOverlay();
+    renderPrivacyViewer();
+  }
+
+  function deletePrivacyBox(index) {
+    var p = state.privacy;
+    if (index == null || index < 0 || index >= p.boxes.length) return;
+    p.boxes.splice(index, 1);
+    p.selected = null;
+    p.dirty = true;
+    renderPrivacyBoxList();
+    drawPrivacyOverlay();
+    renderPrivacyApprovalState();
+  }
+
+  function deleteSelectedPrivacyBox() {
+    var selected = state.privacy.selected;
+    if (selected && selected.kind === "manual") deletePrivacyBox(selected.index);
+  }
+
+  function privacyOverlayPoint(ev) {
+    var overlay = $("privacyZ0Overlay");
+    if (!overlay) return { x: 0, y: 0 };
+    var rect = overlay.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { x: 0, y: 0 };
+    return {
+      x: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height))
+    };
+  }
+
+  function bindPrivacyPointerEvents() {
+    var overlay = $("privacyZ0Overlay");
+    if (!overlay) return;
+    overlay.addEventListener("pointerdown", function (ev) {
+      var p = state.privacy;
+      if (!p.payload || p.busy) return;
+      var handle = ev.target.closest ? ev.target.closest(".privacy-handle") : null;
+      var boxEl = ev.target.closest ? ev.target.closest(".privacy-box") : null;
+      if (handle && boxEl) {
+        ev.preventDefault();
+        p.selected = { kind: "manual", index: Number(handle.getAttribute("data-box-index")) };
+        p.dragging = {
+          mode: "resize",
+          handle: handle.getAttribute("data-handle"),
+          index: p.selected.index,
+          origin: privacyOverlayPoint(ev),
+          original: p.boxes[p.selected.index].bbox_norm.slice(0, 4)
+        };
+        overlay.setPointerCapture(ev.pointerId);
+        renderPrivacyInspector();
+        drawPrivacyOverlay();
+        return;
+      }
+      if (boxEl) {
+        var index = Number(boxEl.getAttribute("data-index"));
+        var kind = boxEl.getAttribute("data-kind");
+        if (kind === "manual") {
+          p.selected = { kind: "manual", index: index };
+          if (p.tool === "select") {
+            p.dragging = {
+              mode: "move",
+              index: index,
+              origin: privacyOverlayPoint(ev),
+              original: p.boxes[index].bbox_norm.slice(0, 4)
+            };
+            overlay.setPointerCapture(ev.pointerId);
+          }
+        } else {
+          p.selected = { kind: "finding", index: index };
+        }
+        renderPrivacyInspector();
+        renderPrivacyBoxList();
+        drawPrivacyOverlay();
+        return;
+      }
+      if (p.tool === "draw") {
+        ev.preventDefault();
+        var point = privacyOverlayPoint(ev);
+        p.dragging = { mode: "draw", start: point };
+        p.draft = [point.x, point.y, point.x, point.y];
+        drawPrivacyOverlay();
+        overlay.setPointerCapture(ev.pointerId);
+      } else {
+        p.selected = null;
+        renderPrivacyInspector();
+        renderPrivacyBoxList();
+        drawPrivacyOverlay();
+      }
+    });
+    overlay.addEventListener("pointermove", function (ev) {
+      var p = state.privacy;
+      if (!p.dragging) return;
+      var point = privacyOverlayPoint(ev);
+      ev.preventDefault();
+      if (p.dragging.mode === "draw") {
+        p.draft = [
+          Math.min(p.dragging.start.x, point.x),
+          Math.min(p.dragging.start.y, point.y),
+          Math.max(p.dragging.start.x, point.x),
+          Math.max(p.dragging.start.y, point.y)
+        ];
+        drawPrivacyOverlay();
+        return;
+      }
+      var original = p.dragging.original;
+      var dx = point.x - p.dragging.origin.x;
+      var dy = point.y - p.dragging.origin.y;
+      var bbox = original.slice(0, 4);
+      if (p.dragging.mode === "move") {
+        var width = original[2] - original[0];
+        var height = original[3] - original[1];
+        var left = Math.max(0, Math.min(1 - width, original[0] + dx));
+        var top = Math.max(0, Math.min(1 - height, original[1] + dy));
+        bbox = [left, top, left + width, top + height];
+      } else {
+        var handleName = p.dragging.handle;
+        if (handleName.indexOf("w") !== -1) bbox[0] = Math.max(0, Math.min(original[2] - 0.01, original[0] + dx));
+        if (handleName.indexOf("e") !== -1) bbox[2] = Math.min(1, Math.max(original[0] + 0.01, original[2] + dx));
+        if (handleName.indexOf("n") !== -1) bbox[1] = Math.max(0, Math.min(original[3] - 0.01, original[1] + dy));
+        if (handleName.indexOf("s") !== -1) bbox[3] = Math.min(1, Math.max(original[1] + 0.01, original[3] + dy));
+      }
+      p.boxes[p.dragging.index].bbox_norm = bbox;
+      p.dirty = true;
+      drawPrivacyOverlay();
+    });
+    function finishPrivacyDrag(ev) {
+      var p = state.privacy;
+      if (!p.dragging) return;
+      var mode = p.dragging.mode;
+      if (mode === "draw" && p.draft) {
+        var draft = p.draft;
+        if (draft[2] - draft[0] >= 0.01 && draft[3] - draft[1] >= 0.01) {
+          var frame = currentPrivacyFrame();
+          p.boxes.push({
+            bbox_norm: [draft[0], draft[1], draft[2], draft[3]],
+            category: p.manualCategory || "VIS_TEXT",
+            frame_id: p.scope === "current" && frame ? frame.frame_id : null,
+            label: ""
+          });
+          p.selected = { kind: "manual", index: p.boxes.length - 1 };
+          p.dirty = true;
+        }
+      }
+      p.draft = null;
+      p.dragging = null;
+      try { overlay.releasePointerCapture(ev.pointerId); } catch (e) {}
+      drawPrivacyOverlay();
+      renderPrivacyBoxList();
+      renderPrivacyInspector();
+      renderPrivacyApprovalState();
+    }
+    overlay.addEventListener("pointerup", finishPrivacyDrag);
+    overlay.addEventListener("pointercancel", finishPrivacyDrag);
+    var z0Image = $("privacyZ0Img");
+    if (z0Image) {
+      z0Image.addEventListener("load", function () {
+        layoutPrivacyOverlay();
+        drawPrivacyOverlay();
+      });
+    }
+    if (window.ResizeObserver) {
+      var observer = new ResizeObserver(function () { layoutPrivacyOverlay(); });
+      observer.observe($("privacyZ0Wrap"));
+    }
+    window.addEventListener("resize", layoutPrivacyOverlay);
+  }
+
+  function privacyCheckedValues(name) {
+    var values = [];
+    document.querySelectorAll('input[name="' + name + '"]:checked').forEach(function (input) {
+      values.push(input.value);
+    });
+    return values;
+  }
+
+  async function savePrivacyBoxes() {
+    var p = state.privacy;
+    if (!p.jobId || p.busy) return;
+    p.busy = true;
+    renderPrivacyApprovalState();
+    setPrivacyStatus(privacyText("正在保存选框…", "Saving manual boxes…"), "");
+    try {
+      var res = await api("POST", privacyJobPath("/boxes"), { manual_boxes: p.boxes });
+      if (!res.ok) {
+        setPrivacyStatus(privacyText("保存失败：", "Save failed: ") + String(res.data.detail_safe || res.data.error || res.status), "danger");
+        return;
+      }
+      p.payload = res.data;
+      p.boxes = clonePrivacyBoxes(res.data.manual_boxes);
+      p.dirty = false;
+      p.cacheBust = String(Date.now());
+      setPrivacyStatus(privacyText("选框已保存；Z1 已失效，请本地重新生成。", "Boxes saved; Z1 is now stale. Re-prepare locally."), "warn");
+      renderPrivacyModal();
+    } catch (e) {
+      setPrivacyStatus(privacyText("保存失败：", "Save failed: ") + String((e && e.message) || e), "danger");
+    } finally {
+      p.busy = false;
+      renderPrivacyApprovalState();
+    }
+  }
+
+  async function preparePrivacy() {
+    var p = state.privacy;
+    if (!p.jobId || p.busy) return;
+    p.busy = true;
+    renderPrivacyApprovalState();
+    setPrivacyStatus(privacyText("正在本地生成 Z1（无网络请求）…", "Preparing Z1 locally (no network request)…"), "");
+    try {
+      var res = await api("POST", privacyJobPath("/prepare"), {
+        manual_boxes: p.boxes,
+        source_classification: $("privacyClassification") ? $("privacyClassification").value : "unknown"
+      });
+      if (!res.ok) {
+        setPrivacyStatus(privacyText("生成失败：", "Prepare failed: ") + String(res.data.detail_safe || res.data.error || res.status), "danger");
+        return;
+      }
+      p.payload = res.data;
+      p.boxes = clonePrivacyBoxes(res.data.manual_boxes);
+      p.dirty = false;
+      p.cacheBust = String(Date.now());
+      setPrivacyStatus(privacyText("Z1 已重新生成，可提交服务端授权。", "Z1 re-prepared; server approval is available."), "");
+      renderPrivacyModal();
+    } catch (e) {
+      setPrivacyStatus(privacyText("生成失败：", "Prepare failed: ") + String((e && e.message) || e), "danger");
+    } finally {
+      p.busy = false;
+      renderPrivacyApprovalState();
+    }
+  }
+
+  async function approvePrivacy() {
+    var p = state.privacy;
+    if (!p.jobId || p.busy) return;
+    var categories = privacyCheckedValues("privacyApprovalCategory");
+    var purposes = privacyCheckedValues("privacyApprovalPurpose");
+    var destinations = privacyCheckedValues("privacyApprovalDestination");
+    if (!categories.length || !purposes.length || !destinations.length) {
+      setPrivacyStatus(privacyText("请至少选择一个类别、用途与目标。", "Select at least one category, purpose, and destination."), "danger");
+      return;
+    }
+    p.busy = true;
+    renderPrivacyApprovalState();
+    setPrivacyStatus(privacyText("服务端正在校验授权…", "Server is validating authorization…"), "");
+    try {
+      var res = await api("POST", privacyJobPath("/approve"), {
+        grantor_role: $("privacyGrantorRole") ? $("privacyGrantorRole").value : "user_confirmed",
+        source_classification: $("privacyClassification") ? $("privacyClassification").value : "unknown",
+        allowed_categories: categories,
+        allowed_purposes: purposes,
+        allowed_destination_ids: destinations,
+        ttl_sec: Number($("privacyTtl") ? $("privacyTtl").value : 3600)
+      });
+      if (!res.ok) {
+        setPrivacyStatus(privacyText("授权失败：", "Approval failed: ") + String(res.data.detail_safe || res.data.error || res.status), "danger");
+        return;
+      }
+      p.payload = res.data;
+      p.boxes = clonePrivacyBoxes(res.data.manual_boxes);
+      p.dirty = false;
+      setPrivacyStatus(privacyText("授权已创建。", "Authorization created."), "");
+      renderPrivacyModal();
+    } catch (e) {
+      setPrivacyStatus(privacyText("授权失败：", "Approval failed: ") + String((e && e.message) || e), "danger");
+    } finally {
+      p.busy = false;
+      renderPrivacyApprovalState();
+    }
+  }
+
+  async function revokePrivacy(authorizationId) {
+    var p = state.privacy;
+    if (!p.jobId || p.busy) return;
+    p.busy = true;
+    try {
+      var body = authorizationId ? { authorization_id: authorizationId } : {};
+      var res = await api("POST", privacyJobPath("/revoke"), body);
+      if (!res.ok) {
+        setPrivacyStatus(privacyText("撤销失败：", "Revoke failed: ") + String(res.data.detail_safe || res.data.error || res.status), "danger");
+        return;
+      }
+      p.payload = res.data;
+      setPrivacyStatus(privacyText("授权已撤销。", "Authorization revoked."), "");
+      renderPrivacyModal();
+    } catch (e) {
+      setPrivacyStatus(privacyText("撤销失败：", "Revoke failed: ") + String((e && e.message) || e), "danger");
+    } finally {
+      p.busy = false;
+      renderPrivacyApprovalState();
+    }
   }
 
   /* ── Frame Picker, Draft Persistence, ROI Modal, Lightbox ─────────────── */
@@ -4346,7 +5850,32 @@ button, input, select, textarea { font: inherit; color: inherit; }
     "clean-cache": function () { cleanCache(); },
     "mcp-install": function (el) { runMcpAction(el.getAttribute("data-client"), "install", el); },
     "mcp-preview": function (el) { runMcpAction(el.getAttribute("data-client"), "preview", el); },
-    "mcp-copy": function (el) { runMcpAction(el.getAttribute("data-client"), "copy", el); }
+    "mcp-copy": function (el) { runMcpAction(el.getAttribute("data-client"), "copy", el); },
+    "open-privacy-review": function (el) {
+      openPrivacyReview(el && el.getAttribute("data-job-id") ? el.getAttribute("data-job-id") : null);
+    },
+    "privacy-close": function () { closePrivacyReview(); },
+    "privacy-refresh": function () { refreshPrivacyReview(); },
+    "privacy-view": function (el) { setPrivacyView(el.getAttribute("data-view") || "sbs"); },
+    "privacy-tool": function (el) { setPrivacyTool(el.getAttribute("data-tool") || "select"); },
+    "privacy-select-frame": function (el) { privacySelectFrame(Number(el.getAttribute("data-index"))); },
+    "privacy-prev": function () { movePrivacyFrame(-1); },
+    "privacy-next": function () { movePrivacyFrame(1); },
+    "privacy-select-box": function (el) {
+      state.privacy.selected = { kind: "manual", index: Number(el.getAttribute("data-index")) };
+      renderPrivacyBoxList();
+      renderPrivacyInspector();
+      drawPrivacyOverlay();
+    },
+    "privacy-delete-box": function (el) {
+      var raw = el.getAttribute("data-index");
+      if (raw != null) deletePrivacyBox(Number(raw));
+      else deleteSelectedPrivacyBox();
+    },
+    "privacy-save-boxes": function () { savePrivacyBoxes(); },
+    "privacy-prepare": function () { preparePrivacy(); },
+    "privacy-approve": function () { approvePrivacy(); },
+    "privacy-revoke": function (el) { revokePrivacy(el.getAttribute("data-id") || null); }
   };
 
   function bindGlobalEvents() {
@@ -4369,6 +5898,28 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
     document.addEventListener("keydown", function (ev) {
       if (ev.isComposing) return;
+      var privacyDialog = $("privacyReviewModal");
+      if (privacyDialog && privacyDialog.open) {
+        var privacyTag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : "";
+        var privacyEditing = privacyTag === "input" || privacyTag === "textarea" || privacyTag === "select";
+        if (ev.key === "Escape") { ev.preventDefault(); closePrivacyReview(); return; }
+        if ((ev.key === "Delete" || ev.key === "Backspace") && !privacyEditing) {
+          ev.preventDefault();
+          deleteSelectedPrivacyBox();
+          return;
+        }
+        if ((ev.key === "v" || ev.key === "V") && !privacyEditing) {
+          ev.preventDefault();
+          setPrivacyTool("select");
+          return;
+        }
+        if ((ev.key === "d" || ev.key === "D") && !privacyEditing) {
+          ev.preventDefault();
+          setPrivacyTool("draw");
+          return;
+        }
+        return;
+      }
       var lb = $("lightbox");
       var roi = $("roiModal");
 
@@ -4470,6 +6021,28 @@ button, input, select, textarea { font: inherit; color: inherit; }
       ev.preventDefault();
       $("lightbox").close();
     });
+    $("privacyReviewModal").addEventListener("cancel", function (ev) {
+      ev.preventDefault();
+      closePrivacyReview();
+    });
+    $("privacyReviewModal").addEventListener("close", function () {
+      state.privacy.open = false;
+      revokePrivacyBlobs();
+    });
+    ["privacyCategoryFilter", "privacySeverityFilter", "privacyOnlyOverlap", "privacyOnlyUnreadable"].forEach(function (id) {
+      var el = $(id);
+      if (el) el.addEventListener("change", function () { renderPrivacyFilmstrip(); });
+    });
+    if ($("privacyManualCategory")) {
+      $("privacyManualCategory").addEventListener("change", function () {
+        state.privacy.manualCategory = $("privacyManualCategory").value || "VIS_TEXT";
+      });
+    }
+    if ($("privacyScope")) {
+      $("privacyScope").addEventListener("change", function () {
+        state.privacy.scope = $("privacyScope").value === "all" ? "all" : "current";
+      });
+    }
 
     $("composeForm").addEventListener("submit", function (ev) {
       ev.preventDefault();
@@ -4547,6 +6120,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
     }
 
     initRoiPointerDrag();
+    bindPrivacyPointerEvents();
   }
 
   async function boot() {
@@ -4562,6 +6136,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
     applyStudioAttrs();
     applyLocale();
     bindGlobalEvents();
+    await loadPrivacyPolicy();
 
     try {
       var cfgRes = await api("GET", "/api/config");

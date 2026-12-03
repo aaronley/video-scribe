@@ -97,7 +97,7 @@ def _approval(**overrides):
 
 def test_schema_v3_creates_all_privacy_tables_and_indexes(tmp_path):
     store = _store(tmp_path)
-    assert store.schema_version() == 3
+    assert store.schema_version() == 4
     connection = sqlite3.connect(store.state_db_path)
     try:
         tables = {
@@ -128,9 +128,9 @@ def test_schema_v3_creates_all_privacy_tables_and_indexes(tmp_path):
         migrations = connection.execute(
             "SELECT version, name FROM schema_migrations ORDER BY version"
         ).fetchall()
-        assert (3, "privacy_shield_tables") in [
-            (int(row[0]), str(row[1])) for row in migrations
-        ]
+        migration_pairs = [(int(row[0]), str(row[1])) for row in migrations]
+        assert (3, "privacy_shield_tables") in migration_pairs
+        assert (4, "privacy_p2_regions_and_boxes") in migration_pairs
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 0
     finally:
         connection.close()
@@ -312,3 +312,68 @@ def test_merged_document_rejects_local_full_and_restored_views(tmp_path):
         )
         != SHA
     )
+
+
+def test_schema_v4_manual_boxes_atomic_invalidation_and_unreadable_regions(tmp_path):
+    from video_scribe.privacy.models import ManualRedactionBox, compute_manual_boxes_sha256
+    from video_scribe.schemas.document_ir import NormBBox
+
+    store = _store(tmp_path)
+    box1 = ManualRedactionBox(
+        bbox_norm=NormBBox(x1=0.1, y1=0.2, x2=0.4, y2=0.35),
+        category=MarkCategory.VIS_TEXT,
+        frame_id="frame_0001",
+        label="header name",
+    )
+    # Upserts privacy_jobs if missing
+    sha1, changed1 = store.save_privacy_manual_boxes("job1", [box1], validate_frame_ids=False)
+    assert changed1 is True
+    assert sha1 == compute_manual_boxes_sha256([box1])
+    loaded_boxes, loaded_sha = store.load_privacy_manual_boxes("job1")
+    assert len(loaded_boxes) == 1
+    assert loaded_sha == sha1
+
+    # Save Z1 artifact with unreadable_regions + authorization + approval
+    store.upsert_privacy_job(
+        "job1",
+        privacy_mode=PrivacyMode.STRICT,
+        state="APPROVED",
+        source_classification=SourceClassification.INTERNAL_AUTHORIZED,
+        policy_fingerprint=FINGERPRINT,
+        policy_snapshot={"mode": "strict"},
+    )
+    art = SanitizedArtifactRef(
+        artifact_id="z1_art_1",
+        source_id="src1",
+        frame_id="frame_0001",
+        content_type="image/png",
+        sha256=SHA,
+        size_bytes=128,
+        policy_fingerprint=FINGERPRINT,
+        unreadable_regions=(NormBBox(x1=0.1, y1=0.2, x2=0.4, y2=0.35),),
+    )
+    store.save_privacy_artifact_ref(
+        art, job_id="job1", zone="Z1", rel_path="privacy/candidates/z1_art_1.png",
+        manual_boxes_sha256=sha1,
+    )
+    refs = store.list_privacy_artifact_refs("job1")
+    assert len(refs) == 1
+    assert refs[0]["unreadable_regions"] == [[0.1, 0.2, 0.4, 0.35]]
+    assert refs[0]["manual_boxes_sha256"] == sha1
+
+    store.save_privacy_authorization(_auth())
+    store.save_privacy_validation(_validation(), job_id="job1")
+    store.save_privacy_approval(_approval())
+
+    # Removing manual box must atomically purge Z1 refs, revoke authorizations & approvals,
+    # and downgrade state to LOCAL_PREPARING (P0-1 TOCTOU guard)
+    sha2, changed2 = store.save_privacy_manual_boxes("job1", [], validate_frame_ids=False)
+    assert changed2 is True
+    assert sha2 != sha1
+    assert store.list_privacy_artifact_refs("job1") == []
+    auth_after = store.load_privacy_authorization("auth1")
+    assert auth_after is not None and auth_after.revoked_at_utc is not None
+    app_after = store.load_privacy_approval("app1")
+    assert app_after is not None and app_after.dispatch_state == ApprovalDispatchState.REVOKED
+    job_after = store.load_privacy_job("job1")
+    assert job_after is not None and job_after["state"] == "LOCAL_PREPARING"

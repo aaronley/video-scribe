@@ -6,7 +6,7 @@ import hashlib
 import importlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,8 @@ from video_scribe.privacy.models import (
     PrivacyPolicyError,
     PrivacyValidationError,
     SanitizationPlan,
+    VisualDetectionConfig,
+    compute_manual_boxes_sha256,
 )
 from video_scribe.privacy.sanitizer import (
     LocalOcrProvider,
@@ -40,6 +42,16 @@ from video_scribe.privacy.semantic_detector import (
     CustomPrivacyDictionary,
     build_text_redactions,
     detect_text_findings,
+)
+from video_scribe.privacy.semantic_engines import (
+    CompositeSemanticDetector,
+    SemanticDetectionContext,
+)
+from video_scribe.privacy.visual_detector import (
+    assess_content_overlap,
+    detect_logo_candidates,
+    detect_repeated_visual_marks,
+    verify_dynamic_frame_identities,
 )
 from video_scribe.schemas.document_ir import NormBBox
 from video_scribe.schemas.privacy import (
@@ -378,90 +390,132 @@ class PrivacyEngine:
             reason_codes=reason_codes,
         )
 
-    def _run_local_ocr(
+    def _policy_config(self) -> Any:
+        return getattr(self.policy_engine, "config", None)
+
+    def _semantic_context(self) -> SemanticDetectionContext:
+        config = self._policy_config()
+        semantic = getattr(config, "semantic", None)
+        checks = getattr(config, "checks", None)
+        multilingual = bool(getattr(checks, "multilingual_semantic", True))
+        languages = (
+            tuple(getattr(semantic, "enabled_languages", ()) or ())
+            if multilingual
+            else ()
+        )
+        raw_conf = getattr(semantic, "min_confidence_for_auto_redact", 0.75)
+        return SemanticDetectionContext(
+            semantic_policy=semantic,
+            dictionary=self.dictionary,
+            enabled_languages=languages,
+            multilingual_enabled=multilingual,
+            min_confidence_for_auto_redact=float(0.75 if raw_conf is None else raw_conf),
+        )
+
+    def _semantic_detector(self) -> CompositeSemanticDetector:
+        detector = getattr(self, "_composite_semantic_detector", None)
+        if detector is None:
+            detector = CompositeSemanticDetector()
+            self._composite_semantic_detector = detector
+        return detector
+
+    def _visual_config(self) -> VisualDetectionConfig:
+        config = self._policy_config()
+        checks = getattr(config, "checks", None)
+        semantic = getattr(config, "semantic", None)
+        if config is None:
+            return VisualDetectionConfig(
+                enable_repeat=False, enable_logo=False, enable_dynamic=False
+            )
+        raw_overlap = getattr(semantic, "max_body_overlap_ratio", 0.25)
+        raw_conf = getattr(semantic, "min_confidence_for_auto_redact", 0.75)
+        return VisualDetectionConfig(
+            enable_repeat=bool(getattr(checks, "visual_repeat", True)),
+            enable_logo=bool(getattr(checks, "visual_logo", True)),
+            enable_dynamic=bool(getattr(checks, "visual_dynamic", True)),
+            logo_template_paths=tuple(
+                str(path) for path in (getattr(semantic, "logo_template_paths", ()) or ())
+            ),
+            max_body_overlap_ratio=float(0.25 if raw_overlap is None else raw_overlap),
+            low_confidence_threshold=float(0.75 if raw_conf is None else raw_conf),
+        )
+
+    @staticmethod
+    def _inverse_exif_step(
+        orientation: int,
+        orig_size: tuple[int, int],
+        upright_size: tuple[int, int],
+    ) -> CoordinateTransformStep | None:
+        if orientation == 1 and tuple(orig_size) == tuple(upright_size):
+            return None
+        return CoordinateTransformStep(
+            transform_id="inv_exif_step",
+            kind="exif_rotate",
+            src_size=(int(upright_size[0]), int(upright_size[1])),
+            dst_size=(int(orig_size[0]), int(orig_size[1])),
+            params={"orientation": _INVERSE_EXIF_ORIENTATION.get(orientation, 1)},
+        )
+
+    @staticmethod
+    def _map_finding_bbox(
+        finding: PrivacyFinding,
+        step: CoordinateTransformStep | None,
+    ) -> PrivacyFinding:
+        if step is None or finding.bbox_norm is None:
+            return finding
+        return finding.model_copy(
+            update={"bbox_norm": transform_bbox_step(finding.bbox_norm, step)}
+        )
+
+    def _detect_box_findings(
         self,
-        image_path: Path,
+        boxes: Sequence[OcrTextBox],
         *,
         source: SourceRef,
-        original_filename: str | None = None,
+        inverse_step: CoordinateTransformStep | None,
     ) -> list[PrivacyFinding]:
-        if self.ocr_provider is None:
-            if self.require_visual_ocr:
-                return [
-                    PrivacyFinding(
-                        finding_id=f"vis_unavail_{source.source_id}",
-                        source=source,
-                        category=MarkCategory.UNKNOWN_MARK,
-                        confidence=0.0,
-                        detector_id="privacy.visual.ocr",
-                        detector_version=_DETECTOR_VERSION,
-                        policy_reason=ReasonCode.DETECTOR_UNAVAILABLE,
+        context = self._semantic_context()
+        detector = self._semantic_detector()
+        cfg = getattr(self.policy_engine, "config", None)
+        checks = getattr(cfg, "checks", None)
+        ocr_deep_scan = bool(getattr(checks, "ocr_deep_scan", True))
+        if ocr_deep_scan:
+            raw_findings = detector.detect_ocr_boxes(boxes, source=source, context=context)
+            findings: list[PrivacyFinding] = []
+            seen_ids: set[str] = set()
+            for idx, item in enumerate(raw_findings):
+                mapped_bbox = (
+                    transform_bbox_step(item.bbox_norm, inverse_step)
+                    if inverse_step is not None and item.bbox_norm is not None
+                    else item.bbox_norm
+                )
+                det_id = (
+                    item.detector_id
+                    if item.detector_id.startswith("privacy.visual.ocr:")
+                    else f"privacy.visual.ocr:{item.detector_id}"
+                )
+                frame_tag = source.frame_id or "nf"
+                fid = item.finding_id
+                if fid in seen_ids:
+                    fid = f"ocr_{source.source_id}_{frame_tag}_{idx:04d}"
+                seen_ids.add(fid)
+                findings.append(
+                    item.model_copy(
+                        update={
+                            "finding_id": fid,
+                            "detector_id": det_id,
+                            "bbox_norm": mapped_bbox,
+                        }
                     )
-                ]
-            return []
-
-        _maybe_register_heif(image_path, original_filename)
-        try:
-            with Image.open(image_path) as raw_img:
-                raw_img.load()
-                exif = raw_img.getexif()
-                orientation = int(exif.get(0x0112, 1)) if exif else 1
-                orig_size = raw_img.size
-                oriented_img = ImageOps.exif_transpose(raw_img)
-                if oriented_img is raw_img:
-                    ocr_input = raw_img.copy()
-                else:
-                    ocr_input = oriented_img
-        except (UnidentifiedImageError, OSError):
-            return [
-                PrivacyFinding(
-                    finding_id=f"vis_unsup_{source.source_id}",
-                    source=source,
-                    category=MarkCategory.UNKNOWN_MARK,
-                    confidence=0.0,
-                    detector_id="privacy.visual.ocr",
-                    detector_version=_DETECTOR_VERSION,
-                    policy_reason=ReasonCode.UNSUPPORTED_FORMAT,
                 )
-            ]
+            return findings
 
-        try:
-            ocr_size = ocr_input.size
-            boxes: Sequence[OcrTextBox] = self.ocr_provider(ocr_input)
-        except Exception:
-            return [
-                PrivacyFinding(
-                    finding_id=f"vis_err_{source.source_id}",
-                    source=source,
-                    category=MarkCategory.UNKNOWN_MARK,
-                    confidence=0.0,
-                    detector_id="privacy.visual.ocr",
-                    detector_version=_DETECTOR_VERSION,
-                    policy_reason=ReasonCode.DETECTOR_UNAVAILABLE,
-                )
-            ]
-        finally:
-            ocr_input.close()
-
-        inverse_step: CoordinateTransformStep | None = None
-        if orientation != 1 or ocr_size != orig_size:
-            inv_orient = _INVERSE_EXIF_ORIENTATION.get(orientation, 1)
-            inverse_step = CoordinateTransformStep(
-                transform_id=f"inv_exif_{source.source_id}",
-                kind="exif_rotate",
-                src_size=ocr_size,
-                dst_size=orig_size,
-                params={"orientation": inv_orient},
-            )
-
-        findings: list[PrivacyFinding] = []
+        findings = []
         for box_idx, box in enumerate(boxes):
             if not box.text:
                 continue
-            text_findings = detect_text_findings(
-                box.text,
-                source=source,
-                dictionary=self.dictionary,
+            text_findings = detector.detect_text_findings(
+                box.text, source=source, context=context
             )
             if not text_findings:
                 continue
@@ -475,16 +529,119 @@ class PrivacyEngine:
                 if box.confidence is not None:
                     box_conf = max(0.0, min(1.0, float(box.confidence)))
                     conf = box_conf if conf is None else min(conf, box_conf)
+                frame_tag = source.frame_id or "nf"
                 findings.append(
                     tf.model_copy(
                         update={
-                            "finding_id": f"ocr_{source.source_id}_{box_idx:03d}_{item_idx:02d}",
+                            "finding_id": (
+                                f"ocr_{source.source_id}_{frame_tag}_{box_idx:03d}_{item_idx:02d}"
+                            ),
                             "detector_id": f"privacy.visual.ocr:{tf.detector_id}",
                             "bbox_norm": mapped_bbox,
                             "confidence": conf,
                         }
                     )
                 )
+        return findings
+
+    def _inspect_upright(
+        self,
+        image_path: Path,
+        *,
+        source: SourceRef,
+        original_filename: str | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> list[PrivacyFinding]:
+        """Run OCR + visual detectors on the EXIF-upright image, mapping boxes back to Z0."""
+        _maybe_register_heif(image_path, original_filename)
+        try:
+            with Image.open(image_path) as raw_img:
+                raw_img.load()
+                exif = raw_img.getexif()
+                orientation = int(exif.get(0x0112, 1)) if exif else 1
+                orig_size = raw_img.size
+                oriented = ImageOps.exif_transpose(raw_img)
+                upright = oriented.copy() if oriented is not raw_img else raw_img.copy()
+        except (UnidentifiedImageError, OSError):
+            return [
+                PrivacyFinding(
+                    finding_id=f"vis_unsup_{source.source_id}",
+                    source=source,
+                    category=MarkCategory.UNKNOWN_MARK,
+                    confidence=0.0,
+                    detector_id="privacy.visual.ocr",
+                    detector_version=_DETECTOR_VERSION,
+                    policy_reason=ReasonCode.UNSUPPORTED_FORMAT,
+                )
+            ]
+
+        findings: list[PrivacyFinding] = []
+        try:
+            inverse_step = self._inverse_exif_step(orientation, orig_size, upright.size)
+            boxes: Sequence[OcrTextBox] = ()
+            if self.ocr_provider is None:
+                if self.require_visual_ocr:
+                    findings.append(
+                        PrivacyFinding(
+                            finding_id=f"vis_unavail_{source.source_id}",
+                            source=source,
+                            category=MarkCategory.UNKNOWN_MARK,
+                            confidence=0.0,
+                            detector_id="privacy.visual.ocr",
+                            detector_version=_DETECTOR_VERSION,
+                            policy_reason=ReasonCode.DETECTOR_UNAVAILABLE,
+                        )
+                    )
+            else:
+                try:
+                    boxes = self.ocr_provider(upright)
+                except Exception:
+                    findings.append(
+                        PrivacyFinding(
+                            finding_id=f"vis_err_{source.source_id}",
+                            source=source,
+                            category=MarkCategory.UNKNOWN_MARK,
+                            confidence=0.0,
+                            detector_id="privacy.visual.ocr",
+                            detector_version=_DETECTOR_VERSION,
+                            policy_reason=ReasonCode.DETECTOR_UNAVAILABLE,
+                        )
+                    )
+                    boxes = ()
+            if boxes:
+                findings.extend(
+                    self._detect_box_findings(
+                        boxes, source=source, inverse_step=inverse_step
+                    )
+                )
+
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+
+            config = self._visual_config()
+            if config.enable_repeat:
+                repeated = detect_repeated_visual_marks(
+                    upright,
+                    source=source,
+                    ocr_boxes=boxes,
+                    config=config,
+                    cancel_token=cancel_token,
+                )
+                findings.extend(
+                    self._map_finding_bbox(finding, inverse_step) for finding in repeated
+                )
+            if config.enable_logo:
+                logos = detect_logo_candidates(
+                    upright,
+                    source=source,
+                    config=config,
+                    cancel_token=cancel_token,
+                )
+                findings.extend(
+                    self._map_finding_bbox(finding, inverse_step) for finding in logos
+                )
+        finally:
+            upright.close()
         return findings
 
     def inspect_frame(
@@ -496,7 +653,7 @@ class PrivacyEngine:
         original_filename: str | None = None,
         cancel_token: CancelToken | None = None,
     ) -> list[PrivacyFinding]:
-        """Inspect image metadata, local OCR (if configured), and optional text context."""
+        """Inspect metadata, upright-image OCR/visual marks, and optional text context."""
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
 
@@ -528,10 +685,11 @@ class PrivacyEngine:
             cancel_token.raise_if_cancelled()
 
         findings.extend(
-            self._run_local_ocr(
+            self._inspect_upright(
                 image_path,
                 source=source,
                 original_filename=original_filename,
+                cancel_token=cancel_token,
             )
         )
 
@@ -540,10 +698,10 @@ class PrivacyEngine:
 
         if text_context:
             findings.extend(
-                detect_text_findings(
+                self._semantic_detector().detect_text_findings(
                     text_context,
                     source=source,
-                    dictionary=self.dictionary,
+                    context=self._semantic_context(),
                 )
             )
 
@@ -702,6 +860,45 @@ class PrivacyEngine:
             cancel_token=cancel_token,
         )
 
+    def _assess_frame_overlap(
+        self,
+        frame: FramePrepareInput,
+        plan: SanitizationPlan,
+    ) -> tuple[float, bool]:
+        boxes: list[NormBBox] = list(plan.image_redaction_boxes)
+        boxes.extend(box.bbox_norm for box in frame.manual_boxes)
+        if not boxes:
+            return 1.0, False
+        try:
+            with Image.open(frame.image_path) as raw_img:
+                raw_img.load()
+                exif = raw_img.getexif()
+                orientation = int(exif.get(0x0112, 1)) if exif else 1
+                orig_size = raw_img.size
+                oriented = ImageOps.exif_transpose(raw_img)
+                upright = oriented.copy() if oriented is not raw_img else raw_img.copy()
+        except (UnidentifiedImageError, OSError):
+            return 1.0, False
+        try:
+            if orientation != 1 or orig_size != upright.size:
+                forward = CoordinateTransformStep(
+                    transform_id="fwd_exif_step",
+                    kind="exif_rotate",
+                    src_size=(int(orig_size[0]), int(orig_size[1])),
+                    dst_size=(int(upright.size[0]), int(upright.size[1])),
+                    params={"orientation": orientation},
+                )
+                mapped_boxes = [transform_bbox_step(box, forward) for box in boxes]
+                boxes = [box for box in mapped_boxes if box is not None]
+            _, retention, triggered = assess_content_overlap(
+                upright,
+                boxes,
+                max_body_overlap_ratio=self._visual_config().max_body_overlap_ratio,
+            )
+            return retention, triggered
+        finally:
+            upright.close()
+
     def prepare_job(
         self,
         *,
@@ -737,14 +934,16 @@ class PrivacyEngine:
 
         # 1. Inspect and sanitize standalone text blocks (e.g. anchors, captions)
         if texts:
+            semantic_ctx = self._semantic_context()
+            semantic_det = self._semantic_detector()
             for key, raw_text in texts.items():
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
                 text_source = SourceRef(job_id=job_id, source_id=f"text_{key}")
-                t_findings = detect_text_findings(
+                t_findings = semantic_det.detect_text_findings(
                     raw_text,
                     source=text_source,
-                    dictionary=self.dictionary,
+                    context=semantic_ctx,
                 )
                 all_findings.extend(t_findings)
                 t_plan = self.plan_frame_sanitization(
@@ -761,11 +960,11 @@ class PrivacyEngine:
                 all_reasons.extend(t_plan.reason_codes)
                 sanitized_texts[key] = sanitize_text(raw_text, t_plan.text_redactions)
 
-        # 2. Inspect and prepare each frame
-        for idx, frame in enumerate(frames):
+        # 2. Inspect every frame first so cross-frame identity checks see the full sequence.
+        frame_findings: list[list[PrivacyFinding]] = []
+        for frame in frames:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
-
             f_findings = self.inspect_frame(
                 frame.image_path,
                 source=frame.source,
@@ -773,10 +972,33 @@ class PrivacyEngine:
                 original_filename=frame.original_filename,
                 cancel_token=cancel_token,
             )
+            frame_findings.append(f_findings)
             all_findings.extend(f_findings)
             if any(f.policy_reason == ReasonCode.DETECTOR_UNAVAILABLE for f in f_findings):
                 detector_unavailable = True
 
+        checks = getattr(self._policy_config(), "checks", None)
+        if bool(getattr(checks, "visual_dynamic", True)) and len(frames) > 1:
+            dynamic = verify_dynamic_frame_identities(
+                [(frame.source, frame_findings[idx]) for idx, frame in enumerate(frames)]
+            )
+            for idx, frame in enumerate(frames):
+                key = frame.source.frame_id or frame.source.source_id
+                known_ids = {finding.finding_id for finding in frame_findings[idx]}
+                extras = [
+                    finding
+                    for finding in dynamic.per_frame_findings.get(key, ())
+                    if finding.finding_id not in known_ids
+                ]
+                if extras:
+                    frame_findings[idx].extend(extras)
+                    all_findings.extend(extras)
+
+        # 3. Build the sanitization plan and Z1 artifact for each frame.
+        for idx, frame in enumerate(frames):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            f_findings = frame_findings[idx]
             plan = self.plan_frame_sanitization(
                 source=frame.source,
                 findings=f_findings,
@@ -788,6 +1010,28 @@ class PrivacyEngine:
                 text_context=frame.text_context,
                 cancel_token=cancel_token,
             )
+            if plan.image_redaction_boxes:
+                _retention, content_loss = self._assess_frame_overlap(frame, plan)
+                if content_loss:
+                    overlap_finding = PrivacyFinding(
+                        finding_id=f"overlap_{frame.source.source_id}_{idx:03d}",
+                        source=frame.source,
+                        category=MarkCategory.UNKNOWN_MARK,
+                        confidence=0.9,
+                        detector_id="privacy.visual.overlap",
+                        detector_version=_DETECTOR_VERSION,
+                        policy_reason=ReasonCode.CONTENT_LOSS,
+                    )
+                    f_findings.append(overlap_finding)
+                    all_findings.append(overlap_finding)
+                    plan = replace(
+                        plan,
+                        findings=plan.findings + (overlap_finding,),
+                        decision=_merge_decisions(plan.decision, PrivacyDecision.REVIEW),
+                        reason_codes=tuple(
+                            dict.fromkeys((*plan.reason_codes, ReasonCode.CONTENT_LOSS))
+                        ),
+                    )
             overall_decision = _merge_decisions(overall_decision, plan.decision)
             all_reasons.extend(plan.reason_codes)
 
@@ -851,8 +1095,15 @@ class PrivacyEngine:
                 job_id=job_id,
                 artifact_refs=tuple(a.artifact_ref for a in artifacts),
             )
-            unreadable = tuple(
-                box for art in artifacts for box in art.artifact_ref.unreadable_regions
+            unreadable = (
+                tuple(
+                    box for art in artifacts for box in art.artifact_ref.unreadable_regions
+                )
+                if any(
+                    finding.policy_reason == ReasonCode.CONTENT_LOSS
+                    for finding in all_findings
+                )
+                else ()
             )
             validation = self.validator.validate_candidate_request(
                 payload,
@@ -895,11 +1146,16 @@ def load_verified_z1_artifacts(
     job_id: str,
     *,
     policy_fingerprint: str,
+    expected_manual_boxes_sha256: str | None = None,
 ) -> dict[str, PreparedFrameArtifact]:
-    """Load persisted Z1 artifacts whose policy fingerprint, digest, and metadata verify."""
+    """Load verified Z1 artifacts bound to the policy fingerprint and manual boxes."""
     from video_scribe.privacy.metadata import verify_image_metadata_clean
     from video_scribe.schemas.privacy import SanitizedArtifactRef
 
+    expected_manual = (
+        str(expected_manual_boxes_sha256) if expected_manual_boxes_sha256 is not None else None
+    )
+    empty_manual_sha = compute_manual_boxes_sha256(())
     if not hasattr(store, "list_privacy_artifact_refs"):
         return {}
     work_root = Path(store.work_dir).resolve()
@@ -909,6 +1165,9 @@ def load_verified_z1_artifacts(
             continue
         frame_id = str(row.get("frame_id") or "")
         if not frame_id or str(row.get("policy_fingerprint") or "") != policy_fingerprint:
+            continue
+        stored_manual = str(row.get("manual_boxes_sha256") or "").strip() or empty_manual_sha
+        if expected_manual is not None and stored_manual != expected_manual:
             continue
         rel_path = str(row.get("rel_path") or "").strip()
         if not rel_path:
@@ -931,6 +1190,32 @@ def load_verified_z1_artifacts(
             continue
         if verify_image_metadata_clean(frozen_bytes):
             continue
+        raw_regions = row.get("unreadable_regions")
+        if raw_regions is None:
+            raw_regions = row.get("unreadable_regions_json")
+        if isinstance(raw_regions, str):
+            try:
+                raw_regions = json.loads(raw_regions) if raw_regions.strip() else ()
+            except ValueError:
+                raw_regions = ()
+        unreadable_regions: list[NormBBox] = []
+        for item in raw_regions or ():
+            try:
+                if isinstance(item, NormBBox):
+                    unreadable_regions.append(item)
+                elif isinstance(item, (list, tuple)) and len(item) == 4:
+                    unreadable_regions.append(
+                        NormBBox(
+                            x1=float(item[0]),
+                            y1=float(item[1]),
+                            x2=float(item[2]),
+                            y2=float(item[3]),
+                        )
+                    )
+                elif isinstance(item, dict):
+                    unreadable_regions.append(NormBBox(**item))
+            except Exception:
+                continue
         try:
             ref = SanitizedArtifactRef(
                 artifact_id=str(row["artifact_id"]),
@@ -941,6 +1226,7 @@ def load_verified_z1_artifacts(
                 size_bytes=len(frozen_bytes),
                 policy_fingerprint=policy_fingerprint,
                 transform_id=row.get("transform_id"),
+                unreadable_regions=tuple(unreadable_regions),
             )
         except Exception:
             continue

@@ -196,9 +196,15 @@ def align_overlap(
                 upgraded = right_blk.model_copy(deep=True)
                 upgraded.block_id = left_blk.block_id
                 upgraded.provenance = merged_prov
+                upgraded.redaction_uncertain = (
+                    left_blk.redaction_uncertain or right_blk.redaction_uncertain
+                )
                 left_blocks[left_idx] = upgraded
             else:
                 left_blk.provenance = merged_prov
+                left_blk.redaction_uncertain = (
+                    left_blk.redaction_uncertain or right_blk.redaction_uncertain
+                )
 
         kind = (
             StitchDecisionKind.EXACT_DEDUP

@@ -127,6 +127,81 @@ class ManualRedactionBox:
             raise ValueError(
                 "ManualRedactionBox cannot target PROTECTED or SECRET_BODY categories"
             )
+        if len(self.label) > 120:
+            raise ValueError("ManualRedactionBox label must be at most 120 characters")
+
+
+def compute_manual_boxes_sha256(boxes: Sequence[ManualRedactionBox]) -> str:
+    """Compute a deterministic canonical SHA-256 digest over manual redaction boxes."""
+    canonical_items = sorted(
+        (
+            box.frame_id or "",
+            box.category.value,
+            round(float(box.bbox_norm.x1), 6),
+            round(float(box.bbox_norm.y1), 6),
+            round(float(box.bbox_norm.x2), 6),
+            round(float(box.bbox_norm.y2), 6),
+        )
+        for box in boxes
+    )
+    encoded = json.dumps(canonical_items, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class OverlapAssessment:
+    """Foreground ink/text overlap telemetry for a single Z1 redaction rectangle."""
+
+    bbox_norm: NormBBox
+    overlap_ratio: float
+    overlaps_body: bool
+    affected_ink_ratio: float
+
+
+@dataclass(frozen=True, slots=True)
+class VisualDetectionConfig:
+    """Local visual detector configuration (OpenCV/NumPy/Pillow, zero network)."""
+
+    enable_repeat: bool = True
+    enable_logo: bool = True
+    enable_dynamic: bool = True
+    logo_template_paths: tuple[str, ...] = ()
+    min_repeat_tiles: int = 3
+    logo_match_threshold: float = 0.78
+    max_body_overlap_ratio: float = 0.25
+    low_confidence_threshold: float = 0.75
+
+
+@dataclass(frozen=True, slots=True)
+class VisualInspectionReport:
+    """Aggregated local visual inspection report for one frame."""
+
+    findings: tuple[PrivacyFinding, ...] = ()
+    overlaps: tuple[OverlapAssessment, ...] = ()
+    body_retention_estimate: float = 1.0
+    detector_unavailable: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicFrameCheckResult:
+    """Per-frame dynamic identity verification result across a candidate frame sequence."""
+
+    per_frame_findings: dict[str, tuple[PrivacyFinding, ...]] = field(default_factory=dict)
+    dynamic_frame_ids: tuple[str, ...] = ()
+    frame_identities_changed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FigureCropInspectionResult:
+    """Re-classification and PR-009 uncertainty check for a cropped Z1 figure asset."""
+
+    safe_to_emit: bool
+    redaction_uncertain: bool
+    projected_unreadable_regions: tuple[NormBBox, ...] = ()
+    findings: tuple[PrivacyFinding, ...] = ()
+    reason_codes: tuple[ReasonCode, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

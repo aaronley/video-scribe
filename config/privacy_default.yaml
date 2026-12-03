@@ -1,4 +1,4 @@
-# Video-Scribe Privacy Shield — strict default policy (Phase 15 / P1)
+# Video-Scribe Privacy Shield — strict default policy (Phase 15 / P1–P2)
 #
 # This file is the fail-closed baseline used by every explicit Privacy Shield
 # entry point (--privacy-mode / --privacy-policy / `privacy` subcommands /
@@ -28,6 +28,31 @@ checks:
   canaries: true
   embedded_images: true
   raw_audio: true
+  visual_repeat: true
+  visual_logo: true
+  visual_dynamic: true
+  multilingual_semantic: true
+  ocr_deep_scan: true
+
+semantic:
+  company_names: []
+  person_names: []
+  project_codes: []
+  internal_domains: []
+  custom_terms: []
+  high_sensitivity_terms: []
+  custom_rules: []
+  enabled_languages:
+    - de
+    - en
+    - es
+    - fr
+    - ja
+    - ko
+    - zh
+  min_confidence_for_auto_redact: 0.75
+  logo_template_paths: []
+  max_body_overlap_ratio: 0.25
 
 pseudonymization:
   enabled: false

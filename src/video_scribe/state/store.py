@@ -19,7 +19,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from video_scribe.schemas.document_ir import BatchRecognitionResult, MergedDocument
+from video_scribe.schemas.document_ir import BatchRecognitionResult, MergedDocument, NormBBox
 from video_scribe.schemas.pipeline import JobManifest, JobStatus, StageName
 from video_scribe.schemas.privacy import (
     ApprovalDispatchState,
@@ -38,7 +38,7 @@ from video_scribe.schemas.privacy import (
 )
 from video_scribe.schemas.video import DetectorCheckpoint, KeyframeRecord, MotionMode
 
-SCHEMA_VERSION: int = 3
+SCHEMA_VERSION: int = 4
 
 _BASELINE_DDL: tuple[str, ...] = (
     """
@@ -302,6 +302,39 @@ def _apply_privacy_shield_tables(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _apply_privacy_p2_regions_and_boxes(connection: sqlite3.Connection) -> None:
+    """v4: persist unreadable_regions and manual_boxes_sha256 for P2 PR-009 and TOCTOU safety."""
+    artifact_cols = {
+        str(row[1])
+        for row in connection.execute("PRAGMA table_info(privacy_artifact_refs)").fetchall()
+    }
+    if "unreadable_regions_json" not in artifact_cols:
+        connection.execute(
+            "ALTER TABLE privacy_artifact_refs "
+            "ADD COLUMN unreadable_regions_json TEXT NOT NULL DEFAULT '[]'"
+        )
+    if "manual_boxes_sha256" not in artifact_cols:
+        connection.execute(
+            "ALTER TABLE privacy_artifact_refs "
+            "ADD COLUMN manual_boxes_sha256 TEXT NOT NULL DEFAULT ''"
+        )
+
+    job_cols = {
+        str(row[1])
+        for row in connection.execute("PRAGMA table_info(privacy_jobs)").fetchall()
+    }
+    if "manual_boxes_json" not in job_cols:
+        connection.execute(
+            "ALTER TABLE privacy_jobs "
+            "ADD COLUMN manual_boxes_json TEXT NOT NULL DEFAULT '[]'"
+        )
+    if "manual_boxes_sha256" not in job_cols:
+        connection.execute(
+            "ALTER TABLE privacy_jobs "
+            "ADD COLUMN manual_boxes_sha256 TEXT NOT NULL DEFAULT ''"
+        )
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -317,6 +350,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version=3,
         name="privacy_shield_tables",
         apply=_apply_privacy_shield_tables,
+    ),
+    SchemaMigration(
+        version=4,
+        name="privacy_p2_regions_and_boxes",
+        apply=_apply_privacy_p2_regions_and_boxes,
     ),
 )
 
@@ -1028,7 +1066,228 @@ class JobStore:
         except (TypeError, ValueError):
             record["policy_snapshot"] = {}
             record.pop("policy_snapshot_json", None)
+        raw_boxes = record.get("manual_boxes_json")
+        try:
+            parsed_boxes = json.loads(str(raw_boxes)) if raw_boxes else []
+            record["manual_boxes"] = parsed_boxes if isinstance(parsed_boxes, list) else []
+        except (TypeError, ValueError):
+            record["manual_boxes"] = []
         return record
+
+    def save_privacy_manual_boxes(
+        self,
+        job_id: str,
+        boxes: Sequence[Any],
+        *,
+        validate_frame_ids: bool = True,
+    ) -> tuple[str, bool]:
+        """Atomically persist manual redaction boxes; invalidate Z1/auth/approvals on change."""
+        from video_scribe.config import PrivacyConfig
+        from video_scribe.privacy.models import ManualRedactionBox, compute_manual_boxes_sha256
+
+        if len(boxes) > 256:
+            raise ValueError("manual_boxes cannot exceed 256 entries per job")
+
+        coerced: list[ManualRedactionBox] = []
+        for item in boxes:
+            if isinstance(item, ManualRedactionBox):
+                coerced.append(item)
+            elif isinstance(item, dict):
+                raw_bbox = item.get("bbox_norm") or item.get("bbox")
+                if raw_bbox is None and all(k in item for k in ("x1", "y1", "x2", "y2")):
+                    raw_bbox = {k: item[k] for k in ("x1", "y1", "x2", "y2")}
+                if raw_bbox is None:
+                    raise ValueError("manual redaction box requires bbox_norm")
+                if isinstance(raw_bbox, NormBBox):
+                    bbox = raw_bbox
+                elif isinstance(raw_bbox, dict):
+                    bbox = NormBBox.model_validate(raw_bbox)
+                else:
+                    coords = [float(v) for v in raw_bbox]
+                    if len(coords) != 4:
+                        raise ValueError("bbox_norm must contain 4 coordinates")
+                    bbox = NormBBox(x1=coords[0], y1=coords[1], x2=coords[2], y2=coords[3])
+                coerced.append(
+                    ManualRedactionBox(
+                        bbox_norm=bbox,
+                        category=MarkCategory(str(item.get("category") or MarkCategory.VIS_TEXT)),
+                        frame_id=str(item["frame_id"]).strip()
+                        if item.get("frame_id") is not None and str(item["frame_id"]).strip()
+                        else None,
+                        label=str(item.get("label") or ""),
+                    )
+                )
+            else:
+                raise ValueError(
+                    f"manual_boxes items must be mappings or ManualRedactionBox, "
+                    f"got {type(item).__name__}"
+                )
+
+        if validate_frame_ids:
+            known_frames = {
+                str(getattr(kf, "frame_id", "") or "")
+                for kf in self.load_keyframes()
+                if getattr(kf, "frame_id", None)
+            }
+            if known_frames:
+                for box in coerced:
+                    if box.frame_id is not None and box.frame_id not in known_frames:
+                        raise ValueError(f"unknown frame_id in manual_boxes: {box.frame_id!r}")
+
+        new_sha = compute_manual_boxes_sha256(coerced)
+        serialized = json.dumps(
+            [
+                {
+                    "bbox_norm": [
+                        float(box.bbox_norm.x1),
+                        float(box.bbox_norm.y1),
+                        float(box.bbox_norm.x2),
+                        float(box.bbox_norm.y2),
+                    ],
+                    "category": box.category.value,
+                    "frame_id": box.frame_id,
+                    "label": box.label,
+                }
+                for box in coerced
+            ],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        now = utc_now_iso()
+        changed = False
+        with self._lock, self._connect() as connection:
+            existing_row = connection.execute(
+                "SELECT manual_boxes_sha256 FROM privacy_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if existing_row is None:
+                default_cfg = PrivacyConfig.strict_default()
+                default_snapshot = json.dumps(
+                    default_cfg.model_dump(mode="json"),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                import hashlib
+
+                default_fp = hashlib.sha256(default_snapshot.encode("utf-8")).hexdigest()
+                connection.execute(
+                    """
+                    INSERT INTO privacy_jobs
+                        (job_id, privacy_mode, state, source_classification,
+                         policy_fingerprint, policy_snapshot_json, updated_at,
+                         manual_boxes_json, manual_boxes_sha256)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        default_cfg.mode.value,
+                        "LOCAL_PREPARING",
+                        SourceClassification.UNKNOWN.value,
+                        default_fp,
+                        default_snapshot,
+                        now,
+                        serialized,
+                        new_sha,
+                    ),
+                )
+                changed = bool(coerced)
+            else:
+                prev_sha = str(existing_row["manual_boxes_sha256"] or "")
+                empty_sha = compute_manual_boxes_sha256(())
+                normalized_prev = prev_sha or empty_sha
+                changed = normalized_prev != new_sha
+                if changed:
+                    connection.execute(
+                        "UPDATE privacy_jobs SET manual_boxes_json = ?, "
+                        "manual_boxes_sha256 = ?, state = 'LOCAL_PREPARING', updated_at = ? "
+                        "WHERE job_id = ?",
+                        (serialized, new_sha, now, job_id),
+                    )
+                    connection.execute(
+                        "DELETE FROM privacy_artifact_refs WHERE job_id = ? AND zone = 'Z1'",
+                        (job_id,),
+                    )
+                    auth_rows = connection.execute(
+                        "SELECT authorization_id, payload_json FROM privacy_authorizations "
+                        "WHERE job_id = ? AND revoked_at_utc IS NULL",
+                        (job_id,),
+                    ).fetchall()
+                    for arow in auth_rows:
+                        auth_id = str(arow["authorization_id"])
+                        try:
+                            rec = AuthorizationRecord.model_validate_json(
+                                str(arow["payload_json"])
+                            )
+                            updated_json = rec.model_copy(
+                                update={"revoked_at_utc": now}
+                            ).model_dump_json()
+                        except Exception:
+                            updated_json = str(arow["payload_json"])
+                        connection.execute(
+                            "UPDATE privacy_authorizations "
+                            "SET revoked_at_utc = ?, payload_json = ? "
+                            "WHERE authorization_id = ?",
+                            (now, updated_json, auth_id),
+                        )
+                    connection.execute(
+                        "UPDATE privacy_approvals SET dispatch_state = 'REVOKED' "
+                        "WHERE job_id = ? AND dispatch_state IN ('ISSUED', 'DISPATCHING')",
+                        (job_id,),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE privacy_jobs SET manual_boxes_json = ?, "
+                        "manual_boxes_sha256 = ?, updated_at = ? WHERE job_id = ?",
+                        (serialized, new_sha, now, job_id),
+                    )
+        return new_sha, changed
+
+    def load_privacy_manual_boxes(self, job_id: str) -> tuple[tuple[Any, ...], str]:
+        """Return persisted ``(ManualRedactionBox tuple, canonical_sha256)`` for ``job_id``."""
+        from video_scribe.privacy.models import ManualRedactionBox, compute_manual_boxes_sha256
+
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT manual_boxes_json, manual_boxes_sha256 FROM privacy_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return (), compute_manual_boxes_sha256(())
+        raw_json = str(row["manual_boxes_json"] or "[]")
+        try:
+            parsed = json.loads(raw_json)
+        except ValueError:
+            parsed = []
+        boxes: list[ManualRedactionBox] = []
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if not isinstance(entry, dict):
+                    continue
+                coords = entry.get("bbox_norm")
+                if not isinstance(coords, list) or len(coords) != 4:
+                    continue
+                try:
+                    bbox = NormBBox(
+                        x1=float(coords[0]),
+                        y1=float(coords[1]),
+                        x2=float(coords[2]),
+                        y2=float(coords[3]),
+                    )
+                    boxes.append(
+                        ManualRedactionBox(
+                            bbox_norm=bbox,
+                            category=MarkCategory(
+                                str(entry.get("category") or MarkCategory.VIS_TEXT)
+                            ),
+                            frame_id=str(entry["frame_id"]) if entry.get("frame_id") else None,
+                            label=str(entry.get("label") or ""),
+                        )
+                    )
+                except Exception:
+                    continue
+        stored_sha = str(row["manual_boxes_sha256"] or "")
+        computed_sha = compute_manual_boxes_sha256(boxes)
+        return tuple(boxes), stored_sha or computed_sha
 
     def save_privacy_authorization(self, authorization: AuthorizationRecord) -> None:
         with self._lock, self._connect() as connection:
@@ -1111,15 +1370,23 @@ class JobStore:
         job_id: str,
         zone: str = "Z1",
         rel_path: str,
+        manual_boxes_sha256: str = "",
     ) -> None:
+        unreadable_json = json.dumps(
+            [
+                [float(r.x1), float(r.y1), float(r.x2), float(r.y2)]
+                for r in artifact.unreadable_regions
+            ],
+            separators=(",", ":"),
+        )
         with self._lock, self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO privacy_artifact_refs
                     (artifact_id, job_id, source_id, frame_id, zone, content_type,
                      sha256, size_bytes, policy_fingerprint, transform_id, rel_path,
-                     created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     created_at, unreadable_regions_json, manual_boxes_sha256)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(artifact_id) DO UPDATE SET
                     job_id = excluded.job_id,
                     source_id = excluded.source_id,
@@ -1131,7 +1398,9 @@ class JobStore:
                     policy_fingerprint = excluded.policy_fingerprint,
                     transform_id = excluded.transform_id,
                     rel_path = excluded.rel_path,
-                    created_at = excluded.created_at
+                    created_at = excluded.created_at,
+                    unreadable_regions_json = excluded.unreadable_regions_json,
+                    manual_boxes_sha256 = excluded.manual_boxes_sha256
                 """,
                 (
                     artifact.artifact_id,
@@ -1146,6 +1415,8 @@ class JobStore:
                     artifact.transform_id,
                     rel_path,
                     utc_now_iso(),
+                    unreadable_json,
+                    str(manual_boxes_sha256 or ""),
                 ),
             )
 
@@ -1156,7 +1427,23 @@ class JobStore:
                 "ORDER BY created_at ASC, artifact_id ASC",
                 (job_id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            raw_regions = item.get("unreadable_regions_json")
+            parsed_regions: list[list[float]] = []
+            if raw_regions:
+                try:
+                    loaded = json.loads(str(raw_regions))
+                    if isinstance(loaded, list):
+                        for coords in loaded:
+                            if isinstance(coords, list) and len(coords) == 4:
+                                parsed_regions.append([float(v) for v in coords])
+                except (TypeError, ValueError):
+                    parsed_regions = []
+            item["unreadable_regions"] = parsed_regions
+            results.append(item)
+        return results
 
     def delete_privacy_artifact_refs(
         self,
@@ -1242,6 +1529,18 @@ class JobStore:
                 """,
                 rows,
             )
+
+    def replace_privacy_findings(
+        self, job_id: str, findings: Sequence[PrivacyFinding]
+    ) -> None:
+        """Atomically replace all persisted privacy findings for ``job_id``."""
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "DELETE FROM privacy_findings WHERE job_id = ?",
+                (job_id,),
+            )
+            if findings:
+                self.save_privacy_findings(job_id, findings)
 
     def list_privacy_findings(
         self, job_id: str, *, frame_id: str | None = None

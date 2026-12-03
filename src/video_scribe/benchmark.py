@@ -47,6 +47,8 @@ BENCHMARK_SCENARIOS: tuple[str, ...] = (
     "segmented_resume_long",
     "photo_sequence_moire",
     "complex_doc_multipage",
+    "privacy_pii_video",
+    "privacy_protected_photo",
 )
 
 _BG = (250, 250, 248)
@@ -1763,4 +1765,8 @@ def run_synthetic_benchmarks(
             results.append(_run_photo_sequence_moire(scenario_dir))
         elif name == "complex_doc_multipage":
             results.append(_run_complex_doc_multipage(scenario_dir))
+        elif name in {"privacy_pii_video", "privacy_protected_photo"}:
+            from video_scribe.privacy.benchmark_privacy import run_privacy_benchmark
+
+            results.append(run_privacy_benchmark(name, scenario_dir))
     return results

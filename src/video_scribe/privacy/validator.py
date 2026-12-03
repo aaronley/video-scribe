@@ -27,6 +27,12 @@ from video_scribe.privacy.models import (
     PrivacyValidationError,
 )
 from video_scribe.privacy.policy import PrivacyPolicyEngine
+from video_scribe.privacy.semantic_engines import (
+    EXTRA_CREDENTIAL_SPECS,
+    iter_custom_rule_matches,
+    iter_multilingual_mark_matches,
+    normalize_text_for_detection,
+)
 from video_scribe.schemas.document_ir import NormBBox
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
@@ -223,17 +229,21 @@ class PrivacyValidator:
             return
         canaries = self._canaries(known_canaries)
         for key, text in _iter_keyed_strings(document):
-            self._scan_text(text, canaries, require)
             lookup = (key or "").strip().lower()
             stripped = text.strip()
-            looks_like_bare_image = stripped.startswith(_IMAGE_BASE64_MAGIC) and not (
-                stripped.lower().startswith("data:image")
+            is_data_uri = bool(
+                re.match(r"(?i)^data:image/[a-z0-9.+-]+;base64,", stripped)
             )
-            if lookup in _IMAGE_BASE64_KEYS or looks_like_bare_image:
+            looks_like_bare_image = stripped.startswith(_IMAGE_BASE64_MAGIC) and not (
+                is_data_uri
+            )
+            if is_data_uri or lookup in _IMAGE_BASE64_KEYS or looks_like_bare_image:
                 # Sidecar-style JSON often carries a naked Base64 frame instead
                 # of a data: URI; both must get the same independent EXIF/XMP
-                # re-check (P0-3).
-                self._check_data_image(text, require)
+                # re-check (P0-3). Verified images are not text-scanned again.
+                if self._check_data_image(text, require):
+                    continue
+            self._scan_text(text, canaries, require)
 
     def _scan_raw_body(
         self,
@@ -258,14 +268,32 @@ class PrivacyValidator:
         require: Callable[..., None],
     ) -> None:
         lowered = text.lower()
-        if any(canary.lower() in lowered for canary in canaries):
+        normalized = normalize_text_for_detection(text).normalized
+        normalized_lowered = normalized.lower()
+        if any(
+            canary.lower() in lowered
+            or normalize_text_for_detection(canary).normalized.lower() in normalized_lowered
+            for canary in canaries
+        ):
             require(PrivacyDecision.BLOCK, ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
-        if any(pattern.search(text) for pattern in _CREDENTIAL_PATTERNS):
+        credential_patterns = (*_CREDENTIAL_PATTERNS, *(p for _, p in EXTRA_CREDENTIAL_SPECS))
+        if any(pattern.search(normalized) for pattern in credential_patterns):
             require(PrivacyDecision.BLOCK, ReasonCode.CREDENTIAL_DETECTED)
         if any(pattern.search(text) for pattern in _PATH_PATTERNS):
             require(PrivacyDecision.BLOCK, ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
-        if any(pattern.search(text) for pattern in _PROTECTED_PATTERNS):
+        protected_hit = any(pattern.search(text) for pattern in _PROTECTED_PATTERNS) or any(
+            pattern.search(normalized) for pattern in _PROTECTED_PATTERNS
+        )
+        if protected_hit or next(iter_multilingual_mark_matches(normalized), None) is not None:
             require(PrivacyDecision.BLOCK, ReasonCode.PROTECTED_MARK)
+        for term in self.config.semantic.high_sensitivity_terms:
+            if term and term.lower() in normalized.lower():
+                require(PrivacyDecision.BLOCK, ReasonCode.SECRET_BODY)
+        for rule in self.config.semantic.custom_rules:
+            if next(iter_custom_rule_matches(rule, normalized), None) is not None:
+                decision = rule.decision_floor or PrivacyDecision.BLOCK
+                codes = (rule.policy_reason,) if rule.policy_reason else ()
+                require(decision, *codes)
         for match in _DATA_IMAGE_RE.finditer(text):
             self._check_data_image(match.group(1), require)
 
@@ -273,13 +301,13 @@ class PrivacyValidator:
         self,
         encoded: str,
         require: Callable[..., None],
-    ) -> None:
+    ) -> bool:
         cleaned = encoded.strip()
         if cleaned.lower().startswith("data:image/"):
             comma = cleaned.find(",")
             if comma < 0:
                 require(PrivacyDecision.REVIEW, ReasonCode.UNSUPPORTED_FORMAT)
-                return
+                return False
             cleaned = cleaned[comma + 1 :]
         try:
             raw = base64.b64decode(re.sub(r"\s+", "", cleaned), validate=True)
@@ -304,8 +332,10 @@ class PrivacyValidator:
                 ) or bool(text_chunks)
                 if residual:
                     require(PrivacyDecision.BLOCK, ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
+            return True
         except Exception:
             require(PrivacyDecision.REVIEW, ReasonCode.UNSUPPORTED_FORMAT)
+            return False
 
     def _check_audio_body(
         self,

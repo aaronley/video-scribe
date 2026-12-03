@@ -20,6 +20,7 @@ from video_scribe.web.privacy_views import (
     prepare_job_privacy,
     resolve_privacy_preview_image,
     revoke_job_privacy,
+    save_job_privacy_boxes,
 )
 
 _PATH_RE = re.compile(
@@ -144,6 +145,7 @@ def handle_privacy_get(
                 path.read_bytes(),
                 content_type=mime or "application/octet-stream",
                 head_only=head_only,
+                cache_control="no-store",
             )
             return True
     except (ValueError, FileNotFoundError, PrivacyError) as exc:
@@ -157,13 +159,13 @@ def handle_privacy_post(
     owner: PrivacyRouteOwner,
     raw_path: str,
 ) -> bool:
-    """Handle POST requests for prepare/approve/revoke."""
+    """Handle POST requests for prepare, approve, revoke, and box saves."""
     match = _PATH_RE.match(raw_path)
     if match is None:
         return False
     job_id = unquote(match.group("job_id"))
     action, _ = _split_action(match.group("action"))
-    if action not in {"prepare", "approve", "revoke"}:
+    if action not in {"prepare", "approve", "revoke", "boxes"}:
         return False
     body = handler.read_json_body(allow_empty=True, max_bytes=MAX_JSON_BODY_BYTES)
     if body is None:
@@ -181,6 +183,15 @@ def handle_privacy_post(
                 else None,
                 source_classification=body.get("source_classification"),
                 privacy_config=_owner_privacy_config(owner),
+            )
+        elif action == "boxes":
+            boxes = body.get("manual_boxes")
+            if not isinstance(boxes, list):
+                raise ValueError("manual_boxes must be a list")
+            result = save_job_privacy_boxes(
+                owner.work_root,
+                job_id,
+                manual_boxes=boxes,
             )
         elif action == "approve":
             result = approve_job_privacy(

@@ -892,11 +892,38 @@ def create_passthrough_async_client(
     )
 
 
+def create_mock_sync_transport(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> httpx.BaseTransport:
+    """Build an offline sync MockTransport inside gateway.py (keeps AST guard 0-exception)."""
+    return httpx.MockTransport(handler)
+
+
+def create_mock_async_transport(
+    handler: Callable[[httpx.Request], Any],
+) -> httpx.AsyncBaseTransport:
+    """Build an offline async MockTransport inside gateway.py (keeps AST guard 0-exception)."""
+    return httpx.MockTransport(handler)
+
+
+def build_mock_json_response(
+    status_code: int,
+    payload: Mapping[str, Any],
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> httpx.Response:
+    """Construct an ``httpx.Response`` inside gateway.py for offline benchmarks."""
+    return httpx.Response(status_code, json=dict(payload), headers=dict(headers or {}))
+
+
 __all__ = [
     "DNSResolver",
     "PrivacyGateway",
     "PrivacyGuardedAsyncTransport",
     "PrivacyGuardedTransport",
+    "build_mock_json_response",
+    "create_mock_async_transport",
+    "create_mock_sync_transport",
     "create_passthrough_async_client",
     "create_passthrough_sync_client",
     "default_dns_resolver",

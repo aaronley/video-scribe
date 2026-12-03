@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -29,8 +31,10 @@ from video_scribe.schemas.export import ExportOptions
 from video_scribe.schemas.privacy import (
     ApprovedDestination,
     DestinationTrustClass,
+    MarkCategory,
     PrivacyDecision,
     PrivacyMode,
+    ReasonCode,
 )
 
 __all__ = [
@@ -429,6 +433,282 @@ class PrivacyChecksConfig(BaseModel):
     canaries: bool = True
     embedded_images: bool = True
     raw_audio: bool = True
+    visual_repeat: bool = True
+    visual_logo: bool = True
+    visual_dynamic: bool = True
+    multilingual_semantic: bool = True
+    ocr_deep_scan: bool = True
+
+
+_ALLOWED_SEMANTIC_LANGUAGES: frozenset[str] = frozenset(
+    {"de", "en", "es", "fr", "ja", "ko", "zh"}
+)
+_DEFAULT_SEMANTIC_LANGUAGES: tuple[str, ...] = ("de", "en", "es", "fr", "ja", "ko", "zh")
+_CUSTOM_RULE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_URI_SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]{1,20}:")
+
+
+def _load_regex_parser() -> Any:
+    try:
+        import re._parser as regex_parser  # type: ignore[import-not-found]
+
+        return regex_parser
+    except ImportError:  # pragma: no cover - Python < 3.11 fallback
+        import sre_parse
+
+        return sre_parse
+
+
+def _branch_can_match_empty(parser: Any, subpattern: Any) -> bool:
+    for op, av in subpattern:
+        name = str(op)
+        if name in {"AT", "ASSERT", "ASSERT_NOT"}:
+            continue
+        if name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+            min_count, _max_count, inner = av
+            if min_count == 0 or _branch_can_match_empty(parser, inner):
+                continue
+            return False
+        if name == "SUBPATTERN":
+            if _branch_can_match_empty(parser, av[3]):
+                continue
+            return False
+        if name == "BRANCH":
+            if any(_branch_can_match_empty(parser, br) for br in av[1]):
+                continue
+            return False
+        return False
+    return True
+
+
+def _branch_first_chars(parser: Any, subpattern: Any) -> tuple[bool, set[int]]:
+    """Return ``(is_wildcard_or_complex, first_codepoints)`` for overlap detection."""
+    for op, av in subpattern:
+        name = str(op)
+        if name in {"AT", "ASSERT", "ASSERT_NOT"}:
+            continue
+        if name == "LITERAL":
+            return False, {int(av)}
+        if name == "IN":
+            chars: set[int] = set()
+            for item_op, item_av in av:
+                item_name = str(item_op)
+                if item_name == "LITERAL":
+                    chars.add(int(item_av))
+                elif item_name == "RANGE":
+                    lo, hi = int(item_av[0]), int(item_av[1])
+                    if hi - lo > 256:
+                        return True, set()
+                    chars.update(range(lo, hi + 1))
+                else:
+                    return True, set()
+            return False, chars
+        if name == "SUBPATTERN":
+            return _branch_first_chars(parser, av[3])
+        return True, set()
+    return True, set()
+
+
+def _branches_overlap(parser: Any, branches: Sequence[Any]) -> bool:
+    seen_chars: set[int] = set()
+    wildcard_count = 0
+    for branch in branches:
+        if _branch_can_match_empty(parser, branch):
+            return True
+        is_wild, chars = _branch_first_chars(parser, branch)
+        if is_wild:
+            wildcard_count += 1
+            if wildcard_count > 1 or seen_chars:
+                return True
+        else:
+            if wildcard_count > 0 or (seen_chars & chars):
+                return True
+            seen_chars.update(chars)
+    return False
+
+
+def validate_safe_regex_pattern(pattern: str) -> str:
+    """Validate custom regex syntax and reject ReDoS-prone AST constructs (fail-closed)."""
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("custom rule pattern must be a non-empty string")
+    if len(pattern) > 256:
+        raise ValueError("custom rule pattern exceeds 256-character limit")
+    parser = _load_regex_parser()
+    try:
+        parsed = parser.parse(pattern)
+    except re.error as exc:
+        raise ValueError(f"invalid custom rule regex: {exc}") from exc
+
+    max_repeat_const = getattr(parser, "MAXREPEAT", 0xFFFFFFFF)
+
+    def _is_unbounded(max_count: Any) -> bool:
+        return max_count is None or max_count == max_repeat_const or int(max_count) > 64
+
+    def _walk(nodes: Any, *, in_repeat: bool, in_multi_repeat: bool = False) -> None:
+        prev_unbounded = False
+        for op, av in nodes:
+            name = str(op)
+            if name in {"GROUPREF", "GROUPREF_EXISTS", "GROUPREF_IGNORE"}:
+                raise ValueError("custom rule regex must not use backreferences")
+            if name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+                min_count, max_count, inner = av
+                is_quantifier = not (int(min_count) == 1 and max_count == 1)
+                if is_quantifier and in_repeat:
+                    raise ValueError("custom rule regex must not contain nested quantifiers")
+                unbounded = _is_unbounded(max_count)
+                if unbounded and prev_unbounded:
+                    raise ValueError(
+                        "custom rule regex must not contain adjacent unbounded quantifiers"
+                    )
+                is_multi = is_quantifier and (unbounded or int(max_count) > 1)
+                _walk(
+                    inner,
+                    in_repeat=in_repeat or is_quantifier,
+                    in_multi_repeat=in_multi_repeat or is_multi,
+                )
+                prev_unbounded = unbounded
+                continue
+            prev_unbounded = False
+            if name == "SUBPATTERN":
+                _walk(av[3], in_repeat=in_repeat, in_multi_repeat=in_multi_repeat)
+            elif name == "BRANCH":
+                if in_multi_repeat and _branches_overlap(parser, av[1]):
+                    raise ValueError(
+                        "custom rule regex must not quantify overlapping alternations"
+                    )
+                for branch in av[1]:
+                    _walk(branch, in_repeat=in_repeat, in_multi_repeat=in_multi_repeat)
+            elif name in {"ASSERT", "ASSERT_NOT"}:
+                _walk(av[1], in_repeat=in_repeat, in_multi_repeat=in_multi_repeat)
+
+    _walk(parsed, in_repeat=False, in_multi_repeat=False)
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"invalid custom rule regex: {exc}") from exc
+    return pattern
+
+
+def validate_local_template_path(value: str) -> str:
+    """Ensure logo template paths are local filesystem paths (no URI/UNC/null bytes)."""
+    if not isinstance(value, str):
+        raise ValueError("logo template path must be a string")
+    if "\x00" in value:
+        raise ValueError("logo template path must not contain null bytes")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("logo template path must not be empty")
+    if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+        raise ValueError("logo template path must not be a network UNC path")
+    # Allow Windows drive letter (e.g. C:\ or E:/) while rejecting URI schemes (http:, file:, smb:)
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        if len(cleaned) >= 3 and cleaned[2] in ("\\", "/"):
+            return cleaned
+    if _URI_SCHEME_PREFIX_RE.match(cleaned):
+        raise ValueError("logo template path must not contain a URI scheme")
+    return cleaned
+
+
+def _canonicalize_terms(values: Sequence[str]) -> list[str]:
+    return sorted({str(item).strip() for item in values if str(item).strip()})
+
+
+def _custom_rule_collision_id(rule_id: str, pattern: str) -> str:
+    digest = hashlib.sha256(pattern.encode("utf-8")).hexdigest()[:8]
+    return f"{rule_id[:50]}_u_{digest}"
+
+
+class CustomSemanticRuleConfig(BaseModel):
+    """Organization or user-defined regex semantic detection rule (AST ReDoS guarded)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rule_id: str = Field(min_length=1, max_length=64)
+    pattern: str = Field(min_length=1, max_length=256)
+    category: MarkCategory
+    decision_floor: (
+        Literal[
+            PrivacyDecision.REVIEW,
+            PrivacyDecision.LOCAL_ONLY,
+            PrivacyDecision.BLOCK,
+        ]
+        | None
+    ) = None
+    policy_reason: ReasonCode | None = None
+    case_sensitive: bool = False
+    confidence: float = Field(default=0.96, ge=0.0, le=1.0)
+
+    @field_validator("rule_id")
+    @classmethod
+    def _validate_rule_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _CUSTOM_RULE_ID_RE.fullmatch(cleaned):
+            raise ValueError(
+                "rule_id must match ^[A-Za-z0-9._-]{1,64}$ without whitespace or separators"
+            )
+        return cleaned
+
+    @field_validator("pattern")
+    @classmethod
+    def _validate_pattern(cls, value: str) -> str:
+        return validate_safe_regex_pattern(value)
+
+
+class PrivacySemanticPolicyConfig(BaseModel):
+    """P2 multi-engine semantic, multilingual, logo template, and overlap policy settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    company_names: list[str] = Field(default_factory=list)
+    person_names: list[str] = Field(default_factory=list)
+    project_codes: list[str] = Field(default_factory=list)
+    internal_domains: list[str] = Field(default_factory=list)
+    custom_terms: list[str] = Field(default_factory=list)
+    high_sensitivity_terms: list[str] = Field(default_factory=list)
+    custom_rules: list[CustomSemanticRuleConfig] = Field(default_factory=list)
+    enabled_languages: list[str] = Field(default_factory=lambda: list(_DEFAULT_SEMANTIC_LANGUAGES))
+    min_confidence_for_auto_redact: float = Field(default=0.75, ge=0.0, le=1.0)
+    logo_template_paths: list[str] = Field(default_factory=list)
+    max_body_overlap_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
+
+    @field_validator(
+        "company_names",
+        "person_names",
+        "project_codes",
+        "internal_domains",
+        "custom_terms",
+        "high_sensitivity_terms",
+    )
+    @classmethod
+    def _canonicalize_term_lists(cls, value: list[str]) -> list[str]:
+        return _canonicalize_terms(value)
+
+    @field_validator("enabled_languages")
+    @classmethod
+    def _validate_languages(cls, value: list[str]) -> list[str]:
+        cleaned = sorted({str(item).strip().lower() for item in value if str(item).strip()})
+        unknown = [lang for lang in cleaned if lang not in _ALLOWED_SEMANTIC_LANGUAGES]
+        if unknown:
+            raise ValueError(
+                f"unsupported semantic language(s): {', '.join(unknown)}; "
+                f"allowed: {', '.join(sorted(_ALLOWED_SEMANTIC_LANGUAGES))}"
+            )
+        return cleaned
+
+    @field_validator("logo_template_paths")
+    @classmethod
+    def _validate_logo_paths(cls, value: list[str]) -> list[str]:
+        return sorted({validate_local_template_path(item) for item in value})
+
+    @field_validator("custom_rules")
+    @classmethod
+    def _canonicalize_custom_rules(
+        cls, value: list[CustomSemanticRuleConfig]
+    ) -> list[CustomSemanticRuleConfig]:
+        by_key: dict[tuple[str, str], CustomSemanticRuleConfig] = {}
+        for rule in value:
+            by_key[(rule.rule_id, rule.pattern)] = rule
+        return [by_key[key] for key in sorted(by_key)]
 
 
 class PrivacyPseudonymizationConfig(BaseModel):
@@ -487,6 +767,7 @@ class PrivacyConfig(BaseModel):
     )
     audit: PrivacyAuditConfig = Field(default_factory=PrivacyAuditConfig)
     retention: PrivacyRetentionConfig = Field(default_factory=PrivacyRetentionConfig)
+    semantic: PrivacySemanticPolicyConfig = Field(default_factory=PrivacySemanticPolicyConfig)
     org_policy_locked_failure: bool = False
 
     @classmethod
@@ -600,6 +881,137 @@ def _intersect_destinations(
     return result
 
 
+_CATEGORY_SEVERITY: dict[MarkCategory, int] = {
+    MarkCategory.SECRET_BODY: 100,
+    MarkCategory.PROTECTED: 90,
+    MarkCategory.UNKNOWN_MARK: 70,
+    MarkCategory.CODE_ID: 60,
+    MarkCategory.VIS_DYNAMIC: 55,
+    MarkCategory.VIS_REPEAT: 52,
+    MarkCategory.VIS_LOGO: 51,
+    MarkCategory.TEXT_ENTITY: 50,
+    MarkCategory.VIS_TEXT: 45,
+    MarkCategory.AUDIO_ENTITY: 40,
+    MarkCategory.HIDDEN_CONTENT: 35,
+    MarkCategory.DOC_METADATA: 30,
+    MarkCategory.IMG_METADATA: 30,
+}
+
+
+def _tighten_decision_floor(
+    first: Literal[
+        PrivacyDecision.REVIEW, PrivacyDecision.LOCAL_ONLY, PrivacyDecision.BLOCK
+    ]
+    | None,
+    second: Literal[
+        PrivacyDecision.REVIEW, PrivacyDecision.LOCAL_ONLY, PrivacyDecision.BLOCK
+    ]
+    | None,
+) -> Literal[PrivacyDecision.REVIEW, PrivacyDecision.LOCAL_ONLY, PrivacyDecision.BLOCK] | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return first if _DECISION_SEVERITY[first] >= _DECISION_SEVERITY[second] else second
+
+
+def _merge_custom_rules(
+    effective_rules: Sequence[CustomSemanticRuleConfig],
+    locked_rules: Sequence[CustomSemanticRuleConfig],
+) -> list[CustomSemanticRuleConfig]:
+    """Union custom rules while guaranteeing locked rules are never overridden."""
+    merged_by_id: dict[str, CustomSemanticRuleConfig] = {}
+    for rule in locked_rules:
+        existing = merged_by_id.get(rule.rule_id)
+        if existing is None or existing.pattern == rule.pattern:
+            if existing is None:
+                merged_by_id[rule.rule_id] = rule
+            else:
+                tighter_cat = (
+                    existing.category
+                    if _CATEGORY_SEVERITY.get(existing.category, 0)
+                    >= _CATEGORY_SEVERITY.get(rule.category, 0)
+                    else rule.category
+                )
+                merged_by_id[rule.rule_id] = existing.model_copy(
+                    update={
+                        "category": tighter_cat,
+                        "decision_floor": _tighten_decision_floor(
+                            existing.decision_floor, rule.decision_floor
+                        ),
+                        "policy_reason": existing.policy_reason or rule.policy_reason,
+                        "case_sensitive": existing.case_sensitive and rule.case_sensitive,
+                        "confidence": max(existing.confidence, rule.confidence),
+                    }
+                )
+        else:
+            alt_id = _custom_rule_collision_id(rule.rule_id, rule.pattern)
+            merged_by_id[alt_id] = rule.model_copy(update={"rule_id": alt_id})
+
+    for rule in effective_rules:
+        existing = merged_by_id.get(rule.rule_id)
+        if existing is None:
+            merged_by_id[rule.rule_id] = rule
+            continue
+        if existing.pattern == rule.pattern:
+            tighter_cat = (
+                existing.category
+                if _CATEGORY_SEVERITY.get(existing.category, 0)
+                >= _CATEGORY_SEVERITY.get(rule.category, 0)
+                else rule.category
+            )
+            merged_by_id[rule.rule_id] = existing.model_copy(
+                update={
+                    "category": tighter_cat,
+                    "decision_floor": _tighten_decision_floor(
+                        existing.decision_floor, rule.decision_floor
+                    ),
+                    "policy_reason": existing.policy_reason or rule.policy_reason,
+                    "case_sensitive": existing.case_sensitive and rule.case_sensitive,
+                    "confidence": max(existing.confidence, rule.confidence),
+                }
+            )
+        else:
+            # Never let a colliding user rule_id replace a locked/earlier rule's pattern.
+            alt_id = _custom_rule_collision_id(rule.rule_id, rule.pattern)
+            merged_by_id[alt_id] = rule.model_copy(update={"rule_id": alt_id})
+
+    return sorted(merged_by_id.values(), key=lambda item: (item.rule_id, item.pattern))
+
+
+def _tighten_semantic_policy(
+    effective: PrivacySemanticPolicyConfig,
+    locked: PrivacySemanticPolicyConfig,
+) -> PrivacySemanticPolicyConfig:
+    return PrivacySemanticPolicyConfig(
+        company_names=_canonicalize_terms([*effective.company_names, *locked.company_names]),
+        person_names=_canonicalize_terms([*effective.person_names, *locked.person_names]),
+        project_codes=_canonicalize_terms([*effective.project_codes, *locked.project_codes]),
+        internal_domains=_canonicalize_terms(
+            [*effective.internal_domains, *locked.internal_domains]
+        ),
+        custom_terms=_canonicalize_terms([*effective.custom_terms, *locked.custom_terms]),
+        high_sensitivity_terms=_canonicalize_terms(
+            [*effective.high_sensitivity_terms, *locked.high_sensitivity_terms]
+        ),
+        custom_rules=_merge_custom_rules(effective.custom_rules, locked.custom_rules),
+        enabled_languages=sorted(
+            set(effective.enabled_languages) | set(locked.enabled_languages)
+        ),
+        min_confidence_for_auto_redact=max(
+            effective.min_confidence_for_auto_redact,
+            locked.min_confidence_for_auto_redact,
+        ),
+        logo_template_paths=sorted(
+            set(effective.logo_template_paths) | set(locked.logo_template_paths)
+        ),
+        max_body_overlap_ratio=min(
+            effective.max_body_overlap_ratio,
+            locked.max_body_overlap_ratio,
+        ),
+    )
+
+
 def _merge_nested_config(base: BaseModel, override: BaseModel) -> BaseModel:
     """Merge a nested policy block, keeping boolean checks monotonic (OR)."""
     data = base.model_dump()
@@ -708,6 +1120,7 @@ def tighten_with_org_policy(effective: PrivacyConfig, locked: PrivacyConfig) -> 
             effective.retention.keep_audit_events or locked.retention.keep_audit_events
         ),
     )
+    update["semantic"] = _tighten_semantic_policy(effective.semantic, locked.semantic)
     return effective.model_copy(update=update)
 
 
@@ -760,6 +1173,8 @@ def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
             if name in fields:
                 nested = _merge_nested_config(getattr(result, name), getattr(layer, name))
                 setattr(result, name, model.model_validate(nested.model_dump()))
+        if "semantic" in fields:
+            result.semantic = _tighten_semantic_policy(layer.semantic, result.semantic)
 
     for name in allow_names:
         setattr(result, name, allow_value[name] if allow_seen[name] else False)
