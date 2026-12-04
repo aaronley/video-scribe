@@ -1,6 +1,6 @@
 # 00 · Current System Map（Video-Scribe 当前架构全景与新会话首读导航）
 
-> **当前基线**：`v0.4.3`（Phase 14/14.5 完成；**Phase 15 — Privacy Shield · Milestone P0 / P1 / P2 / P3 已全部正式关闭签收 `CLOSED / ACCEPTED`**）  
+> **当前基线**：`v0.4.3`（Phase 14/14.5 完成；**Phase 15 — Privacy Shield · Milestone P0 / P1 / P2 / P3 / P3.1 均已正式关闭签收 `CLOSED / ACCEPTED`**）  
 > **受众**：新接入的开发者与全新 AI Agent 会话（开始任何任务前，先读本页 + `AGENTS.md`，再按需精读对应历史 Phase 契约）  
 > **审计与重构基线**：[docs/governance/03-maintainability-audit-v0.4.0.md](../governance/03-maintainability-audit-v0.4.0.md)
 
@@ -84,7 +84,8 @@
 | 22 | [22-privacy-shield-p2-closure-report.md](22-privacy-shield-p2-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P2 最终关闭报告**：P2 四大支柱与 PR-009 验收、1,184 tests / 4 矩阵 `mypy`（58 文件）/ 8 场景基准实测、3+1 任务台账与 Hydrogen R1–R3 冷上下文终审（0 P0 / 0 P1）记录 | **P2 已正式关闭（`CLOSED / ACCEPTED`）** |
 | 23 | [23-privacy-shield-p3-contract.md](23-privacy-shield-p3-contract.md) | **Phase 15 — Privacy Shield · Milestone P3 架构契约（Frozen Rev 2.1）**：AES-256-GCM 加密可逆假名化与 `LocalKeyProvider`、结构化最小投影与授权 Z1 局部图、本地字幕/ASR 脱敏与合集跨源最严合并、MIT/BSD 原生 PDF/DOCX/PPTX/Text 安全输入适配器、双视图导出与 MCP 安全资源闭环 | **P3 契约已冻结签收** |
 | 24 | [24-privacy-shield-p3-closure-report.md](24-privacy-shield-p3-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P3 最终关闭报告**：P3 五大支柱与 PR-008 验收、1,348 tests / 4 矩阵 `mypy`（69+12 文件）/ 45 项静态守卫 / 8 场景基准实测、3+1 任务台账与 Hydrogen Contract R1–R3 + Code R1–R2 冷上下文终审（0 P0 / 0 P1）记录 | **P3 已正式关闭（`CLOSED / ACCEPTED`）** |
-| 25 | [25-privacy-shield-p3-field-findings-and-remediation.md](25-privacy-shield-p3-field-findings-and-remediation.md) | **Privacy Shield P3.1 真实屏摄实测与修复任务书**：记录 12MP 真实手机屏摄照片集离线测试暴露的 3 项实战问题（FF-01 标准 ICC 误报 `BLOCK`、FF-02 中文标题/正文误涂、FF-03 斜向浅灰平铺水印无损洗白与可选本地 OCR）及下一会话施工方案 | **待施工（P3.1）** |
+| 25 | [25-privacy-shield-p3-field-findings-and-remediation.md](25-privacy-shield-p3-field-findings-and-remediation.md) | **Privacy Shield P3.1 真实屏摄实测与修复任务书**：记录 12MP 真实手机屏摄照片集离线测试暴露的 3 项实战问题（FF-01 标准 ICC 误报 `BLOCK`、FF-02 中文标题/正文误涂、FF-03 斜向浅灰平铺水印无损洗白与可选本地 OCR）及施工方案 | **已闭环（P3.1）** |
+| 26 | [26-privacy-shield-p3_1-contract.md](26-privacy-shield-p3_1-contract.md) | **Privacy Shield P3.1 Field Hardening & Watermark Attenuation 契约（Frozen Rev 1.1）**：多编码 ICC 二进制解析与标准色彩 `cprt` 全串锚定白名单、`visual_detector` 稀疏页安全自适应墨迹排除/水平文本行同侪剔除/平滑背景漂移过滤、纯本地 Lab 浅灰斜向平铺水印无损洗白（`watermark_cleaner.py`，`PrivacyConfig` SSOT 绑定）与可选离线 `rapidocr-onnxruntime` 适配器（`ocr_adapter.py`） | **P3.1 已正式关闭（`CLOSED / ACCEPTED`）** |
 
 ---
 

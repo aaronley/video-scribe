@@ -54,6 +54,7 @@ from video_scribe.privacy.visual_detector import (
     detect_repeated_visual_marks,
     verify_dynamic_frame_identities,
 )
+from video_scribe.privacy.watermark_cleaner import WatermarkAttenuationMode
 from video_scribe.schemas.document_ir import NormBBox
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
@@ -490,6 +491,13 @@ class PrivacyEngine:
             low_confidence_threshold=float(0.75 if raw_conf is None else raw_conf),
         )
 
+    def _watermark_attenuation_mode(self) -> WatermarkAttenuationMode:
+        config = self._policy_config()
+        raw = getattr(config, "watermark_attenuation", WatermarkAttenuationMode.OFF)
+        if isinstance(raw, WatermarkAttenuationMode):
+            return raw
+        return WatermarkAttenuationMode(str(raw).strip().lower())
+
     @staticmethod
     def _inverse_exif_step(
         orientation: int,
@@ -903,6 +911,7 @@ class PrivacyEngine:
             quality=quality,
             enhance_mode=enhance_mode,
             enable_deskew=enable_deskew,
+            watermark_attenuation=self._watermark_attenuation_mode(),
             max_image_long_edge=max_image_long_edge,
             manual_boxes=manual_boxes,
             upstream_transforms=upstream_transforms,
@@ -1104,6 +1113,7 @@ class PrivacyEngine:
                     quality=quality,
                     enhance_mode=enhance_mode,
                     enable_deskew=enable_deskew,
+                    watermark_attenuation=self._watermark_attenuation_mode(),
                     max_image_long_edge=max_image_long_edge,
                     manual_boxes=frame.manual_boxes,
                     upstream_transforms=frame.upstream_transforms,

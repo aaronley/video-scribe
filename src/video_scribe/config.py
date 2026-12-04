@@ -782,7 +782,13 @@ class PrivacyConfig(BaseModel):
     audit: PrivacyAuditConfig = Field(default_factory=PrivacyAuditConfig)
     retention: PrivacyRetentionConfig = Field(default_factory=PrivacyRetentionConfig)
     semantic: PrivacySemanticPolicyConfig = Field(default_factory=PrivacySemanticPolicyConfig)
+    watermark_attenuation: Literal["off", "auto", "on"] = "off"
     org_policy_locked_failure: bool = False
+
+    @field_validator("watermark_attenuation", mode="before")
+    @classmethod
+    def _watermark_attenuation_values(cls, value: Any) -> Any:
+        return _normalize_photo_enhance(value)
 
     @classmethod
     def strict_default(cls) -> PrivacyConfig:
@@ -819,6 +825,11 @@ _TRUST_SEVERITY = {
     "loopback_unverified": 2,
     "unapproved_external": 3,
 }
+_WATERMARK_ATTENUATION_SEVERITY: dict[str, int] = {
+    "off": 0,
+    "auto": 1,
+    "on": 2,
+}
 
 
 def _tightest_mode(low: PrivacyMode, high: PrivacyMode) -> PrivacyMode:
@@ -827,6 +838,17 @@ def _tightest_mode(low: PrivacyMode, high: PrivacyMode) -> PrivacyMode:
 
 def _tightest_decision(low: PrivacyDecision, high: PrivacyDecision) -> PrivacyDecision:
     return low if _DECISION_SEVERITY[low] >= _DECISION_SEVERITY[high] else high
+
+
+def _tightest_watermark_attenuation(
+    low: Literal["off", "auto", "on"],
+    high: Literal["off", "auto", "on"],
+) -> Literal["off", "auto", "on"]:
+    return (
+        low
+        if _WATERMARK_ATTENUATION_SEVERITY[low] >= _WATERMARK_ATTENUATION_SEVERITY[high]
+        else high
+    )
 
 
 def _destination_key(destination: ApprovedDestination) -> tuple[str, str, str, int, str]:
@@ -1118,6 +1140,9 @@ def tighten_with_org_policy(effective: PrivacyConfig, locked: PrivacyConfig) -> 
         "org_policy_locked_failure": (
             effective.org_policy_locked_failure or locked.org_policy_locked_failure
         ),
+        "watermark_attenuation": _tightest_watermark_attenuation(
+            effective.watermark_attenuation, locked.watermark_attenuation
+        ),
     }
     for name in allow_names:
         update[name] = bool(getattr(effective, name)) and bool(getattr(locked, name))
@@ -1232,6 +1257,10 @@ def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
         if "org_policy_locked_failure" in fields:
             result.org_policy_locked_failure = (
                 result.org_policy_locked_failure or layer.org_policy_locked_failure
+            )
+        if "watermark_attenuation" in fields:
+            result.watermark_attenuation = _tightest_watermark_attenuation(
+                result.watermark_attenuation, layer.watermark_attenuation
             )
         for name in allow_names:
             if name in fields:

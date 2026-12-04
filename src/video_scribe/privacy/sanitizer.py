@@ -27,6 +27,10 @@ from video_scribe.privacy.models import (
     SanitizationPlan,
     TextRedactionOp,
 )
+from video_scribe.privacy.watermark_cleaner import (
+    WatermarkAttenuationMode,
+    attenuate_faint_watermarks_pil,
+)
 from video_scribe.schemas.document_ir import NormBBox
 from video_scribe.schemas.privacy import (
     CoordinateTransformStep,
@@ -422,6 +426,7 @@ def sanitize_frame_to_z1(
     quality: int = 92,
     enhance_mode: EnhanceMode | str = "auto",
     enable_deskew: bool = True,
+    watermark_attenuation: WatermarkAttenuationMode | str = WatermarkAttenuationMode.OFF,
     max_image_long_edge: int | None = None,
     redaction_boxes: Sequence[NormBBox] = (),
     manual_boxes: Sequence[ManualRedactionBox] = (),
@@ -571,6 +576,25 @@ def sanitize_frame_to_z1(
                     )
                 )
                 parent_id = tf_id
+
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        parsed_wm = (
+            watermark_attenuation
+            if isinstance(watermark_attenuation, WatermarkAttenuationMode)
+            else WatermarkAttenuationMode(str(watermark_attenuation).strip().lower())
+        )
+        if parsed_wm != WatermarkAttenuationMode.OFF:
+            wm_img, _wm_res = attenuate_faint_watermarks_pil(
+                cur_img,
+                mode=parsed_wm,
+                copy_if_unchanged=False,
+                cancel_token=cancel_token,
+            )
+            if wm_img is not cur_img:
+                cur_img.close()
+                cur_img = wm_img
 
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()

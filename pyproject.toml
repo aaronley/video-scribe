@@ -57,6 +57,9 @@ dependencies = [
 heic = [
     "pillow-heif>=0.18",
 ]
+ocr = [
+    "rapidocr-onnxruntime>=1.4",
+]
 privacy = [
     "cryptography>=42.0",
 ]
@@ -156,6 +159,8 @@ module = [
     "pptx.*",
     "pypdf",
     "pypdf.*",
+    "rapidocr_onnxruntime",
+    "rapidocr_onnxruntime.*",
     "webview",
     "webview.*",
 ]

@@ -71,6 +71,11 @@ from video_scribe.privacy.models import (
     compute_manual_boxes_sha256,
     compute_outbound_request_sha256,
 )
+from video_scribe.privacy.ocr_adapter import (
+    RapidOcrLocalProvider,
+    create_local_ocr_provider,
+    is_rapidocr_available,
+)
 from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.privacy.projection import (
     build_structured_outbound_payload,
@@ -103,6 +108,12 @@ from video_scribe.privacy.visual_detector import (
     inspect_cropped_figure_z1,
     inspect_frame_visual,
     verify_dynamic_frame_identities,
+)
+from video_scribe.privacy.watermark_cleaner import (
+    WatermarkAttenuationMode,
+    WatermarkAttenuationResult,
+    attenuate_faint_watermarks,
+    attenuate_faint_watermarks_pil,
 )
 
 escape_literal_placeholders = Pseudonymizer.escape_literal_placeholders
@@ -146,6 +157,7 @@ __all__ = [
     "PrivacyPolicyError",
     "PrivacyValidationError",
     "PrivacyValidator",
+    "RapidOcrLocalProvider",
     "SanitizationPlan",
     "SemanticDetectionContext",
     "StructuredProjectionResult",
@@ -154,7 +166,11 @@ __all__ = [
     "VALIDATOR_VERSION",
     "VisualDetectionConfig",
     "VisualInspectionReport",
+    "WatermarkAttenuationMode",
+    "WatermarkAttenuationResult",
     "assess_content_overlap",
+    "attenuate_faint_watermarks",
+    "attenuate_faint_watermarks_pil",
     "build_job_audit_summary",
     "build_mock_json_response",
     "build_structured_outbound_payload",
@@ -162,6 +178,7 @@ __all__ = [
     "canonical_approval_mac_message",
     "compute_manual_boxes_sha256",
     "compute_outbound_request_sha256",
+    "create_local_ocr_provider",
     "create_mock_async_transport",
     "create_mock_sync_transport",
     "create_passthrough_async_client",
@@ -175,6 +192,7 @@ __all__ = [
     "inspect_cropped_figure_z1",
     "inspect_frame_visual",
     "is_child_privacy_reuse_valid",
+    "is_rapidocr_available",
     "load_verified_z1_artifacts",
     "merge_collection_privacy_views",
     "normalize_text_for_detection",

@@ -18,6 +18,7 @@ allow_original_upload: false
 allow_raw_audio_upload: false
 allow_external_tools: false
 allow_unapproved_destinations: false
+watermark_attenuation: off
 approved_destinations: []
 
 checks:

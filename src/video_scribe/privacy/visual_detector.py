@@ -383,14 +383,16 @@ def _detect_periodic_lattice_fallback(
 def _compute_subtle_watermark_map(
     rgb_full: npt.NDArray[np.uint8],
 ) -> tuple[npt.NDArray[np.float32], int, int]:
-    """Compute working-resolution watermark signal map excluding neutral dark foreground ink."""
+    """Compute working-resolution watermark signal map excluding foreground ink."""
     rgb, scale = _resize_working(rgb_full, max_side=640)
     h, w = rgb.shape[:2]
     if min(h, w) < 24:
         return np.zeros((0, 0), dtype=np.float32), h, w
 
     bg_rgb, bg_gray = _estimate_background_rgb_and_gray(rgb)
-    bg_gray_u8_work = np.clip(bg_gray, 0.0, 255.0).astype(np.uint8)
+    bg_med = float(np.median(bg_gray))
+    is_light_theme = bg_med >= 115.0
+    ref_span = bg_med if is_light_theme else (255.0 - bg_med)
 
     if scale < 1.0:
         # Compute dark-ink mask at 0.5x stride (4x fewer pixels than 1080p) only
@@ -398,29 +400,131 @@ def _compute_subtle_watermark_map(
         stride = 2 if max(rgb_full.shape[:2]) >= 1400 else 1
         rgb_s = rgb_full[::stride, ::stride]
         bg_gray_s = cv2.resize(
-            bg_gray_u8_work,
+            bg_gray,
             (rgb_s.shape[1], rgb_s.shape[0]),
             interpolation=cv2.INTER_LINEAR,
         )
-        gray_s = cv2.cvtColor(rgb_s, cv2.COLOR_RGB2GRAY)
-        diff_s = cv2.absdiff(gray_s, bg_gray_s)
-        ch_max = np.maximum(np.maximum(rgb_s[:, :, 0], rgb_s[:, :, 1]), rgb_s[:, :, 2])
-        ch_min = np.minimum(np.minimum(rgb_s[:, :, 0], rgb_s[:, :, 1]), rgb_s[:, :, 2])
-        ink_s = ((diff_s > 120) & ((ch_max - ch_min) < 28)).astype(np.uint8) * 255
-        ink_down = cv2.resize(ink_s, (w, h), interpolation=cv2.INTER_AREA)
+    else:
+        rgb_s = rgb
+        bg_gray_s = bg_gray
+
+    gray_s = cv2.cvtColor(rgb_s, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    ink_diff = (
+        np.maximum(0.0, bg_gray_s - gray_s)
+        if is_light_theme
+        else np.maximum(0.0, gray_s - bg_gray_s)
+    )
+    ch_max = np.maximum(np.maximum(rgb_s[:, :, 0], rgb_s[:, :, 1]), rgb_s[:, :, 2])
+    ch_min = np.minimum(np.minimum(rgb_s[:, :, 0], rgb_s[:, :, 1]), rgb_s[:, :, 2])
+    neutral = (ch_max - ch_min) < 28
+    strong_mask = (ink_diff >= 40.0) & neutral
+    strong_frac = float(np.count_nonzero(strong_mask)) / float(ink_diff.size)
+    if strong_frac >= 0.0015:
+        ink_peak = float(np.percentile(ink_diff[strong_mask], 95))
+    else:
+        ink_peak = 0.0
+    if strong_frac >= 0.0015 and ink_peak >= 98.0:
+        ink_thresh = min(115.0, max(0.38 * ref_span, 0.58 * ink_peak))
+    else:
+        ink_thresh = 115.0
+
+    # On light-theme screen photos, dark black strokes with LCD subpixel fringing
+    # stay dark across all three RGB channels (ch_max < 90).
+    all_dark_ink = is_light_theme and (ch_max < 90)
+    ink_bool = (ink_diff > ink_thresh) & (neutral | all_dark_ink)
+    if scale < 1.0:
+        ink_down = cv2.resize(ink_bool.astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_AREA)
         ink_mask = (ink_down > 2).astype(np.uint8)
     else:
-        gray_u8 = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        diff_u8 = cv2.absdiff(gray_u8, bg_gray_u8_work)
-        ch_max = np.maximum(np.maximum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
-        ch_min = np.minimum(np.minimum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
-        ink_mask = ((diff_u8 > 120) & ((ch_max - ch_min) < 28)).astype(np.uint8)
+        ink_mask = ink_bool.astype(np.uint8)
 
     diff_f = np.abs(rgb.astype(np.float32) - bg_rgb)
     diff_rgb = np.maximum(np.maximum(diff_f[:, :, 0], diff_f[:, :, 1]), diff_f[:, :, 2])
     ink_dilated = cv2.dilate(ink_mask, np.ones((5, 5), dtype=np.uint8), iterations=1)
     subtle = np.where((diff_rgb >= 8.0) & (ink_dilated == 0), diff_rgb, 0.0).astype(np.float32)
     return subtle, h, w
+
+
+def _patch_bounds(bbox: NormBBox, w: int, h: int) -> tuple[int, int, int, int]:
+    px1 = max(0, min(w - 1, int(math.floor(bbox.x1 * w))))
+    py1 = max(0, min(h - 1, int(math.floor(bbox.y1 * h))))
+    px2 = max(px1 + 1, min(w, int(math.ceil(bbox.x2 * w))))
+    py2 = max(py1 + 1, min(h, int(math.ceil(bbox.y2 * h))))
+    return px1, py1, px2, py2
+
+
+def _is_border_flush_bezel(
+    bbox: NormBBox,
+    gray_work: npt.NDArray[np.float32],
+    chroma_work: npt.NDArray[np.float32],
+    subtle: npt.NDArray[np.float32],
+) -> bool:
+    """Reject 1px frame-edge-touching screen-bezel or edge-shadow strips."""
+    if not (bbox.x1 <= 0.002 or bbox.x2 >= 0.998 or bbox.y1 <= 0.002 or bbox.y2 >= 0.998):
+        return False
+    h, w = gray_work.shape[:2]
+    px1, py1, px2, py2 = _patch_bounds(bbox, w, h)
+    mean_chroma = float(np.mean(chroma_work[py1:py2, px1:px2]))
+    if mean_chroma >= 22.0:
+        return False
+    p95_subtle = float(np.percentile(subtle[py1:py2, px1:px2], 95))
+    patch_gray = gray_work[py1:py2, px1:px2]
+    mean_gray = float(np.mean(patch_gray))
+    std_gray = float(np.std(patch_gray))
+    is_thin_strip = (bbox.x2 - bbox.x1) <= 0.04 or (bbox.y2 - bbox.y1) <= 0.04
+    return p95_subtle < 18.0 or std_gray < 14.0 or mean_gray < 105.0 or is_thin_strip
+
+
+def _is_body_text_row_cluster(
+    cluster: Sequence[tuple[float, NormBBox]],
+    gray_work: npt.NDArray[np.float32],
+    bg_gray_work: npt.NDArray[np.float32],
+    chroma_work: npt.NDArray[np.float32],
+) -> bool:
+    """Reject matched clusters that represent normal body-text rows or solid dark UI bars."""
+    if not cluster:
+        return False
+    h, w = gray_work.shape[:2]
+    y_centers = [(b.y1 + b.y2) * 0.5 for _, b in cluster]
+    heights = [b.y2 - b.y1 for _, b in cluster]
+    mean_bh = sum(heights) / float(len(heights))
+    single_horiz_band = (max(y_centers) - min(y_centers)) <= max(0.055, 1.5 * mean_bh)
+
+    p95_diffs: list[float] = []
+    high_ink_fracs: list[float] = []
+    mean_chromas: list[float] = []
+    gray_spans: list[float] = []
+    chroma_spans: list[float] = []
+    for _, bbox in cluster:
+        px1, py1, px2, py2 = _patch_bounds(bbox, w, h)
+        patch_gray = gray_work[py1:py2, px1:px2]
+        patch_chroma = chroma_work[py1:py2, px1:px2]
+        abs_diff = np.abs(bg_gray_work[py1:py2, px1:px2] - patch_gray)
+        p95_diffs.append(float(np.percentile(abs_diff, 95)))
+        high_ink_fracs.append(float(np.mean(abs_diff >= 100.0)))
+        mean_chromas.append(float(np.mean(patch_chroma)))
+        gray_spans.append(float(np.percentile(patch_gray, 95) - np.percentile(patch_gray, 5)))
+        chroma_spans.append(
+            float(np.percentile(patch_chroma, 95) - np.percentile(patch_chroma, 5))
+        )
+
+    med_p95 = float(np.median(p95_diffs))
+    med_high_ink = float(np.median(high_ink_fracs))
+    med_chroma = float(np.median(mean_chromas))
+    # Reject flat smooth-background/vignetting drift patches with no real stroke contrast.
+    if (
+        float(np.median(gray_spans)) < 10.0
+        and float(np.median(chroma_spans)) < 10.0
+        and med_chroma < 14.0
+    ):
+        return True
+    if single_horiz_band and med_p95 >= 40.0 and med_chroma < 14.0:
+        return True
+    if single_horiz_band and med_p95 >= 85.0 and med_chroma < 24.0:
+        return True
+    if med_high_ink >= 0.020 and med_p95 >= 64.0 and med_chroma < 12.0:
+        return True
+    return med_high_ink >= 0.30 and med_p95 >= 140.0 and med_chroma < 75.0
 
 
 def detect_repeated_visual_marks(
@@ -444,6 +548,13 @@ def detect_repeated_visual_marks(
 
     _check_cancel(cancel_token)
 
+    rgb_work, _ = _resize_working(rgb_full, max_side=640)
+    _, bg_gray_work = _estimate_background_rgb_and_gray(rgb_work)
+    gray_work = cv2.cvtColor(rgb_work, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    c_max_w = np.maximum(np.maximum(rgb_work[:, :, 0], rgb_work[:, :, 1]), rgb_work[:, :, 2])
+    c_min_w = np.minimum(np.minimum(rgb_work[:, :, 0], rgb_work[:, :, 1]), rgb_work[:, :, 2])
+    chroma_work = (c_max_w - c_min_w).astype(np.float32)
+
     binary = (subtle >= 8.0).astype(np.uint8) * 255
     close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 5))
     grouped = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, close_kernel)
@@ -463,6 +574,9 @@ def detect_repeated_visual_marks(
             continue
         # Reject long thin table gridlines / horizontal dividers
         if (cw > 8 * ch and ch <= 4) or (ch > 8 * cw and cw <= 4):
+            continue
+        seed_box = NormBBox.from_raw(cx / w, cy / h, (cx + cw) / w, (cy + ch) / h, min_span=1e-4)
+        if seed_box is None or _is_border_flush_bezel(seed_box, gray_work, chroma_work, subtle):
             continue
         patch = subtle[cy : cy + ch, cx : cx + cw]
         nz_frac = float(np.count_nonzero(patch >= 8.0)) / float(cw * ch)
@@ -486,17 +600,33 @@ def detect_repeated_visual_marks(
             continue
         tested_seeds += 1
         matches = _match_seed_locations(subtle, (sx, sy, sw, sh), match_threshold=0.68)
-        if len(matches) >= cfg.min_repeat_tiles:
-            for score, mbox in matches:
+        filtered_matches = [
+            (score, mbox)
+            for score, mbox in matches
+            if not _is_border_flush_bezel(mbox, gray_work, chroma_work, subtle)
+        ]
+        if len(filtered_matches) >= cfg.min_repeat_tiles and not _is_body_text_row_cluster(
+            filtered_matches, gray_work, bg_gray_work, chroma_work
+        ):
+            for score, mbox in filtered_matches:
                 matched_detections.append((score, mbox))
                 covered_seeds.append(mbox)
 
     if not matched_detections:
         _check_cancel(cancel_token)
-        matched_detections = _detect_periodic_lattice_fallback(
+        fallback_hits = _detect_periodic_lattice_fallback(
             subtle,
             min_repeat_tiles=cfg.min_repeat_tiles,
         )
+        filtered_fallback = [
+            (score, mbox)
+            for score, mbox in fallback_hits
+            if not _is_border_flush_bezel(mbox, gray_work, chroma_work, subtle)
+        ]
+        if len(filtered_fallback) >= cfg.min_repeat_tiles and not _is_body_text_row_cluster(
+            filtered_fallback, gray_work, bg_gray_work, chroma_work
+        ):
+            matched_detections = filtered_fallback
 
     if len(matched_detections) < cfg.min_repeat_tiles:
         return []
@@ -638,6 +768,36 @@ def _is_in_emblem_zone(bbox: NormBBox) -> bool:
     return in_header or in_footer or in_corner
 
 
+def _has_horizontal_text_siblings(
+    label_idx: int,
+    cx: int,
+    cy: int,
+    cw: int,
+    ch: int,
+    components: Sequence[tuple[int, int, int, int, int, int]],
+) -> bool:
+    """Return ``True`` when a component belongs to a horizontal text row (>= 2 siblings)."""
+    yc = cy + 0.5 * ch
+    siblings = 0
+    for o_idx, ox, oy, ow, oh, _ in components:
+        if o_idx == label_idx:
+            continue
+        yc_o = oy + 0.5 * oh
+        if abs(yc_o - yc) > 0.60 * ch:
+            continue
+        if not (0.45 * ch <= oh <= 2.2 * ch):
+            continue
+        x_overlap = min(cx + cw, ox + ow) - max(cx, ox)
+        if x_overlap > 0.25 * min(cw, ow):
+            continue
+        h_gap = max(0, max(ox - (cx + cw), cx - (ox + ow)))
+        if h_gap <= 6.0 * ch:
+            siblings += 1
+            if siblings >= 2:
+                return True
+    return False
+
+
 def _detect_corner_header_footer_emblems(
     rgb_work: npt.NDArray[np.uint8],
 ) -> list[tuple[float, NormBBox]]:
@@ -665,13 +825,17 @@ def _detect_corner_header_footer_emblems(
     for kind, raw_mask in branches:
         closed = cv2.morphologyEx(raw_mask, cv2.MORPH_CLOSE, close_kernel)
         num_labels, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        components: list[tuple[int, int, int, int, int, int]] = []
         for label_idx in range(1, num_labels):
             cx = int(stats[label_idx, cv2.CC_STAT_LEFT])
             cy = int(stats[label_idx, cv2.CC_STAT_TOP])
             cw = int(stats[label_idx, cv2.CC_STAT_WIDTH])
             ch = int(stats[label_idx, cv2.CC_STAT_HEIGHT])
             area = int(stats[label_idx, cv2.CC_STAT_AREA])
+            if cw >= 2 and ch >= 4 and area >= 8:
+                components.append((label_idx, cx, cy, cw, ch, area))
 
+        for label_idx, cx, cy, cw, ch, area in components:
             area_frac = float(cw * ch) / img_area
             if not (0.0015 <= area_frac <= 0.04):
                 continue
@@ -682,8 +846,13 @@ def _detect_corner_header_footer_emblems(
                 if not (0.35 <= aspect <= 4.5) or fill_ratio < 0.18:
                     continue
             else:
-                if not (0.45 <= aspect <= 2.2) or fill_ratio < 0.25 or ch < int(0.025 * h):
+                if cx <= 1 or cy <= 1 or cx + cw >= w - 1 or cy + ch >= h - 1:
                     continue
+                if not (0.55 <= aspect <= 1.80) or fill_ratio < 0.38 or ch < int(0.025 * h):
+                    continue
+
+            if _has_horizontal_text_siblings(label_idx, cx, cy, cw, ch, components):
+                continue
 
             bbox = NormBBox.from_raw(
                 cx / float(w),
@@ -693,6 +862,11 @@ def _detect_corner_header_footer_emblems(
                 min_span=1e-4,
             )
             if bbox is None or not _is_in_emblem_zone(bbox):
+                continue
+            if kind == "mono" and not (
+                (bbox.x2 <= 0.18 or bbox.x1 >= 0.82)
+                and (bbox.y2 <= 0.18 or bbox.y1 >= 0.82)
+            ):
                 continue
 
             if kind == "chroma":

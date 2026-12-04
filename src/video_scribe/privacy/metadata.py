@@ -57,10 +57,15 @@ _BENIGN_INFO_KEYS = frozenset(
     }
 )
 
-_PROTECTED_METADATA_PATTERNS: tuple[re.Pattern[str], ...] = (
+_COPYRIGHT_ONLY_METADATA_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bcopyright\b", re.IGNORECASE),
     re.compile(r"\ball\s+rights\s+reserved\b", re.IGNORECASE),
     re.compile(r"©"),
+    re.compile(r"版权所有|版權所有"),
+    re.compile(r"受版权保护|受版權保護"),
+)
+
+_STRICT_SECRET_METADATA_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bconfidential\b", re.IGNORECASE),
     re.compile(r"\btop\s+secret\b", re.IGNORECASE),
     re.compile(r"\brestricted\b", re.IGNORECASE),
@@ -68,14 +73,73 @@ _PROTECTED_METADATA_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bproprietary\b", re.IGNORECASE),
     re.compile(r"\bdo\s+not\s+distribute\b", re.IGNORECASE),
     re.compile(r"\bdrm\b", re.IGNORECASE),
-    re.compile(r"版权所有|版權所有"),
-    re.compile(r"受版权保护|受版權保護"),
     re.compile(r"绝密|絕密"),
     re.compile(r"机密|機密"),
     re.compile(r"内部机密|內部機密"),
     re.compile(r"严禁外传|嚴禁外傳"),
     re.compile(r"禁止外发|禁止外發"),
     re.compile(r"仅供内部|僅供內部"),
+)
+
+_PROTECTED_METADATA_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _COPYRIGHT_ONLY_METADATA_PATTERNS + _STRICT_SECRET_METADATA_PATTERNS
+)
+
+_ICC_YEAR_SPAN_RE = r"(?:19\d{2}|20\d{2})(?:\s*[-–]\s*(?:19\d{2}|20\d{2}))?"
+_ICC_COLOR_SPACE_RE = (
+    r"(?:Display\s+P3|DCI-P3|sRGB(?:\s+IEC\s*61966-2[.-]1(?::1999)?)?|"
+    r"IEC(?:\s+61966(?:-2-1(?::1999)?)?)?|Rec\.\s*709|BT\.2020|ProPhoto\s+RGB)"
+)
+_ICC_VENDOR_RE = (
+    r"(?:"
+    r"Apple(?:\s+Computer,?)?\s+Inc\.|Apple\s+Inc\.|Apple|"
+    r"Hewlett-Packard(?:\s+Company)?|HP(?:\s+Inc\.)?|"
+    r"International\s+Color\s+Consortium|ICC|"
+    r"IEC(?:\s+61966(?:-2-1(?::1999)?)?)?|"
+    r"sRGB(?:\s+IEC\s*61966-2[.-]1(?::1999)?)?|"
+    r"Adobe(?:\s+Systems(?:\s+Incorporated)?|\s+Inc\.)?|"
+    r"Google(?:\s+(?:Inc\.|LLC))?|Android|Skia|"
+    r"Microsoft(?:\s+Corp(?:\.|oration)?)?|"
+    r"Samsung(?:\s+Electronics(?:\s+Co\.,?\s+Ltd\.)?)?|"
+    r"Sony(?:\s+Corp(?:\.|oration)?)?|"
+    r"Canon(?:\s+Inc\.)?|"
+    r"Nikon(?:\s+Corp(?:\.|oration)?)?|"
+    r"Fujifilm(?:\s+Corp(?:\.|oration)?)?|"
+    r"Eastman\s+Kodak(?:\s+Company)?|Kodak|"
+    r"Leica(?:\s+Camera(?:\s+AG)?)?|"
+    r"Marti\s+Maria(?:\s+Saguer)?|Little\s*CMS|LCMS|"
+    r"Color\.org|X\.Org(?:\s+Foundation)?|GNOME|Oyranos|Argyll(?:CMS)?|"
+    r"Display\s+P3|DCI-P3|Rec\.\s*709|BT\.2020|ProPhoto\s+RGB"
+    r")"
+)
+_STANDARD_ICC_COPYRIGHT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        rf"(?:copyright(?:\s*(?:©|\(c\))\s*|\s+)|(?:©|\(c\))\s*)"
+        rf"(?:{_ICC_YEAR_SPAN_RE}\s*,?\s*)?"
+        rf"(?:by\s+)?{_ICC_VENDOR_RE}"
+        rf"(?:\s*,?\s*{_ICC_COLOR_SPACE_RE})?"
+        rf"(?:\s*,?\s*{_ICC_YEAR_SPAN_RE})?"
+        rf"(?:\s*[.,]?\s*all\s+rights\s+reserved)?\.?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"{_ICC_COLOR_SPACE_RE}\s*[,-]?\s*"
+        rf"(?:copyright(?:\s*(?:©|\(c\))\s*|\s+)|(?:©|\(c\))\s*)"
+        rf"(?:{_ICC_YEAR_SPAN_RE}\s*,?\s*)?"
+        rf"(?:by\s+)?{_ICC_VENDOR_RE}"
+        rf"(?:\s*,?\s*{_ICC_YEAR_SPAN_RE})?"
+        rf"(?:\s*[.,]?\s*all\s+rights\s+reserved)?\.?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:this\s+profile\s+is\s+in\s+(?:the\s+)?)?public\s+domain(?:\s*[.,]\s*use\s+freely)?\.?",
+        re.IGNORECASE,
+    ),
+    re.compile(r"no\s+copyright(?:\s*[.,]\s*use\s+freely)?\.?", re.IGNORECASE),
+    re.compile(
+        r"cc0(?:\s+1\.0(?:\s+(?:universal|public\s+domain\s+dedication))?)?\.?",
+        re.IGNORECASE,
+    ),
 )
 
 _EXIF_COPYRIGHT_TAG = 0x8298
@@ -147,10 +211,197 @@ def _decode_metadata_value(value: Any, *, tag_id: int | None = None) -> str:
     return str(value)
 
 
-def _contains_protected_keyword(text: str) -> bool:
+def _contains_protected_keyword(
+    text: str,
+    patterns: tuple[re.Pattern[str], ...] = _PROTECTED_METADATA_PATTERNS,
+) -> bool:
     if not text:
         return False
-    return any(pattern.search(text) is not None for pattern in _PROTECTED_METADATA_PATTERNS)
+    return any(pattern.search(text) is not None for pattern in patterns)
+
+
+_NON_ASCII_PRINTABLE_RE = re.compile(r"[^\x20-\x7e]+")
+
+
+def _scan_icc_bytes_protected(
+    data: bytes,
+    patterns: tuple[re.Pattern[str], ...] = _PROTECTED_METADATA_PATTERNS,
+) -> bool:
+    """Scan raw ICC bytes across UTF-8, Latin-1, and even/odd UTF-16-BE/LE views."""
+    if not data:
+        return False
+    base_views: list[str] = [
+        data.decode("utf-8", errors="replace"),
+        data.decode("latin-1"),
+    ]
+    views: list[str] = []
+    for view in base_views:
+        views.append(view)
+        views.append(_NON_ASCII_PRINTABLE_RE.sub(" ", view))
+    n = len(data)
+    utf16_views: list[str] = []
+    if n >= 2:
+        even_end = (n // 2) * 2
+        even_slice = data[:even_end]
+        utf16_views.append(even_slice.decode("utf-16-be", errors="replace"))
+        utf16_views.append(even_slice.decode("utf-16-le", errors="replace"))
+    if n >= 3:
+        odd_end = 1 + ((n - 1) // 2) * 2
+        odd_slice = data[1:odd_end]
+        utf16_views.append(odd_slice.decode("utf-16-be", errors="replace"))
+        utf16_views.append(odd_slice.decode("utf-16-le", errors="replace"))
+    for view in utf16_views:
+        views.append(view)
+        # Replace non-ASCII binary UTF-16 code units with spaces so arbitrary
+        # preceding bytes (e.g. U+5800) cannot suppress ASCII \\b word boundaries.
+        views.append(_NON_ASCII_PRINTABLE_RE.sub(" ", view))
+    return any(_contains_protected_keyword(view, patterns) for view in views)
+
+
+def _is_standard_icc_copyright(text: str) -> bool:
+    """Strictly allowlist known public color-profile copyright notices via fullmatch."""
+    if not text or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return False
+    norm = " ".join(text.split())
+    if not (1 <= len(norm) <= 200):
+        return False
+    if _contains_protected_keyword(norm, _STRICT_SECRET_METADATA_PATTERNS):
+        return False
+    return any(pattern.fullmatch(norm) is not None for pattern in _STANDARD_ICC_COPYRIGHT_PATTERNS)
+
+
+def _validate_icc_cprt_tag(raw: bytes) -> bool:
+    """Validate an ICC ``cprt`` tag (v2 ``text`` or v4 ``mluc``) against the strict allowlist."""
+    if len(raw) < 8 or raw[4:8] != b"\x00\x00\x00\x00":
+        return False
+    tag_type = raw[:4]
+    if tag_type == b"text":
+        body = raw[8:]
+        if b"\x00" in body:
+            head, tail = body.split(b"\x00", 1)
+            if tail.strip(b"\x00"):
+                return False
+        else:
+            head = body
+        try:
+            decoded = head.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return False
+        return _is_standard_icc_copyright(decoded)
+
+    if tag_type == b"mluc":
+        if len(raw) < 16:
+            return False
+        record_count, record_size = struct.unpack(">II", raw[8:16])
+        if not (1 <= record_count <= 32) or record_size != 12:
+            return False
+        rec_table_end = 16 + 12 * record_count
+        if rec_table_end > len(raw):
+            return False
+        covered: list[tuple[int, int]] = []
+        for idx in range(record_count):
+            entry = raw[16 + idx * 12 : 16 + (idx + 1) * 12]
+            _, _, str_len, str_off = struct.unpack(">2s2sII", entry)
+            if (
+                str_len == 0
+                or (str_len % 2) != 0
+                or str_off < rec_table_end
+                or str_off + str_len > len(raw)
+            ):
+                return False
+            try:
+                rec_text = raw[str_off : str_off + str_len].decode("utf-16-be", errors="strict")
+            except UnicodeDecodeError:
+                return False
+            if "\x00" in rec_text:
+                r_head, r_tail = rec_text.split("\x00", 1)
+                if r_tail.strip("\x00"):
+                    return False
+                rec_text = r_head
+            if not _is_standard_icc_copyright(rec_text):
+                return False
+            covered.append((str_off, str_off + str_len))
+
+        merged: list[tuple[int, int]] = []
+        for start, end in sorted(covered):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        cursor = rec_table_end
+        for start, end in merged:
+            if cursor < start and raw[cursor:start].strip(b"\x00"):
+                return False
+            cursor = max(cursor, end)
+        if cursor < len(raw) and raw[cursor:].strip(b"\x00"):
+            return False
+        return True
+
+    return False
+
+
+def _inspect_icc_payload_protected(payload: bytes) -> bool:
+    """Return ``True`` if an ICC profile payload contains any unexempted protected keywords."""
+    if len(payload) < 132 or payload[36:40] != b"acsp":
+        return _scan_icc_bytes_protected(payload, _PROTECTED_METADATA_PATTERNS)
+
+    profile_size = struct.unpack(">I", payload[0:4])[0]
+    if profile_size < 132 or profile_size > len(payload):
+        return _scan_icc_bytes_protected(payload, _PROTECTED_METADATA_PATTERNS)
+
+    tag_count = struct.unpack(">I", payload[128:132])[0]
+    if tag_count > 256:
+        return _scan_icc_bytes_protected(payload, _PROTECTED_METADATA_PATTERNS)
+
+    table_end = 132 + 12 * tag_count
+    if table_end > profile_size:
+        return _scan_icc_bytes_protected(payload, _PROTECTED_METADATA_PATTERNS)
+
+    tags: list[tuple[bytes, int, int]] = []
+    for idx in range(tag_count):
+        pos = 132 + idx * 12
+        sig, offset, size = struct.unpack(">4sII", payload[pos : pos + 12])
+        if size == 0 or offset < table_end or offset + size > profile_size:
+            return _scan_icc_bytes_protected(payload, _PROTECTED_METADATA_PATTERNS)
+        tags.append((sig, offset, size))
+
+    if _scan_icc_bytes_protected(payload[:table_end], _PROTECTED_METADATA_PATTERNS):
+        return True
+    if profile_size < len(payload) and _scan_icc_bytes_protected(
+        payload[profile_size:], _PROTECTED_METADATA_PATTERNS
+    ):
+        return True
+
+    exempt_cprt_spans: list[tuple[int, int]] = []
+    for sig, offset, size in tags:
+        raw = payload[offset : offset + size]
+        if sig == b"cprt":
+            if _validate_icc_cprt_tag(raw):
+                exempt_cprt_spans.append((offset, offset + size))
+            elif _scan_icc_bytes_protected(raw, _PROTECTED_METADATA_PATTERNS):
+                return True
+        elif _scan_icc_bytes_protected(raw, _PROTECTED_METADATA_PATTERNS):
+            return True
+
+    merged_exempt: list[tuple[int, int]] = []
+    for start, end in sorted(exempt_cprt_spans):
+        if merged_exempt and start <= merged_exempt[-1][1]:
+            merged_exempt[-1] = (merged_exempt[-1][0], max(merged_exempt[-1][1], end))
+        else:
+            merged_exempt.append((start, end))
+
+    cursor = table_end
+    for start, end in merged_exempt:
+        if cursor < start and _scan_icc_bytes_protected(
+            payload[cursor:start], _PROTECTED_METADATA_PATTERNS
+        ):
+            return True
+        cursor = max(cursor, end)
+    if cursor < profile_size and _scan_icc_bytes_protected(
+        payload[cursor:profile_size], _PROTECTED_METADATA_PATTERNS
+    ):
+        return True
+    return False
 
 
 def _opaque_evidence_ref(source: SourceRef, kind: str, detail_key: str) -> str:
@@ -350,6 +601,8 @@ def _inspect_opened_image(img: Image.Image) -> tuple[list[tuple[str, str, str]],
             else:
                 _add("privacy.metadata.png_text", f"png:{key_str}", val_text)
 
+    icc_protected_hit = False
+
     # 3. Info dictionary (XMP / IPTC / ICC / JPEG comment / WebP / HEIC metadata)
     for info_key, info_val in img.info.items():
         key_str = str(info_key)
@@ -358,14 +611,17 @@ def _inspect_opened_image(img: Image.Image) -> tuple[list[tuple[str, str, str]],
             continue
         if isinstance(png_text, dict) and key_str in png_text:
             continue
+        if lowered == "icc_profile":
+            if isinstance(info_val, (bytes, bytearray)) and len(info_val) > 0:
+                _add("privacy.metadata.icc", "info:icc_profile", "")
+                if _inspect_icc_payload_protected(bytes(info_val)):
+                    icc_protected_hit = True
+            continue
         decoded = _decode_metadata_value(info_val)
         if lowered in {"xmp", "xml:com.adobe.xmp"}:
             _add("privacy.metadata.xmp", f"info:{key_str}", decoded)
         elif lowered in {"iptc", "photoshop", "app13"}:
             _add("privacy.metadata.iptc", f"info:{key_str}", decoded)
-        elif lowered == "icc_profile":
-            if isinstance(info_val, (bytes, bytearray)) and len(info_val) > 0:
-                _add("privacy.metadata.icc", "info:icc_profile", decoded)
         elif lowered == "thumbnails":
             if info_val:
                 _add("privacy.metadata.thumbnail", "heif:thumbnails", "")
@@ -393,6 +649,9 @@ def _inspect_opened_image(img: Image.Image) -> tuple[list[tuple[str, str, str]],
 
     # 5. JPEG APP / COM markers not already mapped into info
     applist = getattr(img, "applist", None)
+    icc_app2_chunks: list[tuple[int, int, bytes]] = []
+    icc_app2_raw: list[bytes] = []
+    icc_app2_malformed = False
     if isinstance(applist, list):
         for idx, entry in enumerate(applist):
             if not isinstance(entry, tuple) or len(entry) != 2:
@@ -402,21 +661,73 @@ def _inspect_opened_image(img: Image.Image) -> tuple[list[tuple[str, str, str]],
                 continue
             if not isinstance(payload, (bytes, bytearray)):
                 continue
-            decoded = _decode_metadata_value(bytes(payload))
+            raw_payload = bytes(payload)
+            if marker == "APP2" and raw_payload.startswith(b"ICC_PROFILE\x00"):
+                _add("privacy.metadata.icc", f"jpeg:APP2_icc_{idx}", "")
+                icc_app2_raw.append(raw_payload)
+                if len(raw_payload) < 14:
+                    icc_app2_malformed = True
+                else:
+                    seq_no = raw_payload[12]
+                    total_count = raw_payload[13]
+                    if total_count == 0 or seq_no < 1 or seq_no > total_count:
+                        icc_app2_malformed = True
+                    else:
+                        icc_app2_chunks.append((seq_no, total_count, raw_payload[14:]))
+                continue
+            if marker == "APP2" and b"ICC_PROFILE" in raw_payload:
+                _add("privacy.metadata.icc", f"jpeg:APP2_icc_{idx}", "")
+                if _scan_icc_bytes_protected(raw_payload, _PROTECTED_METADATA_PATTERNS):
+                    icc_protected_hit = True
+                continue
+            decoded = _decode_metadata_value(raw_payload)
             if marker == "COM":
                 _add("privacy.metadata.comment", f"jpeg:COM_{idx}", decoded)
             elif marker == "APP1" and (
-                b"ns.adobe.com/xap/" in payload or b"<x:xmpmeta" in payload
+                b"ns.adobe.com/xap/" in raw_payload or b"<x:xmpmeta" in raw_payload
             ):
                 _add("privacy.metadata.xmp", f"jpeg:APP1_xmp_{idx}", decoded)
             elif marker == "APP13":
                 _add("privacy.metadata.iptc", f"jpeg:APP13_{idx}", decoded)
-            elif marker == "APP2" and b"ICC_PROFILE" in payload:
-                _add("privacy.metadata.icc", f"jpeg:APP2_icc_{idx}", decoded)
             elif marker != "APP1":
                 _add("privacy.metadata.container", f"jpeg:{marker}_{idx}", decoded)
 
-    protected_hit = any(_contains_protected_keyword(text) for _, _, text in records)
+    if icc_app2_raw and not icc_protected_hit:
+        if icc_app2_malformed or not icc_app2_chunks:
+            if any(
+                _scan_icc_bytes_protected(chunk, _PROTECTED_METADATA_PATTERNS)
+                for chunk in icc_app2_raw
+            ):
+                icc_protected_hit = True
+        else:
+            totals = {total for _, total, _ in icc_app2_chunks}
+            seq_map: dict[int, bytes] = {}
+            duplicate_seq = False
+            for seq_no, _total, chunk_data in icc_app2_chunks:
+                if seq_no in seq_map:
+                    duplicate_seq = True
+                    break
+                seq_map[seq_no] = chunk_data
+            expected_total = next(iter(totals)) if len(totals) == 1 else -1
+            if (
+                duplicate_seq
+                or len(totals) != 1
+                or len(seq_map) != expected_total
+                or set(seq_map) != set(range(1, expected_total + 1))
+            ):
+                if any(
+                    _scan_icc_bytes_protected(chunk, _PROTECTED_METADATA_PATTERNS)
+                    for chunk in icc_app2_raw
+                ):
+                    icc_protected_hit = True
+            else:
+                reassembled_icc = b"".join(seq_map[s] for s in range(1, expected_total + 1))
+                if _inspect_icc_payload_protected(reassembled_icc):
+                    icc_protected_hit = True
+
+    protected_hit = icc_protected_hit or any(
+        _contains_protected_keyword(text) for _, _, text in records
+    )
     return records, protected_hit
 
 
