@@ -89,12 +89,12 @@ docker run --rm --network=none video-scribe:offline \
 # 1. 录屏视频提取 → 同时导出 Markdown + Word + PDF + Obsidian + Notion
 video-scribe extract demo.mp4 -o output/demo -f md -f docx -f pdf -f obsidian -f notion
 
-# 2. 断点续跑，或离线零 VLM 成本补导其他格式
-video-scribe resume --work-dir work/<job_id>
+# 2. 断点续跑（支持同时指定多格式），或离线零 VLM 成本补导其他格式
+video-scribe resume --work-dir work/<job_id> -f md,docx,pdf
 video-scribe export --work-dir work/<job_id> -o output/demo_v2 -f pdf -f obsidian -f notion
 
-# 3. 有序照片 / 截图合集（连拍去重 + 安全透视纠偏 + 屏摄增强）
-video-scribe extract-images photos/ -o output/photos --dedup-burst --dewarp auto --enhance auto
+# 3. 有序照片 / 截图合集（连拍去重 + 安全透视纠偏 + 屏摄增强 + 多格式直出）
+video-scribe extract-images photos/ -o output/photos --dedup-burst --dewarp auto --enhance auto -f md,docx,pdf
 
 # 4. 混合课程目录按集自动合并（统一目录 + 字幕/ASR 讲师旁注）
 video-scribe batch-extract course_dir/ -o output/course --subtitles auto --dedup-burst --dewarp auto
@@ -103,12 +103,16 @@ video-scribe batch-extract course_dir/ -o output/course --subtitles auto --dedup
 video-scribe report --work-dir work/<job_id> -o output/report --serve
 video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<job_id>
 
-# 6. Privacy Shield：本地脱敏、浅灰平铺水印无损洗白、无密审计导出与 Z0/Z1 留存清理
-video-scribe extract-images photos/ -o output/photos --privacy-mode strict --watermark-attenuation auto
-video-scribe privacy prepare work/<job_id> --mode strict --watermark-attenuation auto
+# 6. Privacy Shield：本地脱敏 + 浅灰平铺水印无损洗白 + 本地审批 + 网关放行识别与审计清理
+video-scribe scan-images photos/ --job-id <job_id> --dedup-burst --dewarp auto
+video-scribe privacy prepare work/<job_id> --policy privacy_policy.yaml --watermark-attenuation on
+video-scribe privacy approve --job-id <job_id> --role owner --classification internal_authorized --destination <dest_id> --purpose recognize_batch
+video-scribe resume <job_id> -c config/local_ollama.yaml --privacy-policy privacy_policy.yaml --watermark-attenuation on -o output/photos -f md,docx,pdf
 video-scribe privacy audit-export --job-id <job_id> --work-root work --format md --output audit_summary.md
 video-scribe privacy cleanup --work-root work --zone all --dry-run --json
 ```
+
+> **精度与隐私兼顾建议**：本地 8B 视觉模型（`-c config/local_ollama.yaml`）100% 离线零费用且已内置 JSON 容错重试，适合全离线场景；若需对极密表格与代码达到接近 1:1 出版级还原，推荐先在本地运行 `privacy prepare --watermark-attenuation on`（清零 EXIF/GPS 并洗白浅灰斜向平铺水印），人工核验洁净的 Z1 脱敏图后，仅放行 Z1 产物到已批准的云端旗舰 VLM。
 
 ## Privacy Shield 安全边界与局限声明（PR-020）
 
@@ -153,9 +157,9 @@ uv sync --extra dev
 | :--- | :--- | :--- |
 | 一键双击开启 Studio | `Video-Scribe-Studio-win64.zip` / `launch-studio.bat` / `install-shortcut --data-root E:\VideoScribeData` | Releases 免安装 Windows 便携包（内置 FFmpeg+Pandoc）、自选非 C 盘目录、双击脚本或桌面图标 |
 | 小白零教程 Web Studio v3 | `video-scribe ui --data-root E:\VideoScribeData`（或 `docker compose up`） | 3 步极简引导：17 个云端预设与 15s 视觉诊断、多盘符 C 盘保护、先扫后认选帧与 ROI 框选省额度、审阅回修闭环 |
-| 多格式知识库导出 | `--format md -f docx -f pdf -f obsidian -f notion` | 离线高保真 PDF 直出、Obsidian 笔记包（frontmatter + 相对资产 ZIP）与 Notion 导入包 ZIP |
+| 多格式知识库导出 | `-f md,docx,pdf,obsidian,notion`（`extract` / `extract-images` / `resume` / `export` 均支持） | 离线高保真 PDF 直出、Obsidian 笔记包（frontmatter + 相对资产 ZIP）与 Notion 导入包 ZIP |
 | 内置 MCP 与一键接入 | `video-scribe mcp install --client cursor --data-root E:\VideoScribeData` | 一键安全接入 Claude Desktop / Cursor / Windsurf / OpenCode（零密钥嵌入），支持 8 工具、Resources 与进度推送 |
-| 本地 GPU VLM / 离线 Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | 支持 `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar`（MinerU & PaddleOCR-VL），本机回环免填 Key |
+| 本地 GPU VLM / 离线 Sidecar | `check-vlm -c config/local_ollama.yaml` / `-c config/local_sidecar.yaml` | 支持 `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar`（MinerU & PaddleOCR-VL），单页批处理 + JSON 容错重试，本机回环免填 Key |
 | 离线两段式（视频） | `scan demo.mp4 --job-id id` → `import-batches <dir> id` | 将关键帧扫描与外部 VLM / Agent 识别解耦 |
 | 屏摄优化与纠偏 | `--enhance auto\|on\|off`、`--dewarp auto\|on\|off`、`--dedup-burst` | 仅对派生图表与通过安全门禁的翻拍页生效 |
 | 图表导出控制 | `--diagram-mode hybrid\|crop\|mermaid`、`--no-render-mermaid`、`--mermaid-svg` | Word / PDF 内嵌原生 Mermaid PNG，Markdown 附带净化 SVG |
@@ -166,8 +170,9 @@ uv sync --extra dev
 ## 开发与测试
 
 ```bash
-# 代码风格检查
+# 代码风格与静态类型检查
 uv run ruff check src tests packaging
+uv run mypy
 
 # 单元测试、对抗测试与集成测试
 uv run pytest tests/unit tests/adversarial tests/integration
@@ -175,6 +180,7 @@ uv run pytest tests/unit tests/adversarial tests/integration
 
 ## 文档导航
 
+- **系统全景导航（新会话首读）**：[docs/architecture/00-current-system-map.md](docs/architecture/00-current-system-map.md)
 - **路线图**：[docs/roadmap.md](docs/roadmap.md)
 - **核心架构与契约**：
   - 流水线与算法规范：[docs/architecture/01-pipeline-and-algorithms.md](docs/architecture/01-pipeline-and-algorithms.md)

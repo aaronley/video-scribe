@@ -89,12 +89,12 @@ docker run --rm --network=none video-scribe:offline \
 # 1. Screen recording → Markdown + Word + PDF + Obsidian + Notion
 video-scribe extract demo.mp4 -o output/demo -f md -f docx -f pdf -f obsidian -f notion
 
-# 2. Resume after interruption, or re-export extra formats offline (zero VLM cost)
-video-scribe resume --work-dir work/<job_id>
+# 2. Resume after interruption (with optional multi-format export), or re-export offline (zero VLM cost)
+video-scribe resume --work-dir work/<job_id> -f md,docx,pdf
 video-scribe export --work-dir work/<job_id> -o output/demo_v2 -f pdf -f obsidian -f notion
 
-# 3. Ordered photo / screenshot set (burst dedup + safe dewarp + enhance)
-video-scribe extract-images photos/ -o output/photos --dedup-burst --dewarp auto --enhance auto
+# 3. Ordered photo / screenshot set (burst dedup + safe dewarp + enhance + multi-format export)
+video-scribe extract-images photos/ -o output/photos --dedup-burst --dewarp auto --enhance auto -f md,docx,pdf
 
 # 4. Mixed course folder with unified TOC and lecturer subtitle footnotes
 video-scribe batch-extract course_dir/ -o output/course --subtitles auto --dedup-burst --dewarp auto
@@ -103,12 +103,16 @@ video-scribe batch-extract course_dir/ -o output/course --subtitles auto --dedup
 video-scribe report --work-dir work/<job_id> -o output/report --serve
 video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<job_id>
 
-# 6. Privacy Shield: fail-closed sanitization, faint watermark attenuation, audit export & Z0/Z1 retention cleanup
-video-scribe extract-images photos/ -o output/photos --privacy-mode strict --watermark-attenuation auto
-video-scribe privacy prepare work/<job_id> --mode strict --watermark-attenuation auto
+# 6. Privacy Shield: local sanitization + faint watermark attenuation + approval + gateway-enforced extraction
+video-scribe scan-images photos/ --job-id <job_id> --dedup-burst --dewarp auto
+video-scribe privacy prepare work/<job_id> --policy privacy_policy.yaml --watermark-attenuation on
+video-scribe privacy approve --job-id <job_id> --role owner --classification internal_authorized --destination <dest_id> --purpose recognize_batch
+video-scribe resume <job_id> -c config/local_ollama.yaml --privacy-policy privacy_policy.yaml --watermark-attenuation on -o output/photos -f md,docx,pdf
 video-scribe privacy audit-export --job-id <job_id> --work-root work --format md --output audit_summary.md
 video-scribe privacy cleanup --work-root work --zone all --dry-run --json
 ```
+
+> **Tip (Accuracy vs. Privacy)**: Local 8B VLMs (`-c config/local_ollama.yaml`) run 100% offline at zero API cost and include automatic JSON repair/retry hardening, while flagship cloud VLMs deliver higher 1:1 layout fidelity on dense tables and code. For sensitive screen photos, run local `privacy prepare --watermark-attenuation on` first to strip EXIF/GPS and faint tiled watermarks into clean Z1 images, review them locally, and approve only Z1 artifacts for an allowlisted endpoint.
 
 ## Privacy Shield & Security Boundaries (PR-020)
 
@@ -153,9 +157,9 @@ Full flags: `video-scribe <command> --help`.
 | :--- | :--- | :--- |
 | One-Click Web Studio | `Video-Scribe-Studio-win64.zip` / `launch-studio.bat` / `install-shortcut --data-root E:\VideoScribeData` | Portable Windows ZIP (bundled FFmpeg + Pandoc), user-chosen storage drive, double-click scripts, or desktop icon |
 | Zero-Tutorial Web Studio v3 | `video-scribe ui --data-root /path` (or `docker compose up`) | 3-step visual flow: 17 cloud presets + 15s vision test, C-drive protection, scan-first frame picker & ROI crop, live review/revise |
-| Multi-Format Knowledge Export | `--format md -f docx -f pdf -f obsidian -f notion` | Offline Chromium/Edge high-fidelity PDF, Obsidian Vault ZIP (frontmatter + assets), and Notion-ready import ZIP |
+| Multi-Format Knowledge Export | `-f md,docx,pdf,obsidian,notion` (repeatable on `extract`, `extract-images`, `resume`, `export`) | Offline Chromium/Edge high-fidelity PDF, Obsidian Vault ZIP (frontmatter + assets), and Notion-ready import ZIP |
 | Built-in MCP Server & Installer | `video-scribe mcp install --client cursor --data-root /path` | One-click zero-secret setup for Claude Desktop / Cursor / Windsurf / OpenCode + 8 tools, MCP Resources & progress notifications |
-| Local GPU VLM / OCR Sidecar | `check-vlm --provider ollama\|sidecar` / `-c config/local_sidecar.yaml` | `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar` (MinerU & PaddleOCR-VL); loopback needs no API key |
+| Local GPU VLM / OCR Sidecar | `check-vlm -c config/local_ollama.yaml` / `-c config/local_sidecar.yaml` | `ollama` / `lmstudio` / `vllm` / `llama_cpp` / `sidecar` (MinerU & PaddleOCR-VL); single-page batching + JSON repair/retry; loopback needs no API key |
 | Two-stage offline (video) | `scan demo.mp4 --job-id id` → `import-batches <dir> id` | Decouples frame scanning from external VLM / agent recognition |
 | Screen-photo tuning | `--enhance auto\|on\|off`, `--dewarp auto\|on\|off`, `--dedup-burst` | Only affects derived figures and photo pages that pass safety gates |
 | Diagram export | `--diagram-mode hybrid\|crop\|mermaid`, `--no-render-mermaid`, `--mermaid-svg` | Native Mermaid PNG in Word/PDF, sanitized SVG alongside Markdown |
@@ -166,8 +170,9 @@ Full flags: `video-scribe <command> --help`.
 ## Development & Testing
 
 ```bash
-# Lint
+# Lint & type check
 uv run ruff check src tests packaging
+uv run mypy
 
 # Unit, adversarial, and integration suites
 uv run pytest tests/unit tests/adversarial tests/integration
@@ -175,6 +180,7 @@ uv run pytest tests/unit tests/adversarial tests/integration
 
 ## Documentation
 
+- **Current system map (start here)**: [docs/architecture/00-current-system-map.md](docs/architecture/00-current-system-map.md)
 - **Roadmap**: [docs/roadmap.md](docs/roadmap.md)
 - **Architecture & contracts**:
   - Pipeline and algorithms: [docs/architecture/01-pipeline-and-algorithms.md](docs/architecture/01-pipeline-and-algorithms.md)

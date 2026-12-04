@@ -1,6 +1,6 @@
 # 00 · Current System Map（Video-Scribe 当前架构全景与新会话首读导航）
 
-> **当前基线**：`v0.4.3+`（Phase 14/14.5 完成；**Phase 15 — Privacy Shield · Milestone P0 / P1 / P2 / P3 / P3.1 / P4 全阶段闭环收口**）  
+> **当前基线**：`v0.5.0`（Phase 14/14.5 完成；**Phase 15 — Privacy Shield · Milestone P0 / P1 / P2 / P3 / P3.1 / P4 全阶段闭环 + v0.5.0 实战硬化收口**）  
 > **受众**：新接入的开发者与全新 AI Agent 会话（开始任何任务前，先读本页 + `AGENTS.md`，再按需精读对应历史 Phase 契约）  
 > **审计与重构基线**：[docs/governance/03-maintainability-audit-v0.4.0.md](../governance/03-maintainability-audit-v0.4.0.md)
 
@@ -87,7 +87,7 @@
 | 25 | [25-privacy-shield-p3-field-findings-and-remediation.md](25-privacy-shield-p3-field-findings-and-remediation.md) | **Privacy Shield P3.1 真实屏摄实测与修复任务书**：记录 12MP 真实手机屏摄照片集离线测试暴露的 3 项实战问题（FF-01 标准 ICC 误报 `BLOCK`、FF-02 中文标题/正文误涂、FF-03 斜向浅灰平铺水印无损洗白与可选本地 OCR）及施工方案 | **已闭环（P3.1）** |
 | 26 | [26-privacy-shield-p3_1-contract.md](26-privacy-shield-p3_1-contract.md) | **Privacy Shield P3.1 Field Hardening & Watermark Attenuation 契约（Frozen Rev 1.1）**：多编码 ICC 二进制解析与标准色彩 `cprt` 全串锚定白名单、`visual_detector` 稀疏页安全自适应墨迹排除/水平文本行同侪剔除/平滑背景漂移过滤、纯本地 Lab 浅灰斜向平铺水印无损洗白（`watermark_cleaner.py`，`PrivacyConfig` SSOT 绑定）与可选离线 `rapidocr-onnxruntime` 适配器（`ocr_adapter.py`） | **P3.1 已正式关闭（`CLOSED / ACCEPTED`）** |
 | 27 | [27-privacy-shield-p4-contract.md](27-privacy-shield-p4-contract.md) | **Phase 15 — Privacy Shield · Milestone P4 架构契约（Frozen Rev 2.1）**：系统级只读组织锁定策略防篡改/防降级闭环、SQLite v6 与 Z0/Z1 留存清理和安全删除、授权撤销/过期闭环与无密无路径审计导出、显式企业代理信任边界、CLI/Studio 双语体验与 `--watermark-attenuation` 透出、离线打包与 PR-001..20 / T01..30 收口 | **P4 契约已冻结签收** |
-| 28 | [28-privacy-shield-p4-closure-report.md](28-privacy-shield-p4-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P4 最终关闭报告**：P4 全量门禁、4 矩阵 `mypy`（74 文件）、全量 `pytest`（1,563 passed）、45 项 AST 守卫、8 场景基准、Windows PyInstaller 6.22.3 便携包冒烟、PR-001..20 & T01..30 终审追溯矩阵、3+1 任务台账与 Hydrogen 冷上下文 `APPROVE` 签收记录 | **P4 已完成本地验收（待人工确认推送）** |
+| 28 | [28-privacy-shield-p4-closure-report.md](28-privacy-shield-p4-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P4 最终关闭报告**：P4 全量门禁、4 矩阵 `mypy`（74 文件）、全量 `pytest`（1,563 passed）、45 项 AST 守卫、8 场景基准、Windows PyInstaller 6.22.3 便携包冒烟、PR-001..20 & T01..30 终审追溯矩阵、3+1 任务台账与 Hydrogen 冷上下文 `APPROVE` 签收记录 | **已发布（`v0.5.0`）** |
 
 ---
 
