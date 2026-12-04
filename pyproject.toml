@@ -57,6 +57,14 @@ dependencies = [
 heic = [
     "pillow-heif>=0.18",
 ]
+privacy = [
+    "cryptography>=42.0",
+]
+docs = [
+    "pypdf>=5.0",
+    "pdfplumber>=0.11",
+    "python-pptx>=1.0",
+]
 dev = [
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
@@ -64,6 +72,10 @@ dev = [
     "psutil>=6.0",
     "mypy>=1.11",
     "types-PyYAML>=6.0.12",
+    "cryptography>=42.0",
+    "pypdf>=5.0",
+    "pdfplumber>=0.11",
+    "python-pptx>=1.0",
 ]
 
 [project.scripts]
@@ -128,14 +140,22 @@ files = [
 
 [[tool.mypy.overrides]]
 module = [
+    "cryptography",
+    "cryptography.*",
     "cv2",
     "cv2.*",
     "docx",
     "docx.*",
     "lxml",
     "lxml.*",
+    "pdfplumber",
+    "pdfplumber.*",
     "pillow_heif",
     "pillow_heif.*",
+    "pptx",
+    "pptx.*",
+    "pypdf",
+    "pypdf.*",
     "webview",
     "webview.*",
 ]

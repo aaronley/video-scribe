@@ -76,6 +76,21 @@ def _approval_value_map(approval_fields: Any) -> dict[str, str]:
     return values
 
 
+def encode_length_prefixed(*parts: str) -> bytes:
+    """Unambiguously frame UTF-8 fields as ``<byte_len>:<bytes>;`` for HKDF/AAD."""
+    chunks: list[bytes] = []
+    for part in parts:
+        encoded = part.encode("utf-8")
+        chunks.append(f"{len(encoded)}:".encode("ascii") + encoded + b";")
+    return b"".join(chunks)
+
+
+def _hkdf_sha256_32(ikm: bytes, *, salt: bytes, info: bytes) -> bytes:
+    """Standard RFC 5869 HKDF-SHA256 returning a 32-byte (256-bit) key."""
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    return hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
+
+
 def canonical_approval_mac_message(approval_fields: Any) -> bytes:
     """Serialize the eleven HMAC-bound approval fields deterministically."""
     values = _approval_value_map(approval_fields)
@@ -239,6 +254,47 @@ class LocalKeyProvider:
                 f"(mode={oct(mode)}); run chmod 600"
             )
 
+    # ------------------------------------------------------------------ Mapping KEK / DEK
+    def derive_mapping_key(self, job_id: str, scope: str, *, salt: bytes) -> bytes:
+        """Derive a domain-separated 256-bit AES-GCM key via RFC 5869 HKDF-SHA256."""
+        clean_job = str(job_id or "").strip()
+        clean_scope = str(scope or "").strip()
+        if not clean_job or any(ch in clean_job for ch in ("\x00", "\r", "\n")):
+            raise PrivacyKeystoreError("job_id must be a non-empty single-line identifier")
+        if not clean_scope or any(ch in clean_scope for ch in ("\x00", "\r", "\n")):
+            raise PrivacyKeystoreError("scope must be a non-empty single-line identifier")
+        if not isinstance(salt, (bytes, bytearray)) or len(salt) < 16:
+            raise PrivacyKeystoreError("salt must be at least 16 random bytes")
+        info = encode_length_prefixed("video-scribe:privacy-mapping-v1", clean_job, clean_scope)
+        return _hkdf_sha256_32(self.key_bytes, salt=bytes(salt), info=info)
+
+    def require_persistent_storage_for_path(self, target_path: Path | str) -> None:
+        """Fail closed unless a persistent key backend lives strictly outside ``target_path``."""
+        if not self.is_persistent:
+            raise PrivacyKeystoreError(
+                "persistent reversible pseudonymization requires OS keyring or an external "
+                "restricted key file (in-memory ephemeral keys cannot persist mappings)"
+            )
+        if self.source != "file" or self.key_file_path is None:
+            return
+        resolved_key = self.key_file_path.expanduser().resolve()
+        resolved_target = Path(target_path).expanduser().resolve()
+        forbidden_roots: list[Path] = [resolved_target.parent]
+        if resolved_target.parent.parent != resolved_target.parent:
+            # Also forbid the job root directory (e.g. work/<job_id>/ when target is
+            # work/<job_id>/privacy/mappings.enc).
+            forbidden_roots.append(resolved_target.parent.parent)
+        if self.work_dir is not None:
+            forbidden_roots.append(self.work_dir)
+        if self.state_db_path is not None:
+            forbidden_roots.append(self.state_db_path.parent)
+        for root in forbidden_roots:
+            if _is_within(resolved_key, root):
+                raise PrivacyKeystoreError(
+                    "privacy key file must not be co-located with mappings.enc, state.db, "
+                    "or the job work directory"
+                )
+
     # ------------------------------------------------------------------ MAC
     def compute_approval_mac(self, approval_fields: Any) -> str:
         """Return the lowercase hex HMAC-SHA256 over the canonical approval envelope."""
@@ -282,4 +338,5 @@ __all__ = [
     "KEY_FILE_ENV_VAR",
     "LocalKeyProvider",
     "canonical_approval_mac_message",
+    "encode_length_prefixed",
 ]

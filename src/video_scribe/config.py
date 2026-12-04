@@ -712,7 +712,7 @@ class PrivacySemanticPolicyConfig(BaseModel):
 
 
 class PrivacyPseudonymizationConfig(BaseModel):
-    """P3 reversible pseudonymization gates (P1 keeps this disabled)."""
+    """P3 reversible pseudonymization gates (P1–P2 keep this disabled by default)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -721,6 +721,17 @@ class PrivacyPseudonymizationConfig(BaseModel):
     encrypt_at_rest: bool = True
     allow_persistent: bool = False
     mapping_scope: Literal["job", "collection"] = "job"
+
+
+class PrivacyProjectionConfig(BaseModel):
+    """P3 structured minimal-projection priority and authorized local figure-crop limits."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    structured_first: bool = True
+    allow_authorized_figure_crops: bool = True
+    max_figure_crops_per_batch: int = Field(default=6, ge=0, le=32)
+    min_body_retention_ratio: float = Field(default=0.80, ge=0.0, le=1.0)
 
 
 class PrivacyAuditConfig(BaseModel):
@@ -764,6 +775,9 @@ class PrivacyConfig(BaseModel):
     checks: PrivacyChecksConfig = Field(default_factory=PrivacyChecksConfig)
     pseudonymization: PrivacyPseudonymizationConfig = Field(
         default_factory=PrivacyPseudonymizationConfig
+    )
+    projection: PrivacyProjectionConfig = Field(
+        default_factory=PrivacyProjectionConfig
     )
     audit: PrivacyAuditConfig = Field(default_factory=PrivacyAuditConfig)
     retention: PrivacyRetentionConfig = Field(default_factory=PrivacyRetentionConfig)
@@ -1012,12 +1026,55 @@ def _tighten_semantic_policy(
     )
 
 
-def _merge_nested_config(base: BaseModel, override: BaseModel) -> BaseModel:
-    """Merge a nested policy block, keeping boolean checks monotonic (OR)."""
+_NESTED_AND_FIELDS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("pseudonymization", "allow_persistent"),
+        ("audit", "include_raw_content"),
+        ("projection", "allow_authorized_figure_crops"),
+    }
+)
+_NESTED_MIN_FIELDS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("audit", "max_text_chars"),
+        ("retention", "z0_retention_days"),
+        ("retention", "z1_retention_days"),
+        ("projection", "max_figure_crops_per_batch"),
+    }
+)
+_NESTED_MAX_FIELDS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("projection", "min_body_retention_ratio"),
+    }
+)
+
+
+def _merge_nested_config(
+    base: BaseModel,
+    override: BaseModel,
+    *,
+    section: str = "",
+    seen: dict[tuple[str, str], bool] | None = None,
+) -> BaseModel:
+    """Merge a nested policy block monotonically using cross-layer seen tracking."""
     data = base.model_dump()
     for name in override.model_fields_set:
         value = getattr(override, name)
-        if isinstance(value, bool) and name != "allow_persistent":
+        key = (section, name)
+        already_seen = bool(seen and seen.get(key, False))
+        if seen is not None:
+            seen[key] = True
+        if not already_seen:
+            data[name] = value
+            continue
+        if key in _NESTED_AND_FIELDS:
+            data[name] = bool(data.get(name)) and bool(value)
+        elif key == ("pseudonymization", "mapping_scope"):
+            data[name] = "job" if "job" in {data.get(name), value} else "collection"
+        elif key in _NESTED_MIN_FIELDS:
+            data[name] = min(int(data.get(name, value)), int(value))
+        elif key in _NESTED_MAX_FIELDS:
+            data[name] = max(float(data.get(name, value)), float(value))
+        elif isinstance(value, bool):
             data[name] = bool(data.get(name)) or value
         elif isinstance(value, int) and name.endswith("_days"):
             data[name] = min(int(data.get(name, value)), value)
@@ -1099,6 +1156,23 @@ def tighten_with_org_policy(effective: PrivacyConfig, locked: PrivacyConfig) -> 
             else "collection"
         ),
     )
+    update["projection"] = PrivacyProjectionConfig(
+        structured_first=(
+            effective.projection.structured_first or locked.projection.structured_first
+        ),
+        allow_authorized_figure_crops=(
+            effective.projection.allow_authorized_figure_crops
+            and locked.projection.allow_authorized_figure_crops
+        ),
+        max_figure_crops_per_batch=min(
+            effective.projection.max_figure_crops_per_batch,
+            locked.projection.max_figure_crops_per_batch,
+        ),
+        min_body_retention_ratio=max(
+            effective.projection.min_body_retention_ratio,
+            locked.projection.min_body_retention_ratio,
+        ),
+    )
     update["audit"] = PrivacyAuditConfig(
         enabled=effective.audit.enabled or locked.audit.enabled,
         redact_secrets=effective.audit.redact_secrets or locked.audit.redact_secrets,
@@ -1136,6 +1210,7 @@ def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
     )
     allow_seen: dict[str, bool] = {name: False for name in allow_names}
     allow_value: dict[str, bool] = {name: True for name in allow_names}
+    nested_seen: dict[tuple[str, str], bool] = {}
 
     for layer in layers:
         fields = layer.model_fields_set
@@ -1167,11 +1242,17 @@ def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
         for name, model in (
             ("checks", PrivacyChecksConfig),
             ("pseudonymization", PrivacyPseudonymizationConfig),
+            ("projection", PrivacyProjectionConfig),
             ("audit", PrivacyAuditConfig),
             ("retention", PrivacyRetentionConfig),
         ):
             if name in fields:
-                nested = _merge_nested_config(getattr(result, name), getattr(layer, name))
+                nested = _merge_nested_config(
+                    getattr(result, name),
+                    getattr(layer, name),
+                    section=name,
+                    seen=nested_seen,
+                )
                 setattr(result, name, model.model_validate(nested.model_dump()))
         if "semantic" in fields:
             result.semantic = _tighten_semantic_policy(layer.semantic, result.semantic)

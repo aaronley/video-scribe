@@ -56,8 +56,16 @@ semantic:
 
 pseudonymization:
   enabled: false
+  mapping_local_only: true
+  encrypt_at_rest: true
   allow_persistent: false
   mapping_scope: job
+
+projection:
+  structured_first: true
+  allow_authorized_figure_crops: true
+  max_figure_crops_per_batch: 6
+  min_body_retention_ratio: 0.80
 
 audit:
   enabled: true

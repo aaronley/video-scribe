@@ -18,6 +18,7 @@ from video_scribe.export import (
     ReportArtifact,
     export_document,
     export_inspection_report,
+    export_local_restored_document,
 )
 from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
 from video_scribe.pipeline_common import (
@@ -30,7 +31,7 @@ from video_scribe.pipeline_common import (
     _opaque_source_id,
     _z1_frame_paths_from_store,
 )
-from video_scribe.privacy.models import PrivacyDecision
+from video_scribe.privacy.models import PlaceholderValidationReport, PrivacyDecision
 from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.revision import RevisionError, load_revision_history
 from video_scribe.schemas.document_ir import (
@@ -41,7 +42,11 @@ from video_scribe.schemas.document_ir import (
 )
 from video_scribe.schemas.export import ExportFormat, ExportOptions, ExportResult
 from video_scribe.schemas.pipeline import JobStatus, StageName, StitchDecision
-from video_scribe.schemas.privacy import ReasonCode, SourceClassification
+from video_scribe.schemas.privacy import (
+    AuthorizationRecord,
+    ReasonCode,
+    SourceClassification,
+)
 from video_scribe.schemas.video import KeyframeRecord
 from video_scribe.state.store import JobStore
 
@@ -511,6 +516,51 @@ def re_export(
                 )
     return export_document(
         document, target, export_options, source_assets_dir=store.assets_dir
+    )
+
+
+def export_local_restored(
+    host: PipelineHost,
+    job_id: str | None = None,
+    *,
+    work_dir: Path | None = None,
+    output_dir: Path | None = None,
+    options: ExportOptions | None = None,
+    pseudonymizer: Any = None,
+    mapping_store: Any = None,
+    authorization: AuthorizationRecord,
+    audit_sink: Any = None,
+    recrop_z0_figures: bool = True,
+    cancel_token: CancelToken | None = None,
+) -> tuple[MergedDocument, ExportResult, PlaceholderValidationReport]:
+    """Restore a sanitized job locally and export it outside the pipeline output."""
+    store = JobStore(host._resolve_work_dir(job_id, work_dir))
+    document = store.load_merged_document()
+    if document is None:
+        raise PipelineError(
+            f"No merged document found in {store.work_dir}; run extract/resume first"
+        )
+    view = document.privacy_view
+    if view is None or view.view_kind != "sanitized":
+        raise PipelineError("Local restore requires a sanitized privacy view document")
+    target = (
+        Path(output_dir)
+        if output_dir is not None
+        else store.work_dir / "output_local_full"
+    )
+    export_options = options if options is not None else host.config.export
+    return export_local_restored_document(
+        document,
+        target,
+        export_options,
+        pseudonymizer=pseudonymizer,
+        mapping_store=mapping_store,
+        authorization=authorization,
+        audit_sink=audit_sink,
+        work_dir=store.work_dir,
+        keyframes=store.load_keyframes(),
+        recrop_z0_figures=recrop_z0_figures,
+        cancel_token=cancel_token,
     )
 
 

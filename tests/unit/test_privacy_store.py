@@ -97,7 +97,7 @@ def _approval(**overrides):
 
 def test_schema_v3_creates_all_privacy_tables_and_indexes(tmp_path):
     store = _store(tmp_path)
-    assert store.schema_version() == 4
+    assert store.schema_version() == 5
     connection = sqlite3.connect(store.state_db_path)
     try:
         tables = {
@@ -131,6 +131,7 @@ def test_schema_v3_creates_all_privacy_tables_and_indexes(tmp_path):
         migration_pairs = [(int(row[0]), str(row[1])) for row in migrations]
         assert (3, "privacy_shield_tables") in migration_pairs
         assert (4, "privacy_p2_regions_and_boxes") in migration_pairs
+        assert (5, "privacy_p3_mapping_version") in migration_pairs
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 0
     finally:
         connection.close()
@@ -377,3 +378,22 @@ def test_schema_v4_manual_boxes_atomic_invalidation_and_unreadable_regions(tmp_p
     assert app_after is not None and app_after.dispatch_state == ApprovalDispatchState.REVOKED
     job_after = store.load_privacy_job("job1")
     assert job_after is not None and job_after["state"] == "LOCAL_PREPARING"
+
+
+def test_schema_v5_mapping_version_monotonic_anti_rollback(tmp_path):
+    store = _store(tmp_path)
+    assert store.get_privacy_mapping_version("missing_job") == 0
+    with pytest.raises(ValueError, match="missing"):
+        store.advance_privacy_mapping_version("missing_job", 1)
+
+    _job(store, "job_v5")
+    assert store.get_privacy_mapping_version("job_v5") == 0
+    assert store.advance_privacy_mapping_version("job_v5", 1) == 1
+    assert store.get_privacy_mapping_version("job_v5") == 1
+    assert store.advance_privacy_mapping_version("job_v5", 3) == 3
+    assert store.get_privacy_mapping_version("job_v5") == 3
+
+    for bad in (0, 1, 2, 3):
+        with pytest.raises(ValueError, match="rollback|>= 1"):
+            store.advance_privacy_mapping_version("job_v5", bad)
+    assert store.get_privacy_mapping_version("job_v5") == 3

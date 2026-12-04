@@ -347,6 +347,7 @@ def test_v0_database_migrates_to_v2_and_preserves_history(tmp_path: Path) -> Non
             (2, "batches_cache_fingerprint"),
             (3, "privacy_shield_tables"),
             (4, "privacy_p2_regions_and_boxes"),
+            (5, "privacy_p3_mapping_version"),
         ]
         columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info(batches)")

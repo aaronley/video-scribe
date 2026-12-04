@@ -23,6 +23,10 @@ _NETWORK_MODULES: tuple[str, ...] = (
     "requests",
     "aiohttp",
 )
+_FORBIDDEN_AGPL_MODULES: tuple[str, ...] = (
+    "fitz",
+    "pymupdf",
+)
 _HTTPX_METHODS: frozenset[str] = frozenset(
     {"get", "post", "put", "delete", "patch", "head", "options", "request", "stream"}
 )
@@ -59,6 +63,14 @@ def _module_matches(module: str, forbidden: str) -> bool:
 def _forbidden_module(module: str) -> str | None:
     for forbidden in _NETWORK_MODULES:
         if _module_matches(module, forbidden):
+            return forbidden
+    return None
+
+
+def _forbidden_agpl_module(module: str) -> str | None:
+    lowered = module.lower()
+    for forbidden in _FORBIDDEN_AGPL_MODULES:
+        if _module_matches(lowered, forbidden):
             return forbidden
     return None
 
@@ -147,8 +159,11 @@ def scan_source(
                 report(node, "network-module", "from http import client")
         for module in module_names:
             forbidden = _forbidden_module(module)
+            agpl = _forbidden_agpl_module(module)
             if forbidden:
                 report(node, "network-module", f"imports {forbidden}")
+            elif agpl:
+                report(node, "agpl-module", f"imports forbidden AGPL module {agpl}")
             elif _module_matches(module, "httpx") and not allow_httpx_import:
                 report(node, "network-module", "imports httpx outside the gateway")
 
@@ -211,13 +226,20 @@ def scan_source(
                         )
                     else:
                         target = target_node.value
-                        bad = _forbidden_module(target) or (
-                            "httpx" if _module_matches(target, "httpx") else None
+                        bad = (
+                            _forbidden_module(target)
+                            or _forbidden_agpl_module(target)
+                            or ("httpx" if _module_matches(target, "httpx") else None)
                         )
                         if bad:
+                            kind = (
+                                "agpl-module"
+                                if _forbidden_agpl_module(target)
+                                else "dynamic-import"
+                            )
                             report(
                                 node,
-                                "dynamic-import",
+                                kind,
                                 f"dynamically loads {bad}",
                             )
                 elif resolved in {"getattr", "builtins.getattr"}:
@@ -406,3 +428,25 @@ def test_gateway_itself_is_clean():
 
 def test_pending_files_exist_and_are_distinct():
     assert _PENDING_TRACK_1C_HTTPX_MIGRATION == frozenset()
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "import fitz",
+        "from fitz import open as pdf_open",
+        "import pymupdf",
+        "import importlib\nimportlib.import_module('fitz')",
+        "__import__('pymupdf')",
+    ],
+)
+def test_scanner_catches_agpl_pymupdf_imports(snippet: str):
+    violations = scan_source(snippet, path="src/video_scribe/privacy/adapters/pdf.py")
+    assert any(v.kind == "agpl-module" for v in violations), violations
+
+
+def test_pyproject_forbids_agpl_pymupdf():
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
+    assert "pymupdf" not in pyproject_text
+    assert '"fitz' not in pyproject_text
+    assert "'fitz" not in pyproject_text

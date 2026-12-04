@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
 from video_scribe.export.docx import export_docx
@@ -23,6 +24,11 @@ from video_scribe.export.pdf import (
     export_pdf,
     pdf_engine_available,
     render_print_html,
+)
+from video_scribe.export.privacy_export import (
+    export_local_restored_document,
+    privacy_view_banner_text,
+    validate_export_audience,
 )
 from video_scribe.export.registry import (
     ExporterContext,
@@ -71,10 +77,12 @@ def export_document(
     mermaid_renderer: MermaidRendererFn | None = None,
     include_toc: bool = False,
     isolate_format_errors: bool = False,
+    audience: Literal["local", "external_sanitized"] = "local",
     cancel_token: CancelToken | None = None,
 ) -> ExportResult:
     """Export every requested format into ``output_dir`` and write provenance."""
     raise_if_cancelled(cancel_token)
+    validate_export_audience(doc, audience=audience)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
 
@@ -177,6 +185,7 @@ __all__ = [
     "export_docx",
     "export_inspection_report",
     "export_json_ir",
+    "export_local_restored_document",
     "export_markdown",
     "export_notion",
     "export_obsidian",
@@ -186,9 +195,11 @@ __all__ = [
     "ordered_exporter_specs",
     "output_stem",
     "pdf_engine_available",
+    "privacy_view_banner_text",
     "register_exporter",
     "registered_exporters",
     "render_markdown",
     "render_print_html",
+    "validate_export_audience",
     "write_provenance",
 ]

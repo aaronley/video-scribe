@@ -190,19 +190,58 @@ def scan(
         raise typer.Exit(code=EXIT_CONFIG_ERROR) from exc
     target = Path(input_path)
     markers: list[str] = []
+    projection: dict[str, Any] | None = None
+    projection_decision: PrivacyDecision | None = None
     lowered = target.name.lower()
     for token in ("secret", "password", "credential", "token", "private"):
         if token in lowered:
             markers.append(f"filename:{token}")
     if target.is_dir() and (target / "privacy").is_dir():
         markers.append("local:privacy-artifacts")
+    if target.is_file() and target.suffix.lower() in {
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".txt",
+        ".md",
+    }:
+        try:
+            from video_scribe.privacy.adapters import inspect_and_project_document
+            from video_scribe.privacy.policy import PrivacyPolicyEngine
+            from video_scribe.schemas.privacy import SourceClassification
+        except Exception:  # pragma: no cover - adapter optional in partial installs
+            inspect_and_project_document = None  # type: ignore[assignment]
+        if inspect_and_project_document is not None:
+            try:
+                result = inspect_and_project_document(
+                    target,
+                    job_id=f"scan-{target.stem}",
+                    source_id=target.name,
+                    policy_engine=PrivacyPolicyEngine(config),
+                    source_classification=SourceClassification.UNKNOWN,
+                )
+            except Exception as exc:  # noqa: BLE001 - scan must degrade to markers
+                markers.append(f"adapter:error:{exc.__class__.__name__}")
+            else:
+                projection_decision = result.decision
+                projection = {
+                    "source_format": result.source_format,
+                    "decision": result.decision.value,
+                    "reason_codes": list(result.reason_codes),
+                    "hidden_content_types": list(result.hidden_content_types),
+                    "detector_unavailable": bool(result.detector_unavailable),
+                    "block_count": len(result.blocks),
+                    "finding_count": len(result.findings),
+                }
     if config.mode.value == "offline":
         decision = PrivacyDecision.LOCAL_ONLY
+    elif projection_decision is not None and projection_decision != PrivacyDecision.ALLOW:
+        decision = projection_decision
     elif markers:
         decision = PrivacyDecision.REVIEW
     else:
         decision = PrivacyDecision.ALLOW
-    payload = {
+    payload: dict[str, Any] = {
         "input": str(target),
         "privacy_mode": config.mode.value,
         "decision": decision.value,
@@ -210,6 +249,8 @@ def scan(
         "network_requests": 0,
         "limitation_statement": PRIVACY_LIMITATION_STATEMENT,
     }
+    if projection is not None:
+        payload["projection"] = projection
     _emit(payload, as_json=as_json)
     raise typer.Exit(code=_exit_for_decision(decision.value))
 
@@ -336,6 +377,97 @@ def report(
     except (ValueError, FileNotFoundError, PrivacyError) as exc:
         stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
         raise typer.Exit(code=exit_code_for_privacy_error(exc)) from exc
+    _emit(payload, as_json=as_json)
+
+
+@privacy_app.command("restore")
+def restore(
+    job_id: Annotated[str, typer.Option("--job-id", help="Sanitized job id")],
+    authorization: Annotated[
+        Path, typer.Option("--authorization", exists=True, help="Authorization JSON")
+    ],
+    work_root: Annotated[
+        Path, typer.Option("--work-root", help="Job work root directory")
+    ] = Path("work"),
+    output_dir: Annotated[
+        Path | None, typer.Option("--output-dir", help="Local output directory")
+    ] = None,
+    formats: Annotated[
+        list[str] | None,
+        typer.Option("--format", help="Export format (repeatable); default md"),
+    ] = None,
+    recrop_z0_figures: Annotated[
+        bool,
+        typer.Option(
+            "--recrop-z0/--no-recrop-z0",
+            help="Re-crop Z0 figures into a throwaway staging directory",
+        ),
+    ] = True,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON")] = False,
+) -> None:
+    """Restore a sanitized job locally (never writes the pipeline output/state)."""
+    from video_scribe.export.privacy_export import export_local_restored_document
+    from video_scribe.schemas.export import ExportFormat, ExportOptions
+    from video_scribe.state.store import JobStore
+
+    try:
+        record = load_privacy_authorization_file(authorization)
+        store = JobStore(Path(work_root) / job_id)
+        document = store.load_merged_document()
+        if document is None:
+            raise ValueError(f"No merged document found in {store.work_dir}")
+        view = document.privacy_view
+        if view is None or view.view_kind != "sanitized":
+            raise ValueError("Local restore requires a sanitized privacy view")
+        try:
+            selected = [ExportFormat(name) for name in (formats or ["md"])]
+        except ValueError as exc:
+            raise ValueError(f"Unknown export format: {exc}") from exc
+        target = (
+            Path(output_dir)
+            if output_dir is not None
+            else store.work_dir / "output_local_full"
+        )
+        mapping_store = None
+        mappings_path = store.work_dir / "privacy" / "mappings.enc"
+        if mappings_path.is_file():
+            from video_scribe.privacy.keystore import LocalKeyProvider
+            from video_scribe.privacy.pseudonymizer import EncryptedMappingStore
+
+            key_provider = LocalKeyProvider(
+                work_dir=store.work_dir,
+                state_db_path=store.state_db_path,
+                require_persistent=True,
+                allow_memory_fallback=False,
+            )
+            mapping_store = EncryptedMappingStore(
+                mappings_path,
+                job_id=job_id,
+                scope=view.mapping_scope or "job",
+                key_provider=key_provider,
+                state_store=store,
+            )
+        _restored, export_result, validation = export_local_restored_document(
+            document,
+            target,
+            ExportOptions(formats=selected),
+            mapping_store=mapping_store,
+            authorization=record,
+            work_dir=store.work_dir,
+            keyframes=store.load_keyframes(),
+            recrop_z0_figures=recrop_z0_figures,
+        )
+    except (ValueError, FileNotFoundError, PrivacyError) as exc:
+        stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
+        raise typer.Exit(code=exit_code_for_privacy_error(exc)) from exc
+    payload = {
+        "job_id": job_id,
+        "output_dir": export_result.output_dir,
+        "artifacts": [artifact.path for artifact in export_result.artifacts],
+        "placeholders_valid": validation.valid,
+        "unknown_placeholders": list(validation.unknown_placeholders),
+        "missing_placeholders": list(validation.missing_placeholders),
+    }
     _emit(payload, as_json=as_json)
 
 

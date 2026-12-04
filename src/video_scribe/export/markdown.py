@@ -35,7 +35,12 @@ _WINDOWS_RESERVED_STEMS = frozenset(
 
 def output_stem(document: MergedDocument) -> str:
     """Stable, filesystem-safe output stem derived from the document title."""
-    candidate = document.title.strip() or Path(document.source_video).stem or "document"
+    view = document.privacy_view
+    sanitized = view is not None and view.view_kind == "sanitized"
+    fallback = "" if sanitized else Path(document.source_video).stem
+    candidate = document.title.strip() or fallback or "document"
+    if sanitized and not document.title.strip():
+        candidate = _privacy_source_id(document)
     slug = _INVALID_STEM_RE.sub("-", candidate).strip("-._")
     slug = slug[:60].rstrip("-._").lower() or "document"
     base, separator, suffix = slug.partition(".")
@@ -560,7 +565,15 @@ def export_json_ir(doc: MergedDocument, output_dir: Path) -> ExportArtifact:
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     path = output / f"{output_stem(doc)}.ir.json"
-    path.write_text(doc.model_dump_json(indent=2), encoding="utf-8")
+    view = doc.privacy_view
+    if view is not None and view.view_kind == "sanitized":
+        payload = doc.model_dump(mode="json")
+        payload["source_video"] = _privacy_source_id(doc)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    else:
+        path.write_text(doc.model_dump_json(indent=2), encoding="utf-8")
     return ExportArtifact(
         format=ExportFormat.JSON_IR,
         path=str(path),

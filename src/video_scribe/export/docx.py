@@ -44,6 +44,7 @@ from video_scribe.export.mermaid_render import (
     MermaidRendererFn,
     materialize_mermaid_assets,
 )
+from video_scribe.export.privacy_export import privacy_view_banner_text
 from video_scribe.schemas.document_ir import (
     BlockType,
     DiagramMode,
@@ -632,6 +633,16 @@ def _strip_external_resources(text: str) -> tuple[str, int]:
     return "".join(output), blocked
 
 
+def _inject_privacy_banner(text: str, banner: str) -> str:
+    callout = f"> [!WARNING]\n> {banner}"
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            insert_at = end + len("\n---\n")
+            return text[:insert_at] + "\n" + callout + "\n\n" + text[insert_at:]
+    return callout + "\n\n" + text
+
+
 def _write_pandoc_input(
     document: MergedDocument,
     options: ExportOptions,
@@ -660,6 +671,9 @@ def _write_pandoc_input(
             warnings.append(
                 f"Privacy Shield blocked {blocked} external resource reference(s)"
             )
+    banner = privacy_view_banner_text(document)
+    if banner:
+        text = _inject_privacy_banner(text, banner)
     prepared = _prepare_pandoc_markdown(text)
     path = output / f".{output_stem(document)}.pandoc-input.md"
     path.write_text(prepared, encoding="utf-8")
@@ -682,6 +696,8 @@ def _needs_dedicated_pandoc_input(
     into Word, so rebuild cleanly from IR whenever ``include_toc`` or Mermaid
     handling requires it.
     """
+    if document.privacy_view is not None:
+        return True
     if include_toc:
         return True
     if mermaid_png_map:
@@ -1267,6 +1283,17 @@ def _build_python_docx(
     if prepended_title:
         document.add_heading(title, level=1)
 
+    banner = privacy_view_banner_text(document_ir)
+    if banner:
+        banner_paragraph = document.add_paragraph()
+        banner_run = banner_paragraph.add_run(banner)
+        banner_run.bold = True
+        banner_run.font.color.rgb = RGBColor(0xB0, 0x00, 0x20)
+    if document_ir.privacy_view is not None:
+        document.core_properties.title = title
+        document.core_properties.comments = ""
+        document.core_properties.subject = ""
+
     opening_h1_index: int | None = None
     if (
         not prepended_title
@@ -1348,6 +1375,12 @@ def _build_python_docx(
             run = paragraph.add_run(f"{footnote_index}. {block.text.strip()}")
             run.font.size = Pt(8)
 
+        if block.redaction_uncertain:
+            _add_small_note(
+                document,
+                "[redaction_uncertain] Portions of this block overlap a masked "
+                "region; verify against the local original.",
+            )
         if options.include_timestamps and block.provenance is not None:
             _add_small_note(
                 document,
@@ -1430,6 +1463,9 @@ def export_docx(
                 raw_markdown = Path(markdown_path).read_text(encoding="utf-8")
                 if effective_privacy_mode:
                     raw_markdown, _blocked = _strip_external_resources(raw_markdown)
+                banner = privacy_view_banner_text(doc)
+                if banner and banner not in raw_markdown:
+                    raw_markdown = _inject_privacy_banner(raw_markdown, banner)
                 prepared_markdown = _prepare_pandoc_markdown(raw_markdown)
                 if prepared_markdown != raw_markdown:
                     pandoc_input = output / f".{output_stem(doc)}.pandoc-input.md"

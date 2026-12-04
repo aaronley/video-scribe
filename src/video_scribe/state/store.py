@@ -38,7 +38,7 @@ from video_scribe.schemas.privacy import (
 )
 from video_scribe.schemas.video import DetectorCheckpoint, KeyframeRecord, MotionMode
 
-SCHEMA_VERSION: int = 4
+SCHEMA_VERSION: int = 5
 
 _BASELINE_DDL: tuple[str, ...] = (
     """
@@ -335,6 +335,19 @@ def _apply_privacy_p2_regions_and_boxes(connection: sqlite3.Connection) -> None:
         )
 
 
+def _apply_privacy_p3_mapping_version(connection: sqlite3.Connection) -> None:
+    """v5: pin monotonic pseudonymization mapping_version on privacy_jobs (anti-rollback)."""
+    job_cols = {
+        str(row[1])
+        for row in connection.execute("PRAGMA table_info(privacy_jobs)").fetchall()
+    }
+    if "mapping_version" not in job_cols:
+        connection.execute(
+            "ALTER TABLE privacy_jobs "
+            "ADD COLUMN mapping_version INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -355,6 +368,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version=4,
         name="privacy_p2_regions_and_boxes",
         apply=_apply_privacy_p2_regions_and_boxes,
+    ),
+    SchemaMigration(
+        version=5,
+        name="privacy_p3_mapping_version",
+        apply=_apply_privacy_p3_mapping_version,
     ),
 )
 
@@ -1073,6 +1091,45 @@ class JobStore:
         except (TypeError, ValueError):
             record["manual_boxes"] = []
         return record
+
+    def get_privacy_mapping_version(self, job_id: str) -> int:
+        """Return the pinned monotonic mapping_version for ``job_id`` (0 if unset)."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT mapping_version FROM privacy_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return 0
+        return int(row["mapping_version"] or 0)
+
+    def advance_privacy_mapping_version(self, job_id: str, version: int) -> int:
+        """Atomically advance ``privacy_jobs.mapping_version`` strictly monotonically."""
+        if isinstance(version, bool) or not isinstance(version, int):
+            raise ValueError("mapping_version must be an integer >= 1")
+        target = int(version)
+        if target < 1:
+            raise ValueError("mapping_version must be >= 1")
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT mapping_version FROM privacy_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(
+                    f"cannot advance mapping_version: privacy_jobs row missing for {job_id!r}"
+                )
+            current = int(row["mapping_version"] or 0)
+            if target <= current:
+                raise ValueError(
+                    f"mapping_version rollback rejected for {job_id!r}: "
+                    f"{target} <= current {current}"
+                )
+            connection.execute(
+                "UPDATE privacy_jobs SET mapping_version = ?, updated_at = ? WHERE job_id = ?",
+                (target, utc_now_iso(), job_id),
+            )
+        return target
 
     def save_privacy_manual_boxes(
         self,

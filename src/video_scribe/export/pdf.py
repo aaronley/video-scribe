@@ -16,6 +16,7 @@ from pathlib import Path
 
 from video_scribe.cancellation import CancelToken, run_cancellable_subprocess
 from video_scribe.export.markdown import (
+    _privacy_source_id,
     _render_list,
     format_heading_text,
     output_stem,
@@ -26,6 +27,7 @@ from video_scribe.export.mermaid_render import (
     _should_disable_browser_sandbox,
     find_headless_browser,
 )
+from video_scribe.export.privacy_export import privacy_view_banner_text
 from video_scribe.ingest.subtitles import redact_secrets
 from video_scribe.schemas.document_ir import (
     BlockType,
@@ -269,6 +271,18 @@ aside.callout p {
   font-size: 7.8pt;
   color: #6b7280;
   font-family: Consolas, monospace;
+}
+.privacy-banner {
+  margin: 0 0 14pt;
+  padding: 9pt 12pt;
+  border: 1.5pt solid #b00020;
+  border-left-width: 5pt;
+  background: #fff5f6;
+  color: #8a0019;
+  font-weight: 700;
+  font-size: 9.5pt;
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 """
 
@@ -580,7 +594,12 @@ def _render_print_html_internal(
             heading_ids[idx] = f"sec-{heading_counter}"
 
     title_text = " ".join(doc.title.split())
-    doc_title = title_text or Path(doc.source_video).stem or "Document"
+    view = doc.privacy_view
+    sanitized = view is not None and view.view_kind == "sanitized"
+    if sanitized and not title_text:
+        doc_title = _privacy_source_id(doc)
+    else:
+        doc_title = title_text or Path(doc.source_video).stem or "Document"
     prepended_title = should_prepend_title(doc)
     opening_h1_index: int | None = None
     if (
@@ -605,6 +624,12 @@ def _render_print_html_internal(
     if toc_html and (prepended_title or opening_h1_index is None):
         body_parts.append(toc_html)
         toc_inserted = True
+
+    banner = privacy_view_banner_text(doc)
+    if banner:
+        body_parts.append(
+            f'<div class="privacy-banner">{html.escape(banner, quote=True)}</div>'
+        )
 
     footnote_items: list[str] = []
     for idx, block in enumerate(doc.blocks):
@@ -672,6 +697,14 @@ def _render_print_html_internal(
 
         if part:
             body_parts.append(part)
+            if block.redaction_uncertain:
+                body_parts.append(
+                    '<aside class="callout redaction-uncertain">'
+                    '<div class="callout-title">Redaction uncertain</div>'
+                    "<p>Portions of this block overlap a masked region; occluded "
+                    "content was not fabricated. Verify against the local original.</p>"
+                    "</aside>"
+                )
             if options.include_timestamps and block.provenance is not None:
                 prov = block.provenance
                 frames = ", ".join(prov.frame_ids[:3])

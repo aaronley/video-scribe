@@ -521,19 +521,6 @@ def transcribe_video_audio(
         and privacy_config.allow_raw_audio_upload
         and (privacy_gateway is None or privacy_gateway.config.allow_raw_audio_upload)
     )
-    if privacy_on:
-        if not effective_allow_raw_audio:
-            raise PrivacyPolicyError(
-                "Privacy Shield forbids uploading raw audio by default",
-                reason_codes=(ReasonCode.RESIDUAL_SENSITIVE_CONTENT,),
-                decision=PrivacyDecision.BLOCK,
-            )
-        if privacy_gateway is None:
-            raise PrivacyPolicyError(
-                "Privacy mode requires a PrivacyGateway for ASR",
-                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
-                decision=PrivacyDecision.BLOCK,
-            )
 
     def _cache_hit(raw_cache: object) -> bool:
         if not isinstance(raw_cache, dict):
@@ -561,7 +548,18 @@ def transcribe_video_audio(
             pass
 
     if transcriber_fn is not None:
-        cues = list(transcriber_fn(video, model))
+        # P0-6: a local transcriber never performs network egress, so it must run
+        # before any cloud-upload gate and must never fall back to the cloud.
+        try:
+            cues = list(transcriber_fn(video, model))
+        except Exception as exc:
+            if privacy_on:
+                raise PrivacyPolicyError(
+                    "Local ASR failed; refusing cloud audio fallback",
+                    reason_codes=(ReasonCode.DETECTOR_UNAVAILABLE,),
+                    decision=PrivacyDecision.LOCAL_ONLY,
+                ) from exc
+            raise
         _save_asr_cache(
             cache_path,
             video_sha256_head=sha_head,
@@ -585,6 +583,20 @@ def transcribe_video_audio(
             privacy_mode=privacy_on,
         )
         return [], False
+
+    if privacy_on:
+        if not effective_allow_raw_audio:
+            raise PrivacyPolicyError(
+                "Privacy Shield forbids uploading raw audio by default",
+                reason_codes=(ReasonCode.RESIDUAL_SENSITIVE_CONTENT,),
+                decision=PrivacyDecision.BLOCK,
+            )
+        if privacy_gateway is None:
+            raise PrivacyPolicyError(
+                "Privacy mode requires a PrivacyGateway for ASR",
+                reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                decision=PrivacyDecision.BLOCK,
+            )
 
     cleaned_url = base_url.strip().rstrip("/")
     cleaned_key = api_key.strip()

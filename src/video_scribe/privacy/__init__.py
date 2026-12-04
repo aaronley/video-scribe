@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from video_scribe.privacy.adapters import inspect_and_project_document
 from video_scribe.privacy.audit import (
     AUDIT_EVENT_TYPES,
     PrivacyAuditLogger,
     build_job_audit_summary,
     redact_secrets_from_mapping,
     redact_secrets_from_text,
+)
+from video_scribe.privacy.batch_privacy import (
+    is_child_privacy_reuse_valid,
+    merge_collection_privacy_views,
+    opaque_collection_id,
+    resolve_child_authorization,
+    sanitize_collection_warnings,
 )
 from video_scribe.privacy.engine import (
     FramePrepareInput,
@@ -31,16 +39,20 @@ from video_scribe.privacy.keystore import (
     KEY_FILE_ENV_VAR,
     LocalKeyProvider,
     canonical_approval_mac_message,
+    encode_length_prefixed,
 )
 from video_scribe.privacy.models import (
     AuditSinkProtocol,
+    AuthorizedFigureCrop,
     CandidateValidatorProtocol,
+    DocumentAdapterResult,
     DynamicFrameCheckResult,
     EnginePrepareOutcome,
     FigureCropInspectionResult,
     ImmutableOutboundPayload,
     ManualRedactionBox,
     OverlapAssessment,
+    PlaceholderValidationReport,
     PolicyEvaluation,
     PolicyEvaluatorProtocol,
     PreparedFrameArtifact,
@@ -51,6 +63,8 @@ from video_scribe.privacy.models import (
     PrivacyPolicyError,
     PrivacyValidationError,
     SanitizationPlan,
+    StructuredProjectionResult,
+    SubtitleSanitizationResult,
     TextRedactionOp,
     VisualDetectionConfig,
     VisualInspectionReport,
@@ -58,6 +72,16 @@ from video_scribe.privacy.models import (
     compute_outbound_request_sha256,
 )
 from video_scribe.privacy.policy import PrivacyPolicyEngine
+from video_scribe.privacy.projection import (
+    build_structured_outbound_payload,
+    build_structured_projection,
+)
+from video_scribe.privacy.pseudonymizer import (
+    EncryptedMappingStore,
+    Pseudonymizer,
+    restore_locally,
+    validate_cloud_placeholders,
+)
 from video_scribe.privacy.semantic_engines import (
     CompositeSemanticDetector,
     CustomPrivacyDictionary,
@@ -66,6 +90,7 @@ from video_scribe.privacy.semantic_engines import (
     SemanticDetectionContext,
     normalize_text_for_detection,
 )
+from video_scribe.privacy.subtitle_privacy import sanitize_subtitle_cues
 from video_scribe.privacy.validator import (
     VALIDATOR_VERSION,
     PrivacyValidator,
@@ -80,15 +105,20 @@ from video_scribe.privacy.visual_detector import (
     verify_dynamic_frame_identities,
 )
 
+escape_literal_placeholders = Pseudonymizer.escape_literal_placeholders
+
 __all__ = [
     "APPROVAL_MAC_FIELDS",
     "AUDIT_EVENT_TYPES",
     "AuditSinkProtocol",
+    "AuthorizedFigureCrop",
     "CandidateValidatorProtocol",
     "CompositeSemanticDetector",
     "CustomPrivacyDictionary",
     "DNSResolver",
+    "DocumentAdapterResult",
     "DynamicFrameCheckResult",
+    "EncryptedMappingStore",
     "EnginePrepareOutcome",
     "FigureCropInspectionResult",
     "FramePrepareInput",
@@ -99,6 +129,7 @@ __all__ = [
     "NormalizedTextView",
     "OcrDeepTextFusionEngine",
     "OverlapAssessment",
+    "PlaceholderValidationReport",
     "PolicyEvaluation",
     "PolicyEvaluatorProtocol",
     "PreparedFrameArtifact",
@@ -117,6 +148,8 @@ __all__ = [
     "PrivacyValidator",
     "SanitizationPlan",
     "SemanticDetectionContext",
+    "StructuredProjectionResult",
+    "SubtitleSanitizationResult",
     "TextRedactionOp",
     "VALIDATOR_VERSION",
     "VisualDetectionConfig",
@@ -124,6 +157,8 @@ __all__ = [
     "assess_content_overlap",
     "build_job_audit_summary",
     "build_mock_json_response",
+    "build_structured_outbound_payload",
+    "build_structured_projection",
     "canonical_approval_mac_message",
     "compute_manual_boxes_sha256",
     "compute_outbound_request_sha256",
@@ -134,12 +169,23 @@ __all__ = [
     "default_dns_resolver",
     "detect_logo_candidates",
     "detect_repeated_visual_marks",
+    "encode_length_prefixed",
+    "escape_literal_placeholders",
+    "inspect_and_project_document",
     "inspect_cropped_figure_z1",
     "inspect_frame_visual",
+    "is_child_privacy_reuse_valid",
     "load_verified_z1_artifacts",
+    "merge_collection_privacy_views",
     "normalize_text_for_detection",
+    "opaque_collection_id",
     "redact_secrets_from_mapping",
     "redact_secrets_from_text",
     "require_allow",
+    "resolve_child_authorization",
+    "restore_locally",
+    "sanitize_collection_warnings",
+    "sanitize_subtitle_cues",
+    "validate_cloud_placeholders",
     "verify_dynamic_frame_identities",
 ]

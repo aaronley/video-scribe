@@ -858,12 +858,18 @@ def test_mcp_resources_guard_private_job(tmp_path):
     uris = {item["uri"] for item in listing["result"]["resources"]}
     assert "videoscribe://jobs" in uris
     assert f"videoscribe://jobs/{job_id}/document" in uris
-    assert f"videoscribe://jobs/{job_id}/provenance" in uris
+    # P3 hardening: private jobs no longer advertise provenance in resources/list
+    # (and direct reads continue to fail closed with PROTECTED_MARK below).
+    assert f"videoscribe://jobs/{job_id}/provenance" not in uris
     assert f"videoscribe://jobs/{job_id}/manifest" in uris
 
     document = _read(server, f"videoscribe://jobs/{job_id}/document")
     assert "result" in document, document
-    assert "sanitized body" in document["result"]["contents"][0]["text"]
+    # P3 (P0-7): MCP renders sanitized MergedDocument from state.db rather than
+    # trusting output_root/*.md on disk.
+    doc_text = document["result"]["contents"][0]["text"]
+    assert "privacy_view: sanitized" in doc_text
+    assert "hello" in doc_text
     assert LOCAL_PATH_MARK not in json.dumps(document)
 
     manifest = _read(server, f"videoscribe://jobs/{job_id}/manifest")
@@ -1216,10 +1222,9 @@ def test_batch_extract_fresh_video_asr_does_not_hit_unbound_store(tmp_path, monk
         )
 
     monkeypatch.setattr(VideoScribePipeline, "extract", _fake_extract)
-    seen_asr: list[Path] = []
-    # Newly extracted non-resumed video with subtitles + transcriber_fn: must NOT raise
-    # UnboundLocalError on `store`, and must enforce privacy_gateway (allow_raw_audio_upload=False
-    # raises PrivacyPolicyError instead of UnboundLocalError!).
+    # Newly extracted non-resumed video with cloud ASR (no local transcriber_fn):
+    # must NOT raise UnboundLocalError on `store`, and must enforce privacy_gateway
+    # (allow_raw_audio_upload=False raises PrivacyPolicyError instead of UnboundLocalError!).
     with pytest.raises(PrivacyError):
         run_batch_collection(
             parent,
@@ -1227,10 +1232,8 @@ def test_batch_extract_fresh_video_asr_does_not_hit_unbound_store(tmp_path, monk
             output_dir=tmp_path / "out",
             subtitles="auto",
             asr_model="whisper-1",
-            transcriber_fn=lambda p, *_a, **_kw: (seen_asr.append(p) or []),
             continue_on_error=False,
         )
-    assert seen_asr == []
 
 
 def test_condition6_persisted_privacy_job_cannot_silently_downgrade(tmp_path):

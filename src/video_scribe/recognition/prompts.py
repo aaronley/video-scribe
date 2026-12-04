@@ -154,6 +154,63 @@ def _preview_text(block: DocumentBlock, limit: int = 320) -> str:
     return collapsed
 
 
+STRUCTURED_PROJECTION_PROMPT = """\
+You are Video-Scribe's structured document recognition engine. You receive a JSON
+projection of document blocks (text, tables, code, equations, diagrams) that was
+prepared locally, plus optional cropped figure images. Reconstruct the document in
+reading order and return strict JSON.
+
+OUTPUT CONTRACT
+Return EXACTLY one JSON object and nothing else. No markdown fences, no commentary.
+{"title": "..."|null, "blocks": [ ... ]}
+
+Each block is one of:
+- {"type":"heading","text":"...","heading_level":1,"numbering":"2.1"|null}
+- {"type":"paragraph","text":"..."}
+- {"type":"list","text":"- item one\\n- item two"}
+- {"type":"table","headers":["A","B"],"rows":[["1","2"]],
+   "truncated_top":false,"truncated_bottom":false}
+- {"type":"code","language":"python","text":"raw source without fences"}
+- {"type":"equation","latex":"raw LaTeX without $ delimiters","display":true}
+- {"type":"figure","figure_type":"flowchart|chart|diagram|screenshot",
+   "description":"...","bbox":[x1,y1,x2,y2],"frame_index":0,
+   "mermaid_code":"optional Mermaid source"|null}
+- {"type":"callout","text":"..."}
+- {"type":"footnote","text":"..."}
+
+TOKEN RULES
+1. Every bracketed identifier such as [TAG_NNN] is a stable anonymized entity token.
+   Keep each token EXACTLY as supplied: same letters, same digits, same case, same
+   brackets. Never split, translate, renumber, merge, or invent tokens.
+2. Every escape token of the form [[VS_ESC:...]] is literal punctuation that must be
+   copied EXACTLY and must never be treated as an entity.
+3. Keep table header/row boundaries, code indentation and language keywords, and
+   LaTeX commands, $$ and $ delimiters byte-for-byte where they appear in the input.
+4. Do not add personal names, contact details, account numbers, host names, local
+   file locations, or any value that is not present in the supplied projection.
+5. If a region is marked redaction_uncertain or a figure was omitted, transcribe only
+   what is visible and add "redaction_uncertain": true to affected blocks.
+6. Never repeat content that is already present in the projection; emit each logical
+   block once.
+
+JSON must be valid: use double quotes, escape newlines inside strings as \\n, and never
+add fields outside this schema."""
+
+
+def build_structured_projection_prompt(
+    *,
+    block_count: int = 0,
+    figure_count: int = 0,
+) -> str:
+    """Build the neutral instruction text for a structured projection request."""
+    return (
+        STRUCTURED_PROJECTION_PROMPT
+        + f"\n\nREQUEST SUMMARY\nProjected blocks: {int(block_count)}. "
+        + f"Attached figure crops: {int(figure_count)}.\n"
+        + "Return the reconstructed document JSON object now."
+    )
+
+
 def build_anchor_context(prev_result: BatchRecognitionResult) -> BatchAnchorContext:
     """Summarize the tail of ``prev_result`` into a read-only anchor for the next batch."""
     heading_stack: list[tuple[int, str]] = []

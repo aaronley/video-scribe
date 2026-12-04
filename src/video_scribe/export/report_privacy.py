@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING, Any
 
+from video_scribe.export.markdown import _privacy_source_id
 from video_scribe.schemas.document_ir import DocumentBlock
+
+if TYPE_CHECKING:
+    from video_scribe.schemas.document_ir import MergedDocument
+    from video_scribe.schemas.pipeline import JobManifest
 from video_scribe.schemas.pipeline import StitchDecisionKind
 
 #: Risk tags in the order the blueprint renders them (privacy tag last).
@@ -43,3 +49,28 @@ def order_risk_tags(tags: Iterable[str], order: Sequence[str]) -> list[str]:
     ordered = [tag for tag in order if tag in seen]
     ordered.extend(sorted(seen.difference(order)))
     return ordered
+
+
+def build_report_privacy_meta(
+    document: MergedDocument,
+    manifest: JobManifest | None = None,
+) -> dict[str, Any]:
+    """Return report ``job`` metadata fields for the document privacy view.
+
+    Sanitized views never expose the raw source video path in the report.
+    """
+
+    del manifest  # reserved for future manifest-derived privacy facts
+    view = document.privacy_view
+    source_video = document.source_video
+    privacy_view: dict[str, Any] | None = None
+    if view is not None:
+        if view.view_kind == "sanitized":
+            source_video = _privacy_source_id(document)
+        privacy_view = {
+            "view_kind": view.view_kind,
+            "restored": bool(view.restored),
+            "shareable_external": bool(view.shareable_external),
+            "local_restricted": True,
+        }
+    return {"source_video": source_video, "privacy_view": privacy_view}

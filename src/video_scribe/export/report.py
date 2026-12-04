@@ -30,6 +30,7 @@ from video_scribe.export.report_privacy import (
     RISK_KINDS,
     RISK_TAG_ORDER,
     SEAM_RISK_TAGS,
+    build_report_privacy_meta,
     order_risk_tags,
     redaction_risk_tags,
 )
@@ -458,7 +459,7 @@ def _job_metadata(
         "fps": round(fps, 3),
         "detected_mode": mode.value,
         "roi": roi,
-    }
+    } | build_report_privacy_meta(doc, manifest)
 
 
 def build_report_payload(

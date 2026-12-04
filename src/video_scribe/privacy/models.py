@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from video_scribe.schemas.document_ir import NormBBox
+from video_scribe.schemas.document_ir import DocumentBlock, NormBBox
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     CoordinateTransformStep,
@@ -274,9 +274,11 @@ class PrivacyContext:
     destination_id: str = ""
     mapping_scope: str = "job"
     artifact_hashes: tuple[str, ...] = ()
+    pseudonymization_enabled: bool = False
+    mapping_epoch: str = ""
 
     def to_fingerprint_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "enabled": bool(self.enabled),
             "mode": self.mode.value,
             "policy_fingerprint": self.policy_fingerprint,
@@ -285,6 +287,75 @@ class PrivacyContext:
             "mapping_scope": self.mapping_scope,
             "artifact_hashes": list(self.artifact_hashes),
         }
+        if self.pseudonymization_enabled or self.mapping_epoch:
+            payload["pseudonymization_enabled"] = bool(self.pseudonymization_enabled)
+            payload["mapping_epoch"] = self.mapping_epoch
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class PlaceholderValidationReport:
+    """Cloud response placeholder integrity & anomaly check result (P3 / T17)."""
+
+    valid: bool
+    unknown_placeholders: tuple[str, ...] = ()
+    malformed_placeholders: tuple[str, ...] = ()
+    malformed_escapes: tuple[str, ...] = ()
+    missing_placeholders: tuple[str, ...] = ()
+    ambiguous_block_ids: tuple[str, ...] = ()
+    title_anomalies: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizedFigureCrop:
+    """Z1-bound minimal figure crop approved to supplement structured text projection."""
+
+    frame_id: str
+    bbox_norm: NormBBox
+    z1_artifact: PreparedFrameArtifact
+    crop_bytes: bytes
+    crop_sha256: str
+    content_type: str
+    redaction_uncertain: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class StructuredProjectionResult:
+    """Structured text/table/code/equation minimal projection + optional Z1 figure crops."""
+
+    decision: PrivacyDecision
+    reason_codes: tuple[ReasonCode, ...]
+    policy_fingerprint: str
+    projected_blocks: tuple[DocumentBlock, ...] = ()
+    authorized_crops: tuple[AuthorizedFigureCrop, ...] = ()
+    findings: tuple[PrivacyFinding, ...] = ()
+    body_retention_ratio: float = 1.0
+    mapping_epoch: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SubtitleSanitizationResult:
+    """Local subtitle/ASR semantic sanitization outcome (P3 / T09)."""
+
+    decision: PrivacyDecision
+    reason_codes: tuple[ReasonCode, ...]
+    cues: tuple[Any, ...] = ()
+    findings: tuple[PrivacyFinding, ...] = ()
+    redacted_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentAdapterResult:
+    """Read-only MIT/BSD native document security inspection & whitelist projection."""
+
+    source_format: str
+    blocks: tuple[DocumentBlock, ...] = ()
+    findings: tuple[PrivacyFinding, ...] = ()
+    decision: PrivacyDecision = PrivacyDecision.LOCAL_ONLY
+    reason_codes: tuple[ReasonCode, ...] = ()
+    metadata_summary: dict[str, str] = field(default_factory=dict)
+    hidden_content_types: tuple[str, ...] = ()
+    detector_unavailable: bool = False
 
 
 @dataclass(frozen=True, slots=True)

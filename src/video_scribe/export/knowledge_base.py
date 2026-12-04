@@ -13,7 +13,9 @@ from urllib.parse import quote
 
 from video_scribe import __version__
 from video_scribe.export.markdown import (
+    _REDACTION_UNCERTAIN_WARNING,
     _build_markdown_toc,
+    _privacy_source_id,
     _render_code,
     _render_equation,
     _render_list,
@@ -205,22 +207,50 @@ def _render_bundle_markdown(
     warnings: list[str] = []
 
     sections: list[str] = []
+    view = doc.privacy_view
+    sanitized = view is not None and view.view_kind == "sanitized"
     if obsidian_style:
-        note_title = " ".join(doc.title.split()) or Path(doc.source_video).stem or "Untitled"
-        source_label = doc.source_video.strip() or Path(doc.source_video).name or "unknown"
+        title_fallback = "" if sanitized else Path(doc.source_video).stem
+        note_title = " ".join(doc.title.split()) or title_fallback or "Untitled"
+        if sanitized and not note_title.strip():
+            note_title = _privacy_source_id(doc)
+        if sanitized:
+            source_label = _privacy_source_id(doc)
+        else:
+            source_label = doc.source_video.strip() or Path(doc.source_video).name or "unknown"
         created_date = datetime.now(UTC).date().isoformat()
-        frontmatter = "\n".join(
-            [
-                "---",
-                f"title: {_yaml_scalar(note_title)}",
-                f"created: {_yaml_scalar(created_date)}",
-                f"source: {_yaml_scalar(source_label)}",
-                "tags: [video-scribe]",
-                f"video_scribe_version: {_yaml_scalar(__version__)}",
-                "---",
-            ]
+        frontmatter_lines = [
+            "---",
+            f"title: {_yaml_scalar(note_title)}",
+            f"created: {_yaml_scalar(created_date)}",
+            f"source: {_yaml_scalar(source_label)}",
+            "tags: [video-scribe]",
+            f"video_scribe_version: {_yaml_scalar(__version__)}",
+        ]
+        if view is not None:
+            frontmatter_lines.extend(
+                [
+                    f"privacy_view: {_yaml_scalar(view.view_kind)}",
+                    f"policy_fingerprint: {_yaml_scalar(view.policy_fingerprint)}",
+                    f"shareable_external: {'true' if view.shareable_external else 'false'}",
+                    f"restored: {'true' if view.restored else 'false'}",
+                ]
+            )
+        frontmatter_lines.append("---")
+        sections.append("\n".join(frontmatter_lines))
+
+    if not obsidian_style and view is not None:
+        sections.append(
+            "\n".join(
+                [
+                    "> [!note] Privacy Shield metadata",
+                    f"> privacy_view: {view.view_kind}",
+                    f"> shareable_external: {'true' if view.shareable_external else 'false'}",
+                    f"> restored: {'true' if view.restored else 'false'}",
+                    f"> policy_fingerprint: {view.policy_fingerprint}",
+                ]
+            )
         )
-        sections.append(frontmatter)
 
     title = " ".join(doc.title.split())
     prepended_title = should_prepend_title(doc)
@@ -309,6 +339,8 @@ def _render_bundle_markdown(
 
         if not rendered:
             continue
+        if block.redaction_uncertain:
+            rendered = f"{rendered}\n\n{_REDACTION_UNCERTAIN_WARNING}"
         if options.include_timestamps:
             note = _timestamp_note(block)
             if note:

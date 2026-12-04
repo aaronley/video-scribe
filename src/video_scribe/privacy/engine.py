@@ -19,6 +19,7 @@ from video_scribe.privacy.metadata import _maybe_register_heif, inspect_image_me
 from video_scribe.privacy.models import (
     AuditSinkProtocol,
     CandidateValidatorProtocol,
+    DocumentAdapterResult,
     EnginePrepareOutcome,
     ImmutableOutboundPayload,
     ManualRedactionBox,
@@ -71,6 +72,7 @@ from video_scribe.schemas.privacy import (
 __all__ = [
     "FramePrepareInput",
     "PrivacyEngine",
+    "inspect_and_project_document",
 ]
 
 _DETECTOR_VERSION = "1.0.0"
@@ -340,6 +342,33 @@ def _lazy_default_validator(policy_engine: PolicyEvaluatorProtocol) -> Candidate
     return _DefaultStrictCandidateValidator(policy_engine.policy_fingerprint)
 
 
+def inspect_and_project_document(
+    path: Path,
+    *,
+    job_id: str,
+    source_id: str,
+    policy_engine: PolicyEvaluatorProtocol,
+    source_classification: SourceClassification = SourceClassification.UNKNOWN,
+    authorization: AuthorizationRecord | None = None,
+    cancel_token: CancelToken | None = None,
+) -> DocumentAdapterResult:
+    """Delegate to the MIT/BSD native document adapters without eager imports."""
+    from video_scribe.privacy.adapters import inspect_and_project_document as adapter
+
+    return adapter(
+        path,
+        job_id=job_id,
+        source_id=source_id,
+        policy_engine=policy_engine,
+        source_classification=source_classification,
+        authorization=authorization,
+        cancel_token=cancel_token,
+    )
+
+
+_inspect_document_adapter = inspect_and_project_document
+
+
 class PrivacyEngine:
     """Local-first privacy inspection, Z1 frame sanitization, and validation orchestrator."""
 
@@ -418,6 +447,27 @@ class PrivacyEngine:
             detector = CompositeSemanticDetector()
             self._composite_semantic_detector = detector
         return detector
+
+    def inspect_and_project_document(
+        self,
+        path: Path,
+        *,
+        job_id: str,
+        source_id: str,
+        source_classification: SourceClassification = SourceClassification.UNKNOWN,
+        authorization: AuthorizationRecord | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> DocumentAdapterResult:
+        """Inspect a native document and return its policy-evaluated text projection."""
+        return _inspect_document_adapter(
+            path,
+            job_id=job_id,
+            source_id=source_id,
+            policy_engine=self.policy_engine,
+            source_classification=source_classification,
+            authorization=authorization,
+            cancel_token=cancel_token,
+        )
 
     def _visual_config(self) -> VisualDetectionConfig:
         config = self._policy_config()

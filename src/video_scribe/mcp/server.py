@@ -32,7 +32,12 @@ from video_scribe.pipeline import PipelineError, VideoScribePipeline, _plain_job
 from video_scribe.privacy import PrivacyGateway, PrivacyPolicyEngine
 from video_scribe.recognition.openai_vlm import check_vlm_endpoint
 from video_scribe.schemas.export import ExportFormat
-from video_scribe.schemas.privacy import AuthorizationRecord, RequestPurpose
+from video_scribe.schemas.privacy import (
+    AuthorizationRecord,
+    PrivacyDecision,
+    ReasonCode,
+    RequestPurpose,
+)
 from video_scribe.schemas.video import MotionMode
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
@@ -127,6 +132,43 @@ class MCPPrivacyFilter:
             return False
         if (job_dir / "privacy").is_dir():
             return True
+        items_dir = job_dir / "items"
+        if items_dir.is_dir():
+            child_ids: set[str] = set()
+            manifest_path = job_dir / "batch_manifest.json"
+            if manifest_path.is_file():
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    manifest = None
+                if isinstance(manifest, dict):
+                    for item in manifest.get("items") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        child_id = item.get("child_job_id") or item.get("job_id")
+                        if isinstance(child_id, str) and child_id:
+                            child_ids.add(child_id)
+            try:
+                child_ids.update(
+                    child.name for child in items_dir.iterdir() if child.is_dir()
+                )
+            except OSError:
+                pass
+            for child_id in child_ids:
+                child_dir = (items_dir / child_id).resolve()
+                if not child_dir.is_relative_to(job_dir):
+                    continue
+                if (child_dir / "privacy").is_dir():
+                    return True
+                if not (child_dir / "state.db").is_file():
+                    continue
+                try:
+                    from video_scribe.state.store import JobStore
+
+                    if JobStore(child_dir).load_privacy_job(child_id) is not None:
+                        return True
+                except Exception:
+                    continue
         if not (job_dir / "state.db").is_file():
             return False
         try:
@@ -255,17 +297,21 @@ class MCPPrivacyFilter:
         if record is None:
             return "AUTHORIZATION_MISSING: no privacy job record"
         state = str(record.get("state") or "")
-        if state in {
-            "BLOCKED",
-            "REVIEW_REQUIRED",
-            "LOCAL_ONLY",
-            "FAILED",
-            "CANCELLED",
+        if state not in {
+            "COMPLETE",
+            "RESPONSE_COMMITTED",
+            "APPROVED",
+            "CANDIDATE_READY",
         }:
             return f"AUTHORIZATION_MISSING: privacy job state {state}"
         engine = PrivacyPolicyEngine(self.effective_privacy())
         if str(record.get("policy_fingerprint") or "") != engine.policy_fingerprint:
             return "STALE_POLICY: privacy policy fingerprint mismatch"
+        view = self._load_private_document_view(job_id)
+        if view is not None and str(getattr(view, "origin_kind", "")) == (
+            "untrusted_external_import"
+        ):
+            return "UNTRUSTED_EXTERNAL_IMPORT: imported documents are not readable"
         if not self._authorization_allows_resource_read(job_dir, job_id):
             return "AUTHORIZATION_MISSING: no active MCP resource authorization"
         return None
@@ -309,6 +355,8 @@ class MCPPrivacyFilter:
         view = self._load_private_document_view(job_id)
         if view is None or getattr(view, "view_kind", "") != "sanitized":
             raise MCPToolError("AUTHORIZATION_MISSING: no sanitized privacy view")
+        if bool(getattr(view, "restored", False)):
+            raise MCPToolError("AUTHORIZATION_MISSING: restored views are local-only")
         if not bool(getattr(view, "shareable_external", False)):
             raise MCPToolError("AUTHORIZATION_MISSING: view is not shareable externally")
         if kind == "manifest":
@@ -1354,7 +1402,10 @@ class VideoScribeMCPServer:
                 "merged_document.json"
             )
 
-        pipeline = self._instantiate_pipeline(self._config)
+        hydrated = self._hydrate_job_privacy(
+            resolved_work_dir, job_id or resolved_work_dir.name, self._config
+        )
+        pipeline = self._instantiate_pipeline(hydrated)
         artifact = pipeline.generate_report(
             job_id,
             work_dir=resolved_work_dir,
@@ -1736,6 +1787,21 @@ class VideoScribeMCPServer:
             except MCPToolError:
                 continue
 
+            private = self._privacy_filter.job_is_private(job_id)
+            if private:
+                if self._privacy_filter.effective_privacy().mode.value == "offline":
+                    continue
+                if self._privacy_filter._resource_gate_error(job_id) is not None:
+                    continue
+                view = self._privacy_filter._load_private_document_view(job_id)
+                if (
+                    view is None
+                    or getattr(view, "view_kind", "") != "sanitized"
+                    or bool(getattr(view, "restored", False))
+                    or not bool(getattr(view, "shareable_external", False))
+                ):
+                    continue
+
             if self._find_job_document_file(job_out_dir) is not None:
                 resources.append(
                     {
@@ -1745,7 +1811,7 @@ class VideoScribeMCPServer:
                         "mimeType": "text/markdown",
                     }
                 )
-            if self._find_job_provenance_file(job_out_dir) is not None:
+            if not private and self._find_job_provenance_file(job_out_dir) is not None:
                 resources.append(
                     {
                         "uri": f"videoscribe://jobs/{job_id}/provenance",
@@ -1787,6 +1853,95 @@ class VideoScribeMCPServer:
             raise MCPToolError(f"Invalid job_id in resource URI: {uri!r}")
         return (kind, validated_job_id)
 
+    def _read_private_document_resource(
+        self, uri: Any, job_id: str
+    ) -> dict[str, Any]:
+        """Re-render a sanitized document from IR, never from on-disk Markdown."""
+        from video_scribe.export.markdown import render_markdown
+        from video_scribe.privacy.validator import PrivacyValidator
+        from video_scribe.state.store import JobStore
+
+        self._privacy_filter.filter_resource("document", job_id, "")
+        job_work_dir = self._confined_job_dir(self._work_root, job_id)
+        store = JobStore(job_work_dir)
+        document = store.load_merged_document()
+        if document is None:
+            raise MCPToolError("AUTHORIZATION_MISSING: no sanitized document IR")
+        view = document.privacy_view
+        if view is None or view.view_kind != "sanitized":
+            raise MCPToolError("AUTHORIZATION_MISSING: no sanitized privacy view")
+        if bool(view.restored):
+            raise MCPToolError("AUTHORIZATION_MISSING: restored documents are local-only")
+        if not bool(view.shareable_external):
+            raise MCPToolError("AUTHORIZATION_MISSING: view is not shareable externally")
+        if str(view.origin_kind) == "untrusted_external_import":
+            raise MCPToolError(
+                "UNTRUSTED_EXTERNAL_IMPORT: imported documents are not readable"
+            )
+
+        rendered, _warnings = render_markdown(
+            document,
+            self._config.export,
+            asset_names={},
+            mermaid_image_map=None,
+            replace_crop_with_mermaid_image=True,
+            omit_mermaid_source_when_crop_present=False,
+            mermaid_crop_fallback=True,
+            include_toc=False,
+        )
+        engine = PrivacyPolicyEngine(self._privacy_filter.effective_privacy())
+        validator = PrivacyValidator(engine)
+        rank = {
+            PrivacyDecision.ALLOW: 0,
+            PrivacyDecision.REVIEW: 1,
+            PrivacyDecision.LOCAL_ONLY: 2,
+            PrivacyDecision.BLOCK: 3,
+        }
+        worst = PrivacyDecision.ALLOW
+        reasons: list[ReasonCode] = []
+
+        def _require(candidate: PrivacyDecision, *codes: ReasonCode) -> None:
+            nonlocal worst
+            if rank.get(candidate, 3) > rank[worst]:
+                worst = candidate
+            for code in codes:
+                if code not in reasons:
+                    reasons.append(code)
+
+        validator._scan_text(  # noqa: SLF001 - independent pre-dispatch scan
+            rendered, validator._canaries(()), _require  # noqa: SLF001
+        )
+
+        def _audit(event_type: str, decision: PrivacyDecision) -> None:
+            try:
+                if store.load_privacy_job(job_id) is None:
+                    return
+                store.append_privacy_audit_event(
+                    job_id=job_id,
+                    event_type=event_type,
+                    policy_fingerprint=engine.policy_fingerprint,
+                    decision=decision.value,
+                    purpose=RequestPurpose.MCP_RESOURCE_READ.value,
+                    reason_codes=tuple(reasons),
+                )
+            except Exception:
+                return
+
+        if worst is not PrivacyDecision.ALLOW:
+            _audit("DENY", worst)
+            codes = ",".join(code.value for code in reasons)
+            raise MCPToolError(f"Privacy validation rejected resource ({codes})")
+        _audit("DISPATCH", PrivacyDecision.ALLOW)
+        return {
+            "contents": [
+                {
+                    "uri": str(uri),
+                    "mimeType": "text/markdown",
+                    "text": self._privacy_filter.redact_text(rendered),
+                }
+            ]
+        }
+
     def _read_resource(self, uri: Any) -> dict[str, Any]:
         kind, job_id = self._parse_resource_uri(uri)
         if kind == "jobs":
@@ -1804,6 +1959,8 @@ class VideoScribeMCPServer:
             }
 
         assert job_id is not None
+        if kind == "document" and self._privacy_filter.job_is_private(job_id):
+            return self._read_private_document_resource(uri, job_id)
         if kind == "document":
             job_out_dir = self._confined_job_dir(self._output_root, job_id)
             target = self._find_job_document_file(job_out_dir)

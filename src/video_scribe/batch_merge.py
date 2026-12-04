@@ -22,15 +22,21 @@ from pydantic import ValidationError
 from video_scribe.ingest.images import ALL_IMAGE_EXTENSIONS, _natural_key
 from video_scribe.ingest.probe import compute_partial_sha256
 from video_scribe.ingest.subtitles import discover_sidecar_subtitles
+from video_scribe.privacy.batch_privacy import (
+    merge_collection_privacy_views,
+    opaque_collection_id,
+    sanitize_collection_provenance_and_warnings,
+)
 from video_scribe.schemas.document_ir import (
     BlockType,
     DocumentBlock,
     MergedDocument,
-    PrivacyViewMetadata,
     ProvenanceRef,
 )
 from video_scribe.schemas.pipeline import StitchDecision
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
+
+_merge_privacy_views = merge_collection_privacy_views
 
 COLLECTION_PROVENANCE_SCHEMA = "video-scribe-collection-provenance/1.0"
 SUPPORTED_VIDEO_EXTENSIONS: frozenset[str] = frozenset(
@@ -520,44 +526,6 @@ def _opaque_path_id(prefix: str, value: str) -> str:
     return f"{prefix}_{digest[:16]}"
 
 
-def _merge_privacy_views(
-    entries: Sequence[CompletedSourceEntry],
-) -> PrivacyViewMetadata | None:
-    """Merge child privacy views using the strictest policy (never escalate)."""
-    views = [entry.document.privacy_view for entry in entries]
-    present = [view for view in views if view is not None]
-    if not present:
-        return None
-    fingerprints = {view.policy_fingerprint for view in present}
-    force_sanitized = len(present) != len(views) or len(fingerprints) > 1
-    has_local_full = any(view.view_kind == "local_full" for view in present)
-    view_kind = "sanitized" if len(present) != len(views) or not has_local_full else "local_full"
-    restored = any(view.restored for view in present)
-    origin_kind: Any = "local_pipeline"
-    if any(view.origin_kind == "untrusted_external_import" for view in present):
-        origin_kind = "untrusted_external_import"
-    elif any(view.origin_kind == "cloud_sanitized" for view in present):
-        origin_kind = "cloud_sanitized"
-    shareable = not force_sanitized and view_kind != "local_full" and not restored
-    shareable = shareable and all(v.shareable_external for v in present)
-    unverified = tuple(dict.fromkeys(b for v in present for b in v.unverified_block_ids))
-    fingerprint = present[0].policy_fingerprint
-    if force_sanitized:
-        joined = "|".join(sorted(fingerprints))
-        fingerprint = f"agg_{hashlib.sha256(joined.encode('utf-8')).hexdigest()}"
-    return PrivacyViewMetadata(
-        view_kind=view_kind,
-        policy_fingerprint=fingerprint,
-        restored=restored,
-        shareable_external=shareable,
-        mapping_scope=next(
-            (view.mapping_scope for view in present if view.mapping_scope), None
-        ),
-        origin_kind=origin_kind,
-        unverified_block_ids=unverified,
-    )
-
-
 def merge_collection_documents(
     *,
     collection_id: str,
@@ -583,14 +551,19 @@ def merge_collection_documents(
     merged_keyframes: list[KeyframeRecord] = []
     merged_decisions: list[StitchDecision] = []
     provenance_records: list[dict[str, Any]] = []
-    warnings: list[str] = []
-
-    merged_view = _merge_privacy_views(entries)
+    merged_view = merge_collection_privacy_views(
+        entries, global_block_id_map={}, final_blocks=()
+    )
     sanitized_merge = merged_view is not None and merged_view.view_kind == "sanitized"
     root_source_id = _opaque_path_id("col", str(root_dir)) if sanitized_merge else str(root_dir)
 
     def _source_path_id(value: Path) -> str:
         return _opaque_path_id("src", str(value)) if sanitized_merge else str(value)
+
+    def _warning_title(title: str) -> str:
+        return opaque_collection_id("chapter", title) if sanitized_merge else title
+
+    warnings: list[str] = []
 
     cumulative_ts = 0.0
     global_seq = 0
@@ -629,7 +602,7 @@ def merge_collection_documents(
         prefix = f"s{source_idx + 1:03d}"
         source_modes.add(entry.document.detected_mode)
         for w in entry.document.warnings:
-            warnings.append(f"[{entry.item.chapter_title}] {w}")
+            warnings.append(f"[{_warning_title(entry.item.chapter_title)}] {w}")
 
         ordered_kfs = sorted(entry.keyframes, key=lambda kf: (kf.seq_index, kf.timestamp_sec))
         local_max_ts = max(
@@ -797,8 +770,9 @@ def merge_collection_documents(
                         blk.figure_asset_path = f"assets/{dest_name}"
                     else:
                         warnings.append(
-                            f"[{entry.item.chapter_title}] Figure asset missing or rejected "
-                            f"for {orig_block.block_id}: {blk.figure_asset_path}"
+                            f"[{_warning_title(entry.item.chapter_title)}] Figure asset "
+                            f"missing or rejected for {orig_block.block_id}: "
+                            f"{blk.figure_asset_path}"
                         )
                         blk.figure_asset_path = None
 
@@ -835,10 +809,21 @@ def merge_collection_documents(
     if first_collection_prov is not None:
         merged_blocks[0].provenance = first_collection_prov
 
+    global_block_id_map: dict[tuple[int, str], str] = {}
     for seq, blk in enumerate(merged_blocks, start=1):
         gid = f"blk_{seq:05d}"
         blk.block_id = gid
-        provenance_records[seq - 1]["global_block_id"] = gid
+        record = provenance_records[seq - 1]
+        record["global_block_id"] = gid
+        global_block_id_map[
+            (int(record.get("source_index", -1)), str(record.get("local_block_id", "")))
+        ] = gid
+
+    merged_view = merge_collection_privacy_views(
+        entries, global_block_id_map=global_block_id_map, final_blocks=merged_blocks
+    )
+    if merged_view is not None:
+        sanitized_merge = merged_view.view_kind == "sanitized"
 
     if source_modes == {MotionMode.PAGE_FLIP}:
         detected_mode = MotionMode.PAGE_FLIP
@@ -846,21 +831,6 @@ def merge_collection_documents(
         detected_mode = MotionMode.SCROLL
     else:
         detected_mode = MotionMode.AUTO
-
-    merged_doc = MergedDocument(
-        job_id=collection_id,
-        title=title,
-        source_video=_source_path_id(root_dir),
-        detected_mode=detected_mode,
-        blocks=merged_blocks,
-        total_keyframes=len(merged_keyframes),
-        total_batches=sum(e.document.total_batches for e in entries),
-        deduplicated_blocks=sum(e.document.deduplicated_blocks for e in entries),
-        healed_boundaries=sum(e.document.healed_boundaries for e in entries),
-        llm_arbitrated_boundaries=sum(e.document.llm_arbitrated_boundaries for e in entries),
-        warnings=warnings,
-        privacy_view=merged_view,
-    )
 
     collection_provenance = {
         "schema_version": COLLECTION_PROVENANCE_SCHEMA,
@@ -885,6 +855,25 @@ def merge_collection_documents(
         ],
         "blocks": provenance_records,
     }
+    if sanitized_merge:
+        collection_provenance, warnings = sanitize_collection_provenance_and_warnings(
+            collection_provenance, warnings, entries, root_dir=root_dir
+        )
+
+    merged_doc = MergedDocument(
+        job_id=collection_id,
+        title=title,
+        source_video=_source_path_id(root_dir),
+        detected_mode=detected_mode,
+        blocks=merged_blocks,
+        total_keyframes=len(merged_keyframes),
+        total_batches=sum(e.document.total_batches for e in entries),
+        deduplicated_blocks=sum(e.document.deduplicated_blocks for e in entries),
+        healed_boundaries=sum(e.document.healed_boundaries for e in entries),
+        llm_arbitrated_boundaries=sum(e.document.llm_arbitrated_boundaries for e in entries),
+        warnings=warnings,
+        privacy_view=merged_view,
+    )
     return merged_doc, merged_keyframes, merged_decisions, collection_provenance
 
 __all__ = [

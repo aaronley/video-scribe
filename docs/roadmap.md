@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：`v0.4.2`（Phase 14/14.5 架构收敛与 CI 根治完成；**Phase 15 — Privacy Shield · Milestone P0 / P1 / P2 已全部正式关闭签收 `CLOSED / ACCEPTED`**）。
+> 最近更新：`v0.4.3`（Phase 14/14.5 架构收敛与 CI 根治完成；**Phase 15 — Privacy Shield · Milestone P0 / P1 / P2 已关闭签收，Milestone P3 已通过冷上下文终审与全量质量门禁**）。
 
 ---
 
@@ -35,13 +35,14 @@
 
 - **Phase 15 — Privacy Shield · Milestone P2（已关闭签收 `CLOSED / ACCEPTED`）**：[21-privacy-shield-p2-contract.md](architecture/21-privacy-shield-p2-contract.md) / [22-privacy-shield-p2-closure-report.md](architecture/22-privacy-shield-p2-closure-report.md) — 多引擎语义检测增强（`privacy/semantic_engines.py`：7 语种保护标记与标签实体、全引擎与 `PrivacyValidator` 共享 `Cf`+`NFKC` 抗混淆、组织定制 AST ReDoS 校验规则与单调收紧、OCR 跨框行融合与低置信度保守降级）、高级图像视觉匿名化（`privacy/visual_detector.py`：`VIS_REPEAT`/`VIS_LOGO`/`VIS_DYNAMIC`/前景重叠损伤/Z1 图表裁剪再分类与不安全图 `unlink` 隔离、`verify_transform_chain_consistency` 3×3 & 2×3 变换链校验）、SQLite v4 迁移（持久化 `unreadable_regions_json` 与 `manual_boxes_sha256` 原子防 Stale-Z1 TOCTOU）、PR-009 `redaction_uncertain` 全链路闭环（中性 Prompt → IR 解析 → 对齐/缝合保留 → Markdown `[!WARNING]` 标注与离线报告徽章）、Web Studio 交互式 Privacy Center（Opus 单轮蓝图落地：Topbar 状态胶囊、Compose 隐私与组织锁横幅、3 栏并排/滑块 Z0/Z1 `X-VS-Token` Blob 预览画框审阅台与 `/boxes` 持久化防 TOCTOU）、以及零 `httpx` 导入的 `privacy_pii_video` & `privacy_protected_photo` 合成对抗基准；全量 1,184 passed（+79 P2 测试 0 跳过）、4 矩阵 `mypy`（58 文件）0 错、8/8 基准全绿，独立冷上下文 Hydrogen 终审 0 P0 / 0 P1。
 
+- **Phase 15 — Privacy Shield · Milestone P3（终审通过，待推送确认）**：[23-privacy-shield-p3-contract.md](architecture/23-privacy-shield-p3-contract.md) / [24-privacy-shield-p3-closure-report.md](architecture/24-privacy-shield-p3-closure-report.md) — AES-256-GCM 加密可逆假名化（`privacy/pseudonymizer.py` + `LocalKeyProvider` HKDF-SHA256 + SQLite v5 `mapping_version` 单调防回滚 + 确定性双射占位符冲突转义 + 云端抗混淆校验与 `restore_locally` 内存恢复，正式闭环 PR-008）、结构化最小投影优先与授权 Z1 局部图补充（`privacy/projection.py` + `cfg.semantic` 完整接线 + 面积与批次硬限）、本地字幕/ASR 优先脱敏与合集跨源最严合并（`privacy/subtitle_privacy.py` + `privacy/batch_privacy.py` 每子项独立授权与复用校验）、MIT/BSD 原生 PDF/DOCX/PPTX/Text 安全输入适配器（`privacy/adapters/`，AST + `pyproject.toml` 强禁 AGPL `PyMuPDF`/`fitz`，抗 Zip Bomb / UTF-16 XXE / 加密 PDF / 宏 / 隐藏文本）、以及双视图导出分离与 MCP 安全资源闭环（`export/privacy_export.py` 全格式横幅与受众守卫、`cli_privacy.py` `restore` 命令、MCP 私有任务强制从 `state.db` 渲染脱敏文档与隐藏 `provenance`）；全量 1,348 passed（+164 P3 测试 0 跳过）、4 矩阵 `mypy`（69+12 文件）0 错、45 项静态守卫与 8/8 基准全绿，独立冷上下文 Hydrogen Code R2 终审 `APPROVE`（0 P0 / 0 P1）。
+
 ---
 
 ## 下一阶段排期（Planned Roadmap）
 
-- **Phase 15 — Privacy Shield · Milestone P3–P4**：
-  - **P3（下一里程碑）**：AES-256-GCM 可逆假名化与 `LocalKeyProvider`、结构化文本投影优先、MIT/BSD 原生 PDF/DOCX/PPTX 安全输入适配器（禁用 AGPL）与完整/脱敏导出闭环。
-  - **P4**：企业级系统只读锁定策略治理、全 Z0/Z1 留存清理、Privacy Center 双语完整体验、Docker `--network=none` 与 Windows PyInstaller 便携包终审发布。
+- **Phase 15 — Privacy Shield · Milestone P4（下一里程碑）**：
+  - 企业级系统只读锁定策略治理、全 Z0/Z1 留存清理、Privacy Center 双语完整体验、Docker `--network=none` 与 Windows PyInstaller 便携包终审发布。
 - **后续候选（Phase 16+）**：EPUB/Anki/LaTeX 导出扩展、复杂科学文档低置信度块定向重识、讲师口播与正文深度结构化融合。
 
 ---

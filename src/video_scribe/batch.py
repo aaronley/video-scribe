@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,12 +50,23 @@ from video_scribe.ingest.subtitles import (
     redact_secrets,
     transcribe_video_audio,
 )
-from video_scribe.privacy.models import PrivacyError
+from video_scribe.privacy.batch_privacy import (
+    is_child_privacy_reuse_valid,
+    resolve_child_authorization,
+    sanitize_collection_warnings,
+)
+from video_scribe.privacy.models import PrivacyError, PrivacyPolicyError
 from video_scribe.privacy.policy import PrivacyPolicyEngine
+from video_scribe.privacy.subtitle_privacy import sanitize_subtitle_cues
 from video_scribe.recognition.batcher import compute_recognition_cache_fingerprint
 from video_scribe.schemas.document_ir import MergedDocument
 from video_scribe.schemas.export import ExportFormat, ExportOptions, ExportResult
 from video_scribe.schemas.pipeline import JobStatus, StitchDecision
+from video_scribe.schemas.privacy import (
+    AuthorizationRecord,
+    PrivacyDecision,
+    SourceClassification,
+)
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
 from video_scribe.state.store import JobStore
 
@@ -288,6 +299,7 @@ def run_batch_collection(
     report_locale: str = "zh",
     continue_on_error: bool = False,
     transcriber_fn: AudioTranscriberFn | None = None,
+    source_authorizations: Mapping[str, AuthorizationRecord] | None = None,
     progress: Callable[[str], None] | None = None,
     cancel_token: CancelToken | None = None,
 ) -> BatchCollectionResult:
@@ -386,15 +398,23 @@ def run_batch_collection(
     child_config.export.formats = [ExportFormat.JSON_IR]
     child_config.export.include_provenance_json = False
 
-    child_pipeline = VideoScribePipeline(
-        child_config,
-        work_root=child_work_root,
-        recognizer=parent_pipeline.recognizer,
-        detector_factory=parent_pipeline.detector_factory,
-        stitcher_factory=parent_pipeline.stitcher_factory,
-        progress=notify,
-        privacy_authorization=getattr(parent_pipeline, "privacy_authorization", None),
-    )
+    parent_privacy_auth = getattr(parent_pipeline, "privacy_authorization", None)
+    privacy_enabled = bool(parent_pipeline.config.privacy.enabled)
+
+    def _child_pipeline_for(
+        authorization: AuthorizationRecord | None,
+    ) -> VideoScribePipeline:
+        # A fresh pipeline per item so child privacy authorization is never
+        # mutated/shared across sources (P0-6).
+        return VideoScribePipeline(
+            child_config,
+            work_root=child_work_root,
+            recognizer=parent_pipeline.recognizer,
+            detector_factory=parent_pipeline.detector_factory,
+            stitcher_factory=parent_pipeline.stitcher_factory,
+            progress=notify,
+            privacy_authorization=authorization,
+        )
 
     effective_rec = parent_pipeline._effective_recognition_config()
     effective_asr_base_url = (asr_base_url or effective_rec.base_url).strip()
@@ -493,8 +513,22 @@ def run_batch_collection(
         child_assets_dir: Path | None = None
         video_duration_sec: float | None = None
 
+        item_authorization = resolve_child_authorization(
+            source_authorizations, item, parent_privacy_auth
+        )
+        privacy_reuse_invalid = (
+            privacy_enabled
+            and child_db.is_file()
+            and not is_child_privacy_reuse_valid(
+                child_dir,
+                item.child_job_id,
+                parent_pipeline.config.privacy,
+                item_authorization,
+            )
+        )
+
         # Fast-path resume skip: reload already completed item without re-calling VLM/FFmpeg.
-        if state.status == "done" and child_db.is_file():
+        if state.status == "done" and child_db.is_file() and not privacy_reuse_invalid:
             store = JobStore(child_dir)
             child_manifest = store.load_manifest()
             cached_doc = store.load_merged_document()
@@ -531,9 +565,10 @@ def run_batch_collection(
                         stale = True
                     elif item.kind != "video" and cm.video_meta.codec != IMAGE_SEQUENCE_CODEC:
                         stale = True
-                if stale:
+                if stale or privacy_reuse_invalid:
                     shutil.rmtree(child_dir)
 
+            item_pipeline = _child_pipeline_for(item_authorization)
             state.status = "running"
             state.error_message = ""
             _save_manifest("running")
@@ -544,7 +579,7 @@ def run_batch_collection(
             try:
                 if item.kind == "video":
                     try:
-                        res = child_pipeline.extract(
+                        res = item_pipeline.extract(
                             item.source_path,
                             job_id=item.child_job_id,
                             mode=mode,
@@ -553,7 +588,7 @@ def run_batch_collection(
                             **(
                                 {"cancel_token": cancel_token}
                                 if _accepts_keyword(
-                                    child_pipeline.extract, "cancel_token"
+                                    item_pipeline.extract, "cancel_token"
                                 )
                                 else {}
                             ),
@@ -561,7 +596,7 @@ def run_batch_collection(
                     except PipelineError as exc:
                         if "sha256_head" in str(exc) or "different video" in str(exc):
                             shutil.rmtree(child_dir, ignore_errors=True)
-                            res = child_pipeline.extract(
+                            res = item_pipeline.extract(
                                 item.source_path,
                                 job_id=item.child_job_id,
                                 mode=mode,
@@ -570,7 +605,7 @@ def run_batch_collection(
                                 **(
                                     {"cancel_token": cancel_token}
                                     if _accepts_keyword(
-                                        child_pipeline.extract, "cancel_token"
+                                        item_pipeline.extract, "cancel_token"
                                     )
                                     else {}
                                 ),
@@ -579,7 +614,7 @@ def run_batch_collection(
                             raise
                 else:
                     try:
-                        res = child_pipeline.extract_images(
+                        res = item_pipeline.extract_images(
                             item.input_paths,
                             job_id=item.child_job_id,
                             mode=mode,
@@ -592,7 +627,7 @@ def run_batch_collection(
                             **(
                                 {"cancel_token": cancel_token}
                                 if _accepts_keyword(
-                                    child_pipeline.extract_images, "cancel_token"
+                                    item_pipeline.extract_images, "cancel_token"
                                 )
                                 else {}
                             ),
@@ -600,7 +635,7 @@ def run_batch_collection(
                     except PipelineError as exc:
                         if "sha256_head" in str(exc) or "different image" in str(exc):
                             shutil.rmtree(child_dir, ignore_errors=True)
-                            res = child_pipeline.extract_images(
+                            res = item_pipeline.extract_images(
                                 item.input_paths,
                                 job_id=item.child_job_id,
                                 mode=mode,
@@ -613,7 +648,7 @@ def run_batch_collection(
                                 **(
                                     {"cancel_token": cancel_token}
                                     if _accepts_keyword(
-                                        child_pipeline.extract_images, "cancel_token"
+                                        item_pipeline.extract_images, "cancel_token"
                                     )
                                     else {}
                                 ),
@@ -675,11 +710,32 @@ def run_batch_collection(
                         privacy_gateway=_batch_privacy_gateway(
                             parent_pipeline, asr_store, cancel_token
                         ),
-                        privacy_authorization=getattr(
-                            parent_pipeline, "privacy_authorization", None
-                        ),
+                        privacy_authorization=item_authorization,
                         cancel_token=cancel_token,
                     )
+                if cues and privacy_enabled:
+                    sanitized = sanitize_subtitle_cues(
+                        cues,
+                        privacy_config=parent_pipeline.config.privacy,
+                        job_id=item.child_job_id,
+                        source_id=item.item_id,
+                        source_classification=SourceClassification.UNKNOWN,
+                        authorization=item_authorization,
+                    )
+                    if sanitized.decision != PrivacyDecision.ALLOW:
+                        if not continue_on_error:
+                            raise PrivacyPolicyError(
+                                "Subtitle/ASR cues rejected by Privacy Shield",
+                                reason_codes=sanitized.reason_codes,
+                                decision=sanitized.decision,
+                            )
+                        cues = []
+                        collection_warnings.append(
+                            f"[{item.chapter_title}] Subtitle/ASR skipped by Privacy "
+                            f"Shield ({sanitized.decision.value})"
+                        )
+                    else:
+                        cues = list(sanitized.cues)
                 if cues:
                     aligned_doc, added = align_subtitles_to_document(
                         doc,
@@ -729,6 +785,13 @@ def run_batch_collection(
         )
         if collection_warnings:
             merged_doc.warnings.extend(collection_warnings)
+        if (
+            merged_doc.privacy_view is not None
+            and merged_doc.privacy_view.view_kind == "sanitized"
+        ):
+            merged_doc.warnings = sanitize_collection_warnings(
+                merged_doc.warnings, completed_entries, root_dir=root_resolved
+            )
 
         effective_export = (
             export_options if export_options is not None else parent_pipeline.config.export

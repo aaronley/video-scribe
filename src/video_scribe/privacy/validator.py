@@ -76,9 +76,13 @@ _PROTECTED_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"受保护"),
 )
 _PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\b[A-Z]:\\[^\s\"']+"),
-    re.compile(r"/(?:Users|home)/[^\s\"']+"),
-    re.compile(r"(?i)\bfile://[^\s\"']*"),
+    re.compile(r"(?<![A-Za-z0-9:/])[A-Za-z]:[\\/][^\s\"'<>|]+"),
+    re.compile(r"(?<![A-Za-z0-9:/])(?:\\\\|//)[A-Za-z0-9._-]+(?:[\\/][^\s\"'<>|]+)+"),
+    re.compile(
+        r"(?<![A-Za-z0-9_.:/-])/(?:Users|home|tmp|var|etc|root|opt|private|mnt)/"
+        r"[^\s\"'<>|]*"
+    ),
+    re.compile(r"(?i)\bfile://[^\s\"'<>|]*"),
 )
 _DATA_IMAGE_RE = re.compile(
     r"data:image/[A-Za-z0-9.+-]+;base64,([A-Za-z0-9+/=\s]+)", re.IGNORECASE
@@ -227,6 +231,8 @@ class PrivacyValidator:
         except (UnicodeDecodeError, ValueError):
             require(PrivacyDecision.BLOCK, ReasonCode.PAYLOAD_MISMATCH)
             return
+        if isinstance(document, Mapping) and document.get("structured_projection") is True:
+            self._check_structured_projection(document, require)
         canaries = self._canaries(known_canaries)
         for key, text in _iter_keyed_strings(document):
             lookup = (key or "").strip().lower()
@@ -244,6 +250,18 @@ class PrivacyValidator:
                 if self._check_data_image(text, require):
                     continue
             self._scan_text(text, canaries, require)
+
+    def _check_structured_projection(
+        self,
+        document: Mapping[str, Any],
+        require: Callable[..., None],
+    ) -> None:
+        figures = document.get("figures")
+        count = len(figures) if isinstance(figures, list) else 0
+        if not self.config.projection.allow_authorized_figure_crops and count:
+            require(PrivacyDecision.BLOCK, ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
+        if count > self.config.projection.max_figure_crops_per_batch:
+            require(PrivacyDecision.BLOCK, ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
 
     def _scan_raw_body(
         self,
