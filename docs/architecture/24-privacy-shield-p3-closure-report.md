@@ -1,6 +1,6 @@
 # 24 · Phase 15 — Privacy Shield · Milestone P3 最终关闭报告、追溯矩阵与安全审查记录
 
-> **里程碑状态**：**`READY FOR CLOSURE / CODE APPROVED`**（满足 P3 契约 Rev 2.1 全部退出门禁；独立冷上下文 Hydrogen 终审 **`Open P0 = 0, Open P1 = 0`**；本地提交与全量质量门禁已全绿，待维护者最终确认后执行 `git push`）
+> **里程碑状态**：**`CLOSED / ACCEPTED`**（满足 P3 契约 Rev 2.1 全部退出门禁；独立冷上下文 Hydrogen 终审 **`Open P0 = 0, Open P1 = 0`**；维护者已确认批准关闭 P3 并推送至 `origin/main` @ `a15a400`）
 > **基线提交**：`main @ bb48eae`（基于 `3a2ab8c`；P0 / P1 / P2 均已 `CLOSED / ACCEPTED`）
 > **主控架构师**：Neon（`gemini-4-neon` · `high`）
 > **独立冷上下文最终安全签收**：Hydrogen（Contract R1 `ctx_7a9cf0728ddb` → R2 `ctx_b2db6e339f93` → **R3 `ctx_2084a0a6c97e` `APPROVE` 0 P0 / 0 P1**；Code R1 `ctx_ffaf0e162562` `REJECT` 2 P0 / 3 P1 / 4 P2 → **Code R2 `ctx_18108d4dca1c` `APPROVE` · `Open P0 = 0, Open P1 = 0`**）
@@ -98,4 +98,4 @@ P1/P2 全部已通过需求保持全绿回归，**PR-008 于 P3 正式晋升 `PA
   2. 全量 Z0/Z1 留存清理与生命周期调度（`PrivacyRetentionConfig` 落地与安全擦除命令）；
   3. Web Studio Privacy Center 双语完整体验（P3 假名化视图切换、恢复导出向导与合集跨源隐私汇总）；
   4. Docker `--network=none` 纯离线全链路验证、Windows PyInstaller 便携包终审验证，以及顺手吸收 Code R2 留档的 2 项非阻塞 P2 加固建议（`pseudonymizer.py:674-678` 转义前缀混淆跨度与 `adapters/{docx,pptx}.py` 主 XML 大小写无关读取）。
-- **人工门禁状态**：本次已完成 P3 全部本地代码、测试、文档与提交验证，**等待维护者最终确认后再执行 `git push`**。
+- **人工门禁状态**：维护者已正式批准关闭 **Milestone P3**（`CLOSED / ACCEPTED`）并推送至 `origin/main`（`a15a400`）；基于真实屏摄照片集的实测发现与 P3.1 修复/去水印增强任务书已归档至 [25-privacy-shield-p3-field-findings-and-remediation.md](25-privacy-shield-p3-field-findings-and-remediation.md)。
