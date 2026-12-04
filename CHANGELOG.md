@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
+Major Privacy Shield & field-hardening release delivering end-to-end fail-closed egress governance, local faint watermark attenuation, reversible AES-256-GCM pseudonymization, enterprise org-policy locking, and local VLM / stitching reliability upgrades.
+
 ### Added
 
 - **Phase 15 — Privacy Shield (Milestones P0, P1, P2, P3, P3.1 & P4 Complete)**:
@@ -18,6 +22,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     - SQLite v6 lifecycle migration (`EXPIRE` / `CLEANUP` audit events), atomic revocation (`revoke_privacy_authorizations_and_approvals`) & Python UTC expiration sweep (`expire_stale_privacy_approvals`), Z0/Z1 retention expiration & O(1) best-effort secure deletion executor (`privacy/retention.py`, zero-side-effect `dry_run`, collection `items/*` & active-job protection), and secret-free/path-free JSON & Markdown audit summary export (`privacy/audit.py`).
     - Explicit local/corporate proxy trust boundary configuration (`PrivacyProxyTrustConfig`: `direct_only` vs `corporate_explicit`, idempotent org-locked upper-bound merging, `httpx.Proxy(ssl_context=ctx)` custom CA verification, per-destination transport pool routing keeping `LOCAL_TRUSTED_RUNTIME` direct loopback, and permanent `trust_env=False`).
     - Exposed `--watermark-attenuation off|auto|on`, `privacy cleanup`, and `privacy audit-export` in CLI, completed full `zh`/`en` bilingual Web Studio Privacy Center (watermark attenuation selector with org-lock floor, org-lock/proxy/retention status, Dry-run/Z1/Z0 cleanup actions, JSON/MD audit export downloads, authorization live status badges, and shared HTTP `sanitize_http_privacy_overrides` guard), updated `packaging/video_scribe_studio.spec` & `Dockerfile` (`[heic,privacy,docs]`, zero AGPL), and published explicit PR-020 security boundaries & limitations.
+
+### Fixed
+
+- **CLI `--format` / `-f` Multi-Format Export Propagation**: Fixed `video-scribe extract -f ...` dropping requested export formats into `recognition_overrides` instead of `ExportConfig.formats`, added comma-separated & repeatable format parsing with strict exit code `2` on empty values, and exposed matching `-f / --format` support on `extract-images` and `resume`.
+- **Privacy CLI `--policy` Approved Destinations Merging**: Stopped `PrivacyConfig.strict_default()` from marking its default empty `approved_destinations` in `model_fields_set`, preserving explicitly declared destinations in `--policy` YAML (such as local trusted Ollama runtimes) while keeping user-YAML intersection, monotonic mode tightening, and unconditional organization-lock enforcement intact.
+- **Local 8B VLM JSON Recovery & Retry Hardening**: Added O(N) context-aware unescaped quote repair and swapped/missing closing-bracket recovery (without silently closing mid-page truncations) in `repair_json_text()`, added bounded format-correction retries (merging instructions into the existing user turn and dropping noisy sequential anchors on final retry) in `OpenAIVLMRecognizer.recognize_batch()`, and tuned `config/local_ollama.yaml` to `batch_size_page: 1`.
+- **Cross-Batch Paragraph Overlap & Regressed Running-Header Cleanup**: Added deterministic suffix-prefix fuzzy overlap trimming with full-prefix numeric guards and Unicode `casefold()` offset alignment (`heal_implicit_paragraph_overlap`), plus secondary ancestor-section regression filtering in `filter_running_headers()`.
+- **Visual Detector 1D Edge / Flowchart / Bezel False-Positive Guard**: Added gradient-isotropy and cross-copy amplitude-consistency filtering in `detect_repeated_visual_marks()`, eliminating false-positive redaction boxes and `CONTENT_LOSS` blocks on screen-photographed flowcharts and monitor bezels while preserving 2D tiled watermark recall.
 
 ## [0.4.2] - 2026-12-01
 
