@@ -122,8 +122,18 @@ def _hidden_slide_ids(path: Path) -> set[int]:
     hidden: set[int] = set()
     try:
         with zipfile.ZipFile(path) as archive:
+            presentation_name = next(
+                (
+                    name
+                    for name in archive.namelist()
+                    if name.casefold() == "ppt/presentation.xml"
+                ),
+                None,
+            )
+            if presentation_name is None:
+                raise KeyError("ppt/presentation.xml")
             root = parse_hardened_xml(
-                archive.read("ppt/presentation.xml"),
+                archive.read(presentation_name),
                 label="ppt/presentation.xml",
             )
     except (KeyError, OSError, zipfile.BadZipFile, PrivacyError):

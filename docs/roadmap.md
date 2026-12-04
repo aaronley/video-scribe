@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：`v0.4.3`（Phase 14/14.5 架构收敛与 CI 根治完成；**Phase 15 — Privacy Shield · Milestone P0 / P1 / P2 / P3 已全部正式关闭签收 `CLOSED / ACCEPTED`**）。
+> 最近更新：`v0.4.3+`（Phase 14/14.5 架构收敛完成；**Phase 15 — Privacy Shield 全系列 Milestone P0 / P1 / P2 / P3 / P3.1 / P4 已全部正式完成**）。
 
 ---
 
@@ -37,13 +37,14 @@
 
 - **Phase 15 — Privacy Shield · Milestone P3（已关闭签收 `CLOSED / ACCEPTED`）**：[23-privacy-shield-p3-contract.md](architecture/23-privacy-shield-p3-contract.md) / [24-privacy-shield-p3-closure-report.md](architecture/24-privacy-shield-p3-closure-report.md) — AES-256-GCM 加密可逆假名化（`privacy/pseudonymizer.py` + `LocalKeyProvider` HKDF-SHA256 + SQLite v5 `mapping_version` 单调防回滚 + 确定性双射占位符冲突转义 + 云端抗混淆校验与 `restore_locally` 内存恢复，正式闭环 PR-008）、结构化最小投影优先与授权 Z1 局部图补充（`privacy/projection.py` + `cfg.semantic` 完整接线 + 面积与批次硬限）、本地字幕/ASR 优先脱敏与合集跨源最严合并（`privacy/subtitle_privacy.py` + `privacy/batch_privacy.py` 每子项独立授权与复用校验）、MIT/BSD 原生 PDF/DOCX/PPTX/Text 安全输入适配器（`privacy/adapters/`，AST + `pyproject.toml` 强禁 AGPL `PyMuPDF`/`fitz`，抗 Zip Bomb / UTF-16 XXE / 加密 PDF / 宏 / 隐藏文本）、以及双视图导出分离与 MCP 安全资源闭环（`export/privacy_export.py` 全格式横幅与受众守卫、`cli_privacy.py` `restore` 命令、MCP 私有任务强制从 `state.db` 渲染脱敏文档与隐藏 `provenance`）；全量 1,348 passed（+164 P3 测试 0 跳过）、4 矩阵 `mypy`（69+12 文件）0 错、45 项静态守卫与 8/8 基准全绿，独立冷上下文 Hydrogen Code R2 终审 `APPROVE`（0 P0 / 0 P1）。
 
+- **Phase 15 — Privacy Shield · Milestone P3.1（已关闭签收 `CLOSED / ACCEPTED`）**：[25-privacy-shield-p3-field-findings-and-remediation.md](architecture/25-privacy-shield-p3-field-findings-and-remediation.md) / [26-privacy-shield-p3_1-contract.md](architecture/26-privacy-shield-p3_1-contract.md) — 基于 12MP 真实手机屏摄照片集实战闭环 FF-01（多编码 ICC 二进制解析 + 全串锚定标准色彩 `cprt` 白名单，零安全降级消除误报 `BLOCK`）、FF-02（`visual_detector` 稀疏页安全自适应墨迹排除 + 水平文本行同侪剔除 + 1px 贴边护栏，消除中文标题/正文误涂）、FF-03（纯本地 CIE Lab 浅灰斜向平铺水印无损洗白 `privacy/watermark_cleaner.py` + `PrivacyConfig.watermark_attenuation` SSOT 绑定与可选离线 `rapidocr-onnxruntime` 适配器 `privacy/ocr_adapter.py`）。
+
+- **Phase 15 — Privacy Shield · Milestone P4（收官与发版闭环）**：[27-privacy-shield-p4-contract.md](architecture/27-privacy-shield-p4-contract.md) / [28-privacy-shield-p4-closure-report.md](architecture/28-privacy-shield-p4-closure-report.md) — 系统级只读组织锁定策略治理与防篡改/防降级闭环（`privacy/governance.py`，Windows `SHGetFolderPathW` 防 `PROGRAMDATA` 欺骗、父目录/符号链接/重解析点/单 FD `O_NOFOLLOW` 校验、可选 SHA-256 完整性钉扎、运行期网关与 Web Studio/CLI/MCP 四入口统一执行）、SQLite v6 生命周期迁移（`EXPIRE`/`CLEANUP`）与 Z0/Z1 留存清理和安全删除执行器（`privacy/retention.py`）、授权撤销/过期闭环与无密无路径 JSON/Markdown 审计摘要导出、显式本地/企业代理信任边界配置（`PrivacyProxyTrustConfig` + `httpx.Proxy(ssl_context=ctx)` 分池路由）、CLI 与 Web Studio Privacy Center 完整中/EN 双语体验（含 `--watermark-attenuation` 透出）、`packaging/video_scribe_studio.spec` 与 `Dockerfile` 离线打包验收、以及 PR-001..PR-020 / T01..T30 全量追溯终审。
+
 ---
 
 ## 下一阶段排期（Planned Roadmap）
 
-- **Phase 15 — Privacy Shield · P3.1 实战打磨与去水印增强（优先插队）**：[25-privacy-shield-p3-field-findings-and-remediation.md](architecture/25-privacy-shield-p3-field-findings-and-remediation.md) — 修复标准手机 ICC Profile 误触发 `PROTECTED_MARK → BLOCK`、消除中文标题/正文视觉误涂、新增纯本地浅灰斜向平铺水印无损洗白（Watermark Attenuation）与可选轻量本地 OCR（`rapidocr-onnxruntime`）适配。
-- **Phase 15 — Privacy Shield · Milestone P4**：
-  - 企业级系统只读锁定策略治理、全 Z0/Z1 留存清理、Privacy Center 双语完整体验、Docker `--network=none` 与 Windows PyInstaller 便携包终审发布。
 - **后续候选（Phase 16+）**：EPUB/Anki/LaTeX 导出扩展、复杂科学文档低置信度块定向重识、讲师口播与正文深度结构化融合。
 
 ---

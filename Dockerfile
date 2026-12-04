@@ -21,7 +21,8 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src/ ./src/
 COPY config/ ./config/
-RUN pip install --no-cache-dir ".[heic]"
+RUN pip install --no-cache-dir ".[heic,privacy,docs]" \
+    && chmod -R a+rX /app/config
 
 USER scribe
 WORKDIR /data

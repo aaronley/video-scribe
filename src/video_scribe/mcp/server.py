@@ -106,14 +106,16 @@ class MCPPrivacyFilter:
         try:
             from video_scribe.config import (
                 _fail_closed_privacy_config,
-                _load_privacy_document,
-                resolve_org_policy_path,
                 tighten_with_org_policy,
             )
+            from video_scribe.privacy.governance import (
+                load_active_org_policy_with_status,
+            )
 
-            path, _explicit = resolve_org_policy_path()
-            if path is not None:
-                locked = _load_privacy_document(path)
+            locked, status = load_active_org_policy_with_status()
+            if status.locked_failure:
+                privacy = _fail_closed_privacy_config()
+            elif locked is not None:
                 privacy = tighten_with_org_policy(privacy, locked)
         except Exception:
             privacy = _fail_closed_privacy_config()

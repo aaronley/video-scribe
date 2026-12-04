@@ -339,7 +339,17 @@ def inspect_docx(
     protected = _inspect_archive(context, path, names)
     try:
         with zipfile.ZipFile(path) as archive:
-            document_xml = archive.read("word/document.xml")
+            body_name = next(
+                (
+                    name
+                    for name in archive.namelist()
+                    if name.casefold() == "word/document.xml"
+                ),
+                None,
+            )
+            if body_name is None:
+                raise KeyError("word/document.xml")
+            document_xml = archive.read(body_name)
     except (KeyError, OSError, zipfile.BadZipFile):
         return archive_rejected_result(
             context, "docx", PrivacyError("DOCX body is missing")

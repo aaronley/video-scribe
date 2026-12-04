@@ -12,6 +12,12 @@ from video_scribe.config import PrivacyConfig
 from video_scribe.privacy import PrivacyError
 from video_scribe.web.http_security import SecureLoopbackRequestHandler
 from video_scribe.web.job_models import MAX_JSON_BODY_BYTES
+from video_scribe.web.privacy_governance_views import (
+    cleanup_job_privacy_payload,
+    cleanup_work_root_privacy_payload,
+    export_job_privacy_audit_payload,
+    get_active_studio_job_ids,
+)
 from video_scribe.web.privacy_views import (
     approve_job_privacy,
     get_effective_privacy_policy_payload,
@@ -128,6 +134,24 @@ def handle_privacy_get(
                 head_only=head_only,
             )
             return True
+        if action == "audit-export":
+            formats = query_params.get("format") or ["json"]
+            export = export_job_privacy_audit_payload(
+                owner.work_root, job_id, fmt=formats[0]
+            )
+            handler.send_bytes(
+                HTTPStatus.OK,
+                str(export["content"]).encode("utf-8"),
+                content_type=str(export["content_type"]),
+                head_only=head_only,
+                cache_control="no-store",
+                extra_headers={
+                    "Content-Disposition": (
+                        f'attachment; filename="{export["filename"]}"'
+                    )
+                },
+            )
+            return True
         if action == "preview" and frame_id:
             zones = query_params.get("zone") or ["z1"]
             status, path, mime = resolve_privacy_preview_image(
@@ -159,13 +183,33 @@ def handle_privacy_post(
     owner: PrivacyRouteOwner,
     raw_path: str,
 ) -> bool:
-    """Handle POST requests for prepare, approve, revoke, and box saves."""
+    """Handle POST requests for prepare, approve, revoke, boxes, and cleanup."""
+    if raw_path.rstrip("/") == "/api/privacy/retention/cleanup":
+        body = handler.read_json_body(
+            allow_empty=True, max_bytes=MAX_JSON_BODY_BYTES
+        )
+        if body is None:
+            return True
+        try:
+            result = cleanup_work_root_privacy_payload(
+                owner.work_root,
+                zone=str(body.get("zone") or "all"),
+                dry_run=bool(body.get("dry_run")),
+                force=bool(body.get("force")),
+                active_job_ids=get_active_studio_job_ids(owner),
+                privacy_config=_owner_privacy_config(owner),
+            )
+        except (ValueError, FileNotFoundError, PrivacyError) as exc:
+            _send_error(handler, exc)
+            return True
+        handler.send_json(HTTPStatus.OK, result)
+        return True
     match = _PATH_RE.match(raw_path)
     if match is None:
         return False
     job_id = unquote(match.group("job_id"))
     action, _ = _split_action(match.group("action"))
-    if action not in {"prepare", "approve", "revoke", "boxes"}:
+    if action not in {"prepare", "approve", "revoke", "boxes", "cleanup"}:
         return False
     body = handler.read_json_body(allow_empty=True, max_bytes=MAX_JSON_BODY_BYTES)
     if body is None:
@@ -209,6 +253,16 @@ def handle_privacy_post(
                 if isinstance(body.get("allowed_destination_ids"), list)
                 else None,
                 ttl_sec=int(body.get("ttl_sec") or 3600),
+                privacy_config=_owner_privacy_config(owner),
+            )
+        elif action == "cleanup":
+            result = cleanup_job_privacy_payload(
+                owner.work_root,
+                job_id,
+                zone=str(body.get("zone") or "all"),
+                dry_run=bool(body.get("dry_run")),
+                force=bool(body.get("force")),
+                active_job_ids=get_active_studio_job_ids(owner),
                 privacy_config=_owner_privacy_config(owner),
             )
         else:

@@ -97,7 +97,7 @@ def _approval(**overrides):
 
 def test_schema_v3_creates_all_privacy_tables_and_indexes(tmp_path):
     store = _store(tmp_path)
-    assert store.schema_version() == 5
+    assert store.schema_version() == 6
     connection = sqlite3.connect(store.state_db_path)
     try:
         tables = {

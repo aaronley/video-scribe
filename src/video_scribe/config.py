@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -35,6 +36,7 @@ from video_scribe.schemas.privacy import (
     PrivacyDecision,
     PrivacyMode,
     ReasonCode,
+    _validate_canonical_host,
 )
 
 __all__ = [
@@ -755,6 +757,157 @@ class PrivacyRetentionConfig(BaseModel):
     keep_audit_events: bool = True
 
 
+def _canonicalize_proxy_url(value: Any) -> str | None:
+    """Validate and canonicalize an explicit corporate proxy URL."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("proxy_url must be a string or null")
+    text = value.strip()
+    if not text:
+        raise ValueError("proxy_url must not be empty")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
+        raise ValueError("proxy_url must not contain control characters")
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"invalid proxy_url: {exc}") from exc
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError("proxy_url scheme must be http or https")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("proxy_url must not contain userinfo")
+    if parts.query or parts.fragment:
+        raise ValueError("proxy_url must not contain a query or fragment")
+    if parts.path not in ("", "/"):
+        raise ValueError("proxy_url path must be empty or '/'")
+    host = _validate_canonical_host(parts.hostname or "")
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority = f"{authority}:{port}"
+    return f"{scheme}://{authority}"
+
+
+class PrivacyProxyTrustConfig(BaseModel):
+    """Local/corporate proxy trust boundary (P4 §2.4)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["direct_only", "corporate_explicit"] = "direct_only"
+    proxy_url: str | None = None
+    require_tls_proxy: bool = True
+    allow_loopback_http_proxy: bool = False
+    allowed_proxy_hosts: list[str] = Field(default_factory=list)
+    proxy_hosts_locked_empty: bool = False
+    ca_bundle_path: str | None = None
+    trust_env: Literal[False] = False
+
+    @field_validator("proxy_url", mode="before")
+    @classmethod
+    def _validate_proxy_url(cls, value: Any) -> str | None:
+        return _canonicalize_proxy_url(value)
+
+    @field_validator("allowed_proxy_hosts")
+    @classmethod
+    def _canonicalize_proxy_hosts(cls, value: list[str]) -> list[str]:
+        hosts = {_validate_canonical_host(str(item).strip()) for item in value}
+        return sorted(hosts)
+
+    @field_validator("ca_bundle_path", mode="before")
+    @classmethod
+    def _validate_ca_bundle_path(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = validate_local_template_path(value)
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _validate_proxy_invariants(self) -> PrivacyProxyTrustConfig:
+        if self.mode == "direct_only" and self.proxy_url is not None:
+            raise ValueError("proxy_url is not allowed when proxy mode is direct_only")
+        if self.proxy_hosts_locked_empty and self.allowed_proxy_hosts:
+            raise ValueError(
+                "allowed_proxy_hosts must be empty when proxy_hosts_locked_empty is true"
+            )
+        return self
+
+
+_PROXY_MODE_SEVERITY: dict[str, int] = {
+    "corporate_explicit": 0,
+    "direct_only": 1,
+}
+
+
+def _tightest_proxy_mode(low: str, high: str) -> Literal["direct_only", "corporate_explicit"]:
+    tightest = (
+        low
+        if _PROXY_MODE_SEVERITY[low] >= _PROXY_MODE_SEVERITY[high]
+        else high
+    )
+    return "direct_only" if tightest == "direct_only" else "corporate_explicit"
+
+
+def _tighten_proxy_policy(
+    effective: PrivacyProxyTrustConfig,
+    locked: PrivacyProxyTrustConfig,
+) -> PrivacyProxyTrustConfig:
+    """Apply an org-locked proxy topology; strictly idempotent for every input."""
+    if locked.mode == "direct_only":
+        return PrivacyProxyTrustConfig(
+            mode="direct_only",
+            proxy_url=None,
+            require_tls_proxy=True,
+            allow_loopback_http_proxy=False,
+            allowed_proxy_hosts=[],
+            proxy_hosts_locked_empty=False,
+            ca_bundle_path=locked.ca_bundle_path,
+        )
+    if effective.mode == "direct_only":
+        # A user layer never configured a proxy: inherit the whole locked topology.
+        return PrivacyProxyTrustConfig(
+            mode="corporate_explicit",
+            proxy_url=locked.proxy_url,
+            require_tls_proxy=locked.require_tls_proxy,
+            allow_loopback_http_proxy=locked.allow_loopback_http_proxy,
+            allowed_proxy_hosts=list(locked.allowed_proxy_hosts),
+            proxy_hosts_locked_empty=locked.proxy_hosts_locked_empty,
+            ca_bundle_path=locked.ca_bundle_path,
+        )
+    if (
+        effective.proxy_hosts_locked_empty
+        or locked.proxy_hosts_locked_empty
+    ):
+        hosts: list[str] = []
+        locked_empty = True
+    elif not locked.allowed_proxy_hosts:
+        hosts = []
+        locked_empty = bool(effective.allowed_proxy_hosts)
+    elif effective.allowed_proxy_hosts:
+        intersection = sorted(
+            set(effective.allowed_proxy_hosts) & set(locked.allowed_proxy_hosts)
+        )
+        hosts = intersection
+        locked_empty = not intersection
+    else:
+        hosts = list(locked.allowed_proxy_hosts)
+        locked_empty = False
+    return PrivacyProxyTrustConfig(
+        mode="corporate_explicit",
+        proxy_url=locked.proxy_url or effective.proxy_url,
+        require_tls_proxy=(
+            effective.require_tls_proxy or locked.require_tls_proxy
+        ),
+        allow_loopback_http_proxy=(
+            effective.allow_loopback_http_proxy
+            and locked.allow_loopback_http_proxy
+        ),
+        allowed_proxy_hosts=hosts,
+        proxy_hosts_locked_empty=locked_empty,
+        ca_bundle_path=locked.ca_bundle_path or effective.ca_bundle_path,
+    )
+
+
 class PrivacyConfig(BaseModel):
     """Privacy Shield policy (default off for ADR-03 backward compatibility)."""
 
@@ -781,6 +934,7 @@ class PrivacyConfig(BaseModel):
     )
     audit: PrivacyAuditConfig = Field(default_factory=PrivacyAuditConfig)
     retention: PrivacyRetentionConfig = Field(default_factory=PrivacyRetentionConfig)
+    proxy: PrivacyProxyTrustConfig = Field(default_factory=PrivacyProxyTrustConfig)
     semantic: PrivacySemanticPolicyConfig = Field(default_factory=PrivacySemanticPolicyConfig)
     watermark_attenuation: Literal["off", "auto", "on"] = "off"
     org_policy_locked_failure: bool = False
@@ -1219,8 +1373,80 @@ def tighten_with_org_policy(effective: PrivacyConfig, locked: PrivacyConfig) -> 
             effective.retention.keep_audit_events or locked.retention.keep_audit_events
         ),
     )
+    update["proxy"] = _tighten_proxy_policy(effective.proxy, locked.proxy)
     update["semantic"] = _tighten_semantic_policy(effective.semantic, locked.semantic)
     return effective.model_copy(update=update)
+
+
+_PROXY_MERGE_FIELDS: tuple[str, ...] = (
+    "mode",
+    "proxy_url",
+    "require_tls_proxy",
+    "allow_loopback_http_proxy",
+    "allowed_proxy_hosts",
+    "proxy_hosts_locked_empty",
+    "ca_bundle_path",
+)
+
+
+def _merge_proxy_configs(
+    state: PrivacyProxyTrustConfig,
+    layer: PrivacyProxyTrustConfig,
+    seen: dict[str, bool],
+) -> PrivacyProxyTrustConfig:
+    """Merge one explicit proxy layer with cross-layer seen tracking (monotonic)."""
+    fields = layer.model_fields_set
+    if not fields:
+        return state
+    data = state.model_dump()
+    if "mode" in fields:
+        data["mode"] = (
+            layer.mode if not seen["mode"] else _tightest_proxy_mode(state.mode, layer.mode)
+        )
+    if "proxy_url" in fields and layer.proxy_url is not None:
+        data["proxy_url"] = layer.proxy_url
+    if "require_tls_proxy" in fields:
+        data["require_tls_proxy"] = (
+            (bool(state.require_tls_proxy) or layer.require_tls_proxy)
+            if seen["require_tls_proxy"]
+            else layer.require_tls_proxy
+        )
+    if "allow_loopback_http_proxy" in fields:
+        data["allow_loopback_http_proxy"] = (
+            (bool(state.allow_loopback_http_proxy) and layer.allow_loopback_http_proxy)
+            if seen["allow_loopback_http_proxy"]
+            else layer.allow_loopback_http_proxy
+        )
+    if "allowed_proxy_hosts" in fields:
+        if not seen["allowed_proxy_hosts"]:
+            data["allowed_proxy_hosts"] = list(layer.allowed_proxy_hosts)
+            data["proxy_hosts_locked_empty"] = layer.proxy_hosts_locked_empty
+        else:
+            current = list(state.allowed_proxy_hosts)
+            incoming = list(layer.allowed_proxy_hosts)
+            if current and incoming:
+                intersection = sorted(set(current) & set(incoming))
+                data["allowed_proxy_hosts"] = intersection
+                if not intersection:
+                    data["proxy_hosts_locked_empty"] = True
+            else:
+                data["allowed_proxy_hosts"] = []
+                data["proxy_hosts_locked_empty"] = True
+    if "proxy_hosts_locked_empty" in fields and layer.proxy_hosts_locked_empty:
+        data["proxy_hosts_locked_empty"] = True
+        data["allowed_proxy_hosts"] = []
+    if "ca_bundle_path" in fields and layer.ca_bundle_path is not None:
+        data["ca_bundle_path"] = layer.ca_bundle_path
+    for key in fields:
+        if key in seen:
+            seen[key] = True
+    if data["mode"] == "direct_only":
+        data["proxy_url"] = None
+        data["allowed_proxy_hosts"] = []
+        data["allow_loopback_http_proxy"] = False
+        data["proxy_hosts_locked_empty"] = False
+        data["require_tls_proxy"] = True
+    return PrivacyProxyTrustConfig.model_validate(data)
 
 
 def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
@@ -1236,6 +1462,7 @@ def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
     allow_seen: dict[str, bool] = {name: False for name in allow_names}
     allow_value: dict[str, bool] = {name: True for name in allow_names}
     nested_seen: dict[tuple[str, str], bool] = {}
+    proxy_seen: dict[str, bool] = {name: False for name in _PROXY_MERGE_FIELDS}
 
     for layer in layers:
         fields = layer.model_fields_set
@@ -1283,6 +1510,8 @@ def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
                     seen=nested_seen,
                 )
                 setattr(result, name, model.model_validate(nested.model_dump()))
+        if "proxy" in fields:
+            result.proxy = _merge_proxy_configs(result.proxy, layer.proxy, proxy_seen)
         if "semantic" in fields:
             result.semantic = _tighten_semantic_policy(layer.semantic, result.semantic)
 
@@ -1298,10 +1527,27 @@ _DEFAULT_ORG_POLICY_NAME = "org_policy.yaml"
 
 
 def org_policy_readonly_path() -> Path:
-    """Return the OS-level read-only organization policy location (never from ``.env``)."""
+    """Return the OS-level read-only organization policy location (never from ``.env``).
+
+    On Windows this asks the shell for the machine-wide ``CSIDL_COMMON_APPDATA``
+    folder (``SHGetFolderPathW``). ``PROGRAMDATA`` is deliberately not consulted:
+    a user-controlled environment variable must not be able to redirect the
+    read-only trust anchor.
+    """
     if os.name == "nt":
-        program_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
-        return Path(program_data) / "VideoScribe" / _DEFAULT_ORG_POLICY_NAME
+        base = os.environ.get("SystemDrive", "C:") + r"\ProgramData"
+        try:
+            import ctypes
+
+            windll = getattr(ctypes, "windll", None)
+            if windll is not None:
+                buffer = ctypes.create_unicode_buffer(260)
+                result = windll.shell32.SHGetFolderPathW(0, 0x0023, 0, 0, buffer)
+                if result == 0 and buffer.value:
+                    base = buffer.value
+        except Exception:
+            base = os.environ.get("SystemDrive", "C:") + r"\ProgramData"
+        return Path(base) / "VideoScribe" / _DEFAULT_ORG_POLICY_NAME
     return Path("/etc/video-scribe") / _DEFAULT_ORG_POLICY_NAME
 
 
@@ -1578,19 +1824,15 @@ def load_config(
         privacy_layers.append(_load_privacy_document(Path(privacy_policy_path)))
     if privacy_overrides:
         privacy_layers.append(PrivacyConfig.model_validate(dict(privacy_overrides)))
-    resolved_org_path, org_explicit = resolve_org_policy_path(org_policy_path)
-    org_locked: PrivacyConfig | None = None
-    org_corrupt = False
-    if org_explicit and resolved_org_path is not None:
-        try:
-            org_locked = _load_privacy_document(resolved_org_path)
-        except (OSError, ValueError, yaml.YAMLError):
-            org_corrupt = True
     merged_privacy = merge_privacy_configs(privacy_layers)
-    if org_corrupt:
+    from video_scribe.privacy.governance import load_active_org_policy_with_status
+
+    org_locked, org_status = load_active_org_policy_with_status(org_policy_path)
+    if org_status.locked_failure:
         merged_privacy = _fail_closed_privacy_config()
     elif org_locked is not None:
         merged_privacy = tighten_with_org_policy(merged_privacy, org_locked)
     data["privacy"] = merged_privacy.model_dump(mode="json")
 
-    return AppConfig.model_validate(data)
+    app = AppConfig.model_validate(data)
+    return app.model_copy(update={"privacy": merged_privacy})

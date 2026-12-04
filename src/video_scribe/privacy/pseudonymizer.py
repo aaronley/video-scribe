@@ -666,6 +666,11 @@ def _scan_text_anomalies(text: str) -> tuple[list[str], list[str], list[str]]:
                 orig_start, orig_end = norm_view.map_span(match.start(), match.end())
                 if text[orig_start:orig_end] != token and token not in malformed:
                     malformed.append(token)
+        for match in _VALID_ESCAPE_RE.finditer(normalized):
+            token = match.group(0)
+            orig_start, orig_end = norm_view.map_span(match.start(), match.end())
+            if text[orig_start:orig_end] != token and token not in malformed_escapes:
+                malformed_escapes.append(token)
 
     for match in _ESCAPE_PREFIX_RE.finditer(text):
         candidate = text[match.start() : match.start() + 120]

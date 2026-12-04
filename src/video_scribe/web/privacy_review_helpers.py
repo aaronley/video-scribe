@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -213,22 +214,67 @@ def finding_payload(finding: PrivacyFinding) -> dict[str, Any]:
     }
 
 
-def load_authorization_rows(store: Any, job_id: str) -> list[dict[str, Any]]:
+def _parse_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _authorization_effective_state(
+    data: Mapping[str, Any], now: datetime
+) -> tuple[str, int]:
+    if data.get("revoked_at_utc"):
+        return "revoked", 0
+    issued = _parse_utc(data.get("issued_at_utc"))
+    expires = _parse_utc(data.get("expires_at_utc"))
+    if expires is None or (issued is not None and issued > now) or expires <= now:
+        return "expired", 0
+    return "active", max(1, int((expires - now).total_seconds()))
+
+
+def load_authorization_rows(
+    store: Any,
+    job_id: str,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> list[dict[str, Any]]:
     with store.session() as connection:
         rows = connection.execute(
             "SELECT * FROM privacy_authorizations WHERE job_id = ? "
             "ORDER BY issued_at_utc ASC, authorization_id ASC",
             (job_id,),
         ).fetchall()
+    now = clock() if clock is not None else datetime.now(UTC)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
     payloads: list[dict[str, Any]] = []
     for row in rows:
         data = dict(row)
+        authoritative = {
+            key: data.get(key)
+            for key in ("issued_at_utc", "expires_at_utc", "revoked_at_utc")
+        }
         try:
-            raw = json.loads(str(data.pop("payload_json", "{}")))
+            raw = json.loads(str(data.pop("payload_json", "{}") or "{}"))
         except ValueError:
             raw = {}
         if isinstance(raw, dict):
-            data.update(raw)
+            for key, value in raw.items():
+                if key in authoritative and authoritative[key] is not None:
+                    continue
+                data[key] = value
+        for key, value in authoritative.items():
+            if value is not None:
+                data[key] = value
+        status, remaining = _authorization_effective_state(data, now)
+        data["effective_status"] = status
+        data["remaining_ttl_sec"] = remaining
         payloads.append(redact_secrets_from_mapping(data))
     return payloads
 

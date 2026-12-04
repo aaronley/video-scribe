@@ -21,12 +21,14 @@ from video_scribe.config import (
     AppConfig,
     PrivacyConfig,
     RecognitionConfig,
+    _fail_closed_privacy_config,
     merge_privacy_configs,
     tighten_with_org_policy,
 )
 from video_scribe.export.pdf import pdf_engine_available
 from video_scribe.ingest.dewarp import DEWARP_MODES
 from video_scribe.pipeline import SelectionValidationError, _accepts_keyword, normalize_roi_norm
+from video_scribe.privacy.governance import load_active_org_policy_with_status
 from video_scribe.recognition.openai_vlm import recognition_is_configured
 from video_scribe.revision import RevisionPatch, default_review_path
 from video_scribe.schemas.export import ExportFormat
@@ -48,6 +50,9 @@ from video_scribe.web.job_models import (
     parse_common_job_options,
     parse_sort_mode,
     resolve_submission_source,
+)
+from video_scribe.web.privacy_governance_views import (
+    sanitize_http_privacy_overrides,
 )
 
 
@@ -74,13 +79,17 @@ def build_job_config(base_config: AppConfig, opts: dict[str, Any]) -> AppConfig:
     new_privacy = base_config.privacy
     privacy_mode = opts.get("privacy_mode")
     privacy_policy = opts.get("privacy_policy")
+    watermark = opts.get("watermark_attenuation")
+    if watermark is not None:
+        watermark = str(watermark).strip().lower() or None
+    if watermark is not None and watermark not in {"off", "auto", "on"}:
+        raise ValueError(f"Invalid watermark attenuation {watermark!r}")
     privacy_requested = bool(
         (isinstance(privacy_mode, str) and privacy_mode.strip())
         or privacy_policy is not None
+        or (watermark is not None and watermark != "off")
     )
     if privacy_requested:
-        from video_scribe.web.privacy_views import load_org_locked_policy
-
         new_privacy = PrivacyConfig.strict_default()
     if isinstance(privacy_mode, str) and privacy_mode.strip():
         try:
@@ -96,15 +105,31 @@ def build_job_config(base_config: AppConfig, opts: dict[str, Any]) -> AppConfig:
             )
         if not isinstance(privacy_policy, dict):
             raise ValueError("privacy_policy must be an inline policy object")
-        inline = PrivacyConfig.model_validate(privacy_policy).model_copy(
-            update={"enabled": True}
-        )
-        new_privacy = merge_privacy_configs([new_privacy, inline])
+        sanitized = sanitize_http_privacy_overrides(privacy_policy)
+        if sanitized:
+            inline = PrivacyConfig.model_validate(sanitized).model_copy(
+                update={"enabled": True}
+            )
+            new_privacy = merge_privacy_configs([new_privacy, inline])
+    if watermark is not None:
+        order = {"off": 0, "auto": 1, "on": 2}
+        current = new_privacy.watermark_attenuation
+        chosen = watermark if order[watermark] >= order[current] else current
+        update: dict[str, Any] = {"watermark_attenuation": chosen}
+        if watermark != "off" or new_privacy.enabled:
+            update["enabled"] = True
+        new_privacy = new_privacy.model_copy(update=update)
     if privacy_requested:
         new_privacy = tighten_with_org_policy(new_privacy, base_config.privacy)
-        locked = load_org_locked_policy()
+    locked, org_status = load_active_org_policy_with_status()
+    if org_status.locked_failure:
+        new_privacy = _fail_closed_privacy_config()
+    elif org_status.locked:
+        if not new_privacy.enabled:
+            new_privacy = PrivacyConfig.strict_default()
         if locked is not None:
             new_privacy = tighten_with_org_policy(new_privacy, locked)
+        new_privacy = new_privacy.model_copy(update={"enabled": True})
 
     return base_config.model_copy(
         update={

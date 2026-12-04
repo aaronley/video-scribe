@@ -18,10 +18,13 @@ from video_scribe.config import (
     PROVIDER_PRESETS,
     AppConfig,
     PrivacyConfig,
+    _fail_closed_privacy_config,
+    tighten_with_org_policy,
 )
 from video_scribe.export.pdf import pdf_engine_available
 from video_scribe.presets import PRESETS_BY_ID, STUDIO_PRESETS, resolve_provider_or_preset
 from video_scribe.privacy import PrivacyGateway, PrivacyPolicyEngine
+from video_scribe.privacy.governance import load_active_org_policy_with_status
 from video_scribe.recognition.openai_vlm import (
     check_vlm_endpoint,
     is_local_endpoint,
@@ -226,7 +229,19 @@ def update_vlm_config(
 
 
 def _active_privacy_config(config: AppConfig) -> PrivacyConfig | None:
-    """Return the privacy policy when it must gate outbound diagnostics."""
+    """Return the privacy policy when it must gate outbound diagnostics.
+
+    The organization policy is re-read on every probe so a lock installed while
+    the long-running Studio process is up still forces the Privacy Gateway.
+    """
+    locked_policy, status = load_active_org_policy_with_status()
+    if status.locked_failure:
+        return _fail_closed_privacy_config()
+    if status.locked:
+        effective = PrivacyConfig.strict_default()
+        if locked_policy is not None:
+            effective = tighten_with_org_policy(effective, locked_policy)
+        return effective.model_copy(update={"enabled": True})
     privacy = config.privacy
     if privacy.enabled or privacy.mode == PrivacyMode.OFFLINE:
         return privacy

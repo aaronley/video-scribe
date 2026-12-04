@@ -22,6 +22,7 @@
 - **O(1) 恒定内存、跨页自愈与屏摄增强**：FFmpeg 流式扫描自动区分翻页（PPT/PDF）与滚动（长网页/文档），抑制粘性导航栏与光标噪点，无缝缝合跨页断裂段落与长表；照片模式支持自然/EXIF 排序、连拍去重、防误裁透视纠偏与屏摄增强。
 - **离线抽检报告与局部回修闭环**：零 VLM 生成中英双语 `inspection_report.html`，支持原帧胶片条溯源、接缝/风险筛选、离线 Mermaid 对照、实时写回批注与按块定向 `revise` 级联重导出。
 - **内置 MCP Server 与一键客户端接入**：`video-scribe mcp install` 一键安全配置 **Claude Desktop / Cursor / Windsurf / OpenCode**（支持自定义非 C 盘 `--data-root`、干跑预览、原子备份合并，**严禁嵌入任何 API Key**），暴露 8 个核心工具、MCP Resources 与实时进度推送。
+- **Privacy Shield 本地隐私防护与企业治理**：全仓唯一 fail-closed 外发网关（`--privacy-mode standard|strict|offline`）、7 语种 PII/凭证/元数据/视觉匿名化、可选纯本地浅灰斜向平铺水印无损洗白（`--watermark-attenuation off|auto|on`）、AES-256-GCM 本地加密可逆假名化、MIT/BSD 原生 PDF/DOCX/PPTX 安全输入适配（零 AGPL）、系统级只读组织锁定策略（`org_policy.yaml` + 可选 SHA-256 完整性钉扎）、显式企业代理信任边界、Z0/Z1 留存清理、无密审计摘要导出以及完整中英双语 Web Studio Privacy Center。
 
 ## 小白零教程 Web Studio v3
 
@@ -69,10 +70,17 @@ video-scribe mcp install --client cursor --data-root E:\VideoScribeData --dry-ru
 video-scribe mcp install --client cursor --data-root E:\VideoScribeData
 ```
 
-### 方式 3 · Docker 全栈一键部署（内置 FFmpeg + Pandoc + Chromium）
+### 方式 3 · Docker 全栈一键部署（内置 FFmpeg + Pandoc + Chromium + Privacy Shield）
 
 ```bash
 docker compose up
+
+# 纯离线无网容器冒烟验证（--network=none · PR-004 / PR-018）
+docker build -t video-scribe:offline .
+docker run --rm --network=none video-scribe:offline \
+  video-scribe privacy policy --json
+docker run --rm --network=none video-scribe:offline \
+  video-scribe privacy scan /app/config/privacy_default.yaml --policy /app/config/privacy_default.yaml --mode offline --json
 ```
 
 ### 方式 4 · CLI 命令行工作流（进阶 / 自动化）
@@ -94,7 +102,24 @@ video-scribe batch-extract course_dir/ -o output/course --subtitles auto --dedup
 # 5. 生成离线抽检报告（实时写回审阅）并按批注定向局部回修
 video-scribe report --work-dir work/<job_id> -o output/report --serve
 video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<job_id>
+
+# 6. Privacy Shield：本地脱敏、浅灰平铺水印无损洗白、无密审计导出与 Z0/Z1 留存清理
+video-scribe extract-images photos/ -o output/photos --privacy-mode strict --watermark-attenuation auto
+video-scribe privacy prepare work/<job_id> --mode strict --watermark-attenuation auto
+video-scribe privacy audit-export --job-id <job_id> --work-root work --format md --output audit_summary.md
+video-scribe privacy cleanup --work-root work --zone all --dry-run --json
 ```
+
+## Privacy Shield 安全边界与局限声明（PR-020）
+
+Video-Scribe 内置 **Privacy Shield**（为保持旧工作流兼容，`config/default.yaml` 默认 `privacy.enabled: false`；一旦经 `--privacy-mode` / `--privacy-policy` / `--watermark-attenuation` / `video-scribe privacy` / Studio Privacy Center 或组织锁定策略启用，立即生效 fail-closed 的 `strict` / `LOCAL_ONLY` 策略）：
+
+- **统一唯一外发网关**：全仓所有出站 HTTP 流量统一收口于 `video_scribe.privacy.gateway`（强制 `trust_env=False`、`follow_redirects=False`、DNS 防重绑定与 TLS 校验、SQLite 原子批准消费与显式企业代理信任边界）；Pandoc 启用 `--sandbox` 与远程资源 URL 剥离，Chromium 注入严格 CSP 与 `--host-resolver-rules`，FFmpeg 拒绝 URI 输入。
+- **企业治理与生命周期闭环**：支持系统级只读组织锁定策略（POSIX `/etc/video-scribe/org_policy.yaml`、Windows `CSIDL_COMMON_APPDATA\VideoScribe\org_policy.yaml`），具备防符号链接/重解析点/全局可写校验、可选 `VIDEO_SCRIBE_ORG_POLICY_SHA256` 完整性钉扎、跨 CLI / Web Studio / MCP / 网关单调不可降级、Z0/Z1 留存窗口过期安全清理与无密无路径 JSON/Markdown 审计摘要导出。
+- **明确的安全边界与局限声明（PR-020）**：
+  - **不保证绝对匿名化**：Privacy Shield 通过本地确定性规则、元数据剥离、视觉遮盖与独立字节校验显著降低泄露风险，但**无法保证绝对匿名化**，亦不构成法律或合规认证。
+  - **隐式 / 隐写水印边界**：`--watermark-attenuation`（`off|auto|on`）仅为面向浅灰斜向平铺水印的纯本地清晰度洗白增强，**绝不宣称能够消除全部隐式水印、取证/隐写标记、屏摄追踪纹理或未知视觉信号**；受保护版权与机密标记仍强制触发 `PROTECTED_MARK` → `BLOCK`。
+  - **尽力而为的安全删除**：Z0/Z1 留存清理中的用户态零字节覆写删除在 SSD 磨损均衡介质、写时复制（CoW）文件系统、系统快照或外部备份上属尽力而为，不保证物理介质级销毁。对外分享脱敏 Z1 产物前请务必人工复核。
 
 ## 安装与环境准备
 
@@ -106,6 +131,9 @@ video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<job_id>
     - `pandoc` — 导出带原生可编辑 OMML 公式的 `.docx` 时推荐（缺失时回退 `python-docx`）
     - 本机 Chromium / Edge / Chrome — 离线生成高保真 PDF 并将 Mermaid 图表渲染进 `.docx`
     - `pip install "video-scribe[heic]"` — 可选 iPhone `.heic` / `.heif` 照片支持
+    - `pip install "video-scribe[privacy]"` — 可选 AES-256-GCM 本地加密可逆假名化（`cryptography`，Apache-2.0/BSD）
+    - `pip install "video-scribe[docs]"` — 可选 MIT/BSD 原生 PDF/DOCX/PPTX 安全输入适配（`pypdf` / `pdfplumber` / `python-pptx`，零 AGPL）
+    - `pip install "video-scribe[ocr]"` — 可选纯本地轻量 OCR（`rapidocr-onnxruntime`）
 
 ```bash
 # 从 PyPI 安装
@@ -132,7 +160,8 @@ uv sync --extra dev
 | 屏摄优化与纠偏 | `--enhance auto\|on\|off`、`--dewarp auto\|on\|off`、`--dedup-burst` | 仅对派生图表与通过安全门禁的翻拍页生效 |
 | 图表导出控制 | `--diagram-mode hybrid\|crop\|mermaid`、`--no-render-mermaid`、`--mermaid-svg` | Word / PDF 内嵌原生 Mermaid PNG，Markdown 附带净化 SVG |
 | 字幕 / ASR 旁注 | `batch-extract --subtitles auto` / `--asr-model whisper-1` | 匹配同名字幕或转写音频，缓存并按时间戳对齐 |
-| 合成基准回归 | `uv run video-scribe benchmark --json` | 覆盖翻页、滚动、摩尔纹翻拍与复杂跨页长表，零 API 消耗 |
+| 合成基准回归 | `uv run video-scribe benchmark --json` | 8 场景（翻页、滚动、摩尔纹翻拍、复杂长表及 `privacy_pii_video` / `privacy_protected_photo`），零 API 消耗 |
+| 隐私防护与企业治理 | `video-scribe privacy {scan,prepare,status,approve,revoke,restore,cleanup,audit-export,policy}` | Fail-closed 本地脱敏、`--watermark-attenuation off\|auto\|on`、组织锁定策略、Z0/Z1 留存清理与无密审计导出 |
 
 ## 开发与测试
 
@@ -162,6 +191,7 @@ uv run pytest tests/unit tests/adversarial tests/integration
   - 轻量 Web Studio、HEIC/4K 批量抓帧与离线 Sidecar：[docs/architecture/12-phase11-evolution-contract.md](docs/architecture/12-phase11-evolution-contract.md)
   - MCP Server、Docker 全栈镜像与 Web Studio v2 回修闭环：[docs/architecture/13-phase12-mcp-docker-studio-contract.md](docs/architecture/13-phase12-mcp-docker-studio-contract.md)
   - Web Studio v3 零教程交互、PDF/Obsidian/Notion 导出、C 盘保护与 MCP 一键接入：[docs/architecture/14-phase13-studio-v3-export-mcp-contract.md](docs/architecture/14-phase13-studio-v3-export-mcp-contract.md)
+  - Privacy Shield 全阶段契约（P0–P4 / P3.1）：[docs/architecture/19-privacy-shield-p0-contract.md](docs/architecture/19-privacy-shield-p0-contract.md)、[26-privacy-shield-p3_1-contract.md](docs/architecture/26-privacy-shield-p3_1-contract.md)、[27-privacy-shield-p4-contract.md](docs/architecture/27-privacy-shield-p4-contract.md)
 - **协作与工程规范**：
   - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
   - 安全策略：[SECURITY.md](SECURITY.md)

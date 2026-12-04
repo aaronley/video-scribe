@@ -38,7 +38,7 @@ from video_scribe.schemas.privacy import (
 )
 from video_scribe.schemas.video import DetectorCheckpoint, KeyframeRecord, MotionMode
 
-SCHEMA_VERSION: int = 5
+SCHEMA_VERSION: int = 6
 
 _BASELINE_DDL: tuple[str, ...] = (
     """
@@ -265,7 +265,8 @@ _PRIVACY_TABLE_DDL: tuple[str, ...] = (
         job_id TEXT NOT NULL,
         event_type TEXT NOT NULL CHECK (event_type IN (
             'INSPECT', 'VALIDATE', 'APPROVE', 'DISPATCH', 'COMMITTED',
-            'DENY', 'REVOKE', 'RESTORE', 'UNKNOWN_REQUEST_OUTCOME'
+            'DENY', 'REVOKE', 'RESTORE', 'UNKNOWN_REQUEST_OUTCOME',
+            'EXPIRE', 'CLEANUP'
         )),
         decision TEXT,
         purpose TEXT,
@@ -348,6 +349,52 @@ def _apply_privacy_p3_mapping_version(connection: sqlite3.Connection) -> None:
         )
 
 
+def _apply_privacy_p4_audit_lifecycle_events(connection: sqlite3.Connection) -> None:
+    """v6: allow EXPIRE/CLEANUP audit events via a transactional table rebuild."""
+    connection.execute(
+        """
+        CREATE TABLE privacy_audit_events_v6 (
+            event_id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            event_type TEXT NOT NULL CHECK (event_type IN (
+                'INSPECT', 'VALIDATE', 'APPROVE', 'DISPATCH', 'COMMITTED',
+                'DENY', 'REVOKE', 'RESTORE', 'UNKNOWN_REQUEST_OUTCOME',
+                'EXPIRE', 'CLEANUP'
+            )),
+            decision TEXT,
+            purpose TEXT,
+            destination_id TEXT,
+            policy_fingerprint TEXT NOT NULL,
+            request_sha256 TEXT,
+            approval_id TEXT,
+            reason_codes_json TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL,
+            FOREIGN KEY (job_id) REFERENCES privacy_jobs(job_id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        "INSERT INTO privacy_audit_events_v6 "
+        "(event_id, job_id, event_type, decision, purpose, destination_id, "
+        " policy_fingerprint, request_sha256, approval_id, reason_codes_json, "
+        " created_at_utc) "
+        "SELECT event_id, job_id, event_type, decision, purpose, destination_id, "
+        " policy_fingerprint, request_sha256, approval_id, reason_codes_json, "
+        " created_at_utc FROM privacy_audit_events"
+    )
+    connection.execute("DROP TABLE privacy_audit_events")
+    connection.execute(
+        "ALTER TABLE privacy_audit_events_v6 RENAME TO privacy_audit_events"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_privacy_audit_job_time "
+        "ON privacy_audit_events (job_id, created_at_utc)"
+    )
+    violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        raise StateStoreError("privacy_audit_events rebuild violated a foreign key")
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -373,6 +420,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version=5,
         name="privacy_p3_mapping_version",
         apply=_apply_privacy_p3_mapping_version,
+    ),
+    SchemaMigration(
+        version=6,
+        name="privacy_p4_audit_lifecycle_events",
+        apply=_apply_privacy_p4_audit_lifecycle_events,
     ),
 )
 
@@ -407,6 +459,39 @@ def _load_payload(  # noqa: UP047 - PEP 695 syntax is unavailable on Python 3.11
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _parse_utc(value: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp (``Z``, microseconds, offsets) into UTC."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _parse_reason_codes(value: Any) -> list[ReasonCode | str]:
+    """Decode stored reason codes, preserving free-form retention tags."""
+    try:
+        raw = json.loads(value) if value else []
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    codes: list[ReasonCode | str] = []
+    for item in raw:
+        try:
+            codes.append(ReasonCode(str(item)))
+        except ValueError:
+            codes.append(str(item))
+    return codes
 
 
 def _unlink_missing(path: Path) -> None:
@@ -1420,6 +1505,17 @@ class JobStore:
             )
             return True
 
+    def list_privacy_authorizations(self, job_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT authorization_id, job_id, source_classification, grantor_role, "
+                "issued_at_utc, expires_at_utc, revoked_at_utc "
+                "FROM privacy_authorizations WHERE job_id = ? "
+                "ORDER BY issued_at_utc, authorization_id",
+                (job_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def save_privacy_artifact_ref(
         self,
         artifact: SanitizedArtifactRef,
@@ -1765,6 +1861,17 @@ class JobStore:
             mac_hex=str(row["mac_hex"]),
         )
 
+    def list_privacy_approvals(self, job_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT approval_id, job_id, purpose, destination_id, model_id, "
+                "authorization_id, dispatch_state, issued_at_utc, expires_at_utc, "
+                "consumed_at_utc FROM privacy_approvals WHERE job_id = ? "
+                "ORDER BY issued_at_utc, approval_id",
+                (job_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def transition_approval_state(
         self,
         approval_id: str,
@@ -1792,6 +1899,132 @@ class JobStore:
                 "UPDATE privacy_approvals SET dispatch_state = ? "
                 "WHERE job_id = ? AND dispatch_state IN ('ISSUED', 'DISPATCHING')",
                 (str(state), job_id),
+            )
+            return int(cursor.rowcount)
+
+    def revoke_privacy_authorizations_and_approvals(
+        self,
+        job_id: str,
+        *,
+        authorization_id: str | None = None,
+        revoked_at_utc: str | None = None,
+    ) -> tuple[int, int]:
+        """Revoke authorizations and pending approvals in one transaction.
+
+        Both the SQL ``revoked_at_utc`` column and the JSON payload mirror are
+        updated, so no reader can observe a stale unrevoked authorization.
+        """
+        timestamp = revoked_at_utc or utc_now_iso()
+        auth_sql = (
+            "SELECT authorization_id, payload_json FROM privacy_authorizations "
+            "WHERE job_id = ? AND revoked_at_utc IS NULL"
+        )
+        auth_params: list[Any] = [job_id]
+        if authorization_id is not None:
+            auth_sql += " AND authorization_id = ?"
+            auth_params.append(str(authorization_id))
+        approval_sql = (
+            "UPDATE privacy_approvals SET dispatch_state = 'REVOKED' "
+            "WHERE job_id = ? AND dispatch_state IN ('ISSUED', 'DISPATCHING')"
+        )
+        approval_params: list[Any] = [job_id]
+        if authorization_id is not None:
+            approval_sql += " AND authorization_id = ?"
+            approval_params.append(str(authorization_id))
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(auth_sql, tuple(auth_params)).fetchall()
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except (TypeError, ValueError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                payload["revoked_at_utc"] = timestamp
+                connection.execute(
+                    "UPDATE privacy_authorizations SET revoked_at_utc = ?, "
+                    "payload_json = ? WHERE authorization_id = ?",
+                    (
+                        timestamp,
+                        json.dumps(payload, sort_keys=True, separators=(",", ":")),
+                        str(row["authorization_id"]),
+                    ),
+                )
+            cursor = connection.execute(approval_sql, tuple(approval_params))
+            return len(rows), int(cursor.rowcount)
+
+    def expire_stale_privacy_approvals(
+        self,
+        job_id: str,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        now_utc: str | None = None,
+    ) -> int:
+        """Mark ISSUED approvals whose expiry has passed as EXPIRED.
+
+        Comparison is done in Python on parsed UTC instants; unparseable expiry
+        values are treated as expired (fail closed). An ``EXPIRE`` audit event is
+        appended only when the job row exists, because the audit table cascades
+        from ``privacy_jobs``.
+        """
+        if now_utc is not None:
+            now = _parse_utc(now_utc) or datetime.now(UTC)
+        elif clock is not None:
+            now = clock()
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=UTC)
+            now = now.astimezone(UTC)
+        else:
+            now = datetime.now(UTC)
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT approval_id, expires_at_utc FROM privacy_approvals "
+                "WHERE job_id = ? AND dispatch_state = 'ISSUED'",
+                (job_id,),
+            ).fetchall()
+            expired: list[str] = []
+            for row in rows:
+                parsed = _parse_utc(str(row["expires_at_utc"] or ""))
+                if parsed is None or parsed <= now:
+                    expired.append(str(row["approval_id"]))
+            if not expired:
+                return 0
+            placeholders = ",".join("?" for _ in expired)
+            cursor = connection.execute(
+                f"UPDATE privacy_approvals SET dispatch_state = 'EXPIRED' "
+                f"WHERE approval_id IN ({placeholders}) AND dispatch_state = 'ISSUED'",
+                tuple(expired),
+            )
+            count = int(cursor.rowcount)
+            job = connection.execute(
+                "SELECT policy_fingerprint FROM privacy_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if count and job is not None:
+                self.append_privacy_audit_event(
+                    job_id=job_id,
+                    event_type="EXPIRE",
+                    policy_fingerprint=str(job["policy_fingerprint"]),
+                    reason_codes=(ReasonCode.APPROVAL_EXPIRED,),
+                    created_at_utc=now.isoformat(timespec="seconds"),
+                )
+            return count
+
+    def update_privacy_job_state(self, job_id: str, state: str) -> bool:
+        """Update only the lifecycle state and timestamp (never the snapshot)."""
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE privacy_jobs SET state = ?, updated_at = ? WHERE job_id = ?",
+                (str(state), utc_now_iso(), job_id),
+            )
+            return int(cursor.rowcount) == 1
+
+    def clear_privacy_audit_events(self, job_id: str) -> int:
+        """Delete every audit event for *job_id* (opt-out retention cleanup)."""
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM privacy_audit_events WHERE job_id = ?",
+                (job_id,),
             )
             return int(cursor.rowcount)
 
@@ -1855,12 +2088,9 @@ class JobStore:
         events: list[dict[str, Any]] = []
         for row in rows:
             record = dict(row)
-            try:
-                record["reason_codes"] = [
-                    ReasonCode(code) for code in json.loads(record["reason_codes_json"])
-                ]
-            except (TypeError, ValueError):
-                record["reason_codes"] = []
+            record["reason_codes"] = _parse_reason_codes(
+                record.get("reason_codes_json")
+            )
             record.pop("reason_codes_json", None)
             events.append(record)
         return events

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 
 import typer
 
@@ -15,13 +17,12 @@ from video_scribe.config import (
     AppConfig,
     PrivacyConfig,
     _fail_closed_privacy_config,
-    _load_privacy_document,
     load_config,
     merge_privacy_configs,
-    resolve_org_policy_path,
     tighten_with_org_policy,
 )
 from video_scribe.privacy import PrivacyError
+from video_scribe.privacy.governance import load_active_org_policy_with_status
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     PrivacyDecision,
@@ -55,14 +56,11 @@ privacy_app = typer.Typer(
 
 
 def load_org_locked_policy() -> PrivacyConfig | None:
-    """Load the effective org lock. Corrupt/missing forced locks fail closed."""
-    path, _explicit = resolve_org_policy_path()
-    if path is None:
-        return None
-    try:
-        return _load_privacy_document(path)
-    except Exception:
+    """Load the org lock through the single hardened governance entry point."""
+    policy, status = load_active_org_policy_with_status()
+    if status.locked_failure:
         return _fail_closed_privacy_config()
+    return policy
 
 
 def resolve_cli_privacy_config(
@@ -71,9 +69,25 @@ def resolve_cli_privacy_config(
     privacy_mode: str | None = None,
     privacy_policy: Path | None = None,
     privacy_auth: Path | None = None,
+    watermark_attenuation: str | None = None,
 ) -> PrivacyConfig:
     """Start from fail-closed defaults and monotonically tighten."""
-    if not (privacy_mode or privacy_policy or privacy_auth):
+    normalized_watermark: str | None = None
+    if watermark_attenuation is not None:
+        normalized_watermark = str(watermark_attenuation).strip().lower()
+        if normalized_watermark not in {"off", "auto", "on"}:
+            raise ValueError(
+                f"invalid watermark attenuation: {watermark_attenuation!r}"
+            )
+    if not (
+        privacy_mode
+        or privacy_policy
+        or privacy_auth
+        or watermark_attenuation is not None
+    ):
+        locked = load_org_locked_policy()
+        if locked is not None:
+            return tighten_with_org_policy(base_config.privacy, locked)
         return base_config.privacy
     effective = (
         base_config.privacy
@@ -81,6 +95,8 @@ def resolve_cli_privacy_config(
         else PrivacyConfig.strict_default()
     )
     if privacy_policy is not None:
+        from video_scribe.config import _load_privacy_document
+
         effective = merge_privacy_configs(
             [effective, _load_privacy_document(Path(privacy_policy))]
         )
@@ -90,6 +106,17 @@ def resolve_cli_privacy_config(
             raise ValueError(f"invalid privacy mode: {privacy_mode!r}")
         effective = effective.model_copy(
             update={"enabled": True, "mode": PrivacyMode(mode)}
+        )
+    if normalized_watermark is not None:
+        order = {"off": 0, "auto": 1, "on": 2}
+        current = effective.watermark_attenuation
+        chosen = (
+            normalized_watermark
+            if order[normalized_watermark] >= order[current]
+            else current
+        )
+        effective = effective.model_copy(
+            update={"enabled": True, "watermark_attenuation": chosen}
         )
     locked = load_org_locked_policy()
     if locked is not None:
@@ -262,6 +289,13 @@ def prepare(
     mode: Annotated[
         str, typer.Option("--mode", help="standard | strict | offline")
     ] = "strict",
+    watermark_attenuation: Annotated[
+        str | None,
+        typer.Option(
+            "--watermark-attenuation",
+            help="Watermark attenuation: off, auto, on",
+        ),
+    ] = None,
     job_id: Annotated[
         str | None, typer.Option("--job-id", help="Job id (defaults to directory name)")
     ] = None,
@@ -276,7 +310,10 @@ def prepare(
     root = work_root or (target.parent if target.is_dir() else target.parent)
     try:
         config = resolve_cli_privacy_config(
-            _load_base_config(), privacy_mode=mode, privacy_policy=policy
+            _load_base_config(),
+            privacy_mode=mode,
+            privacy_policy=policy,
+            watermark_attenuation=watermark_attenuation,
         )
         payload = prepare_job_privacy(root, resolved_job, privacy_config=config)
     except (ValueError, FileNotFoundError, PrivacyError) as exc:
@@ -297,6 +334,19 @@ def status(
     """Show local privacy state for a job."""
     try:
         payload = get_job_privacy_payload(work_root, job_id)
+        policy_summary = get_effective_privacy_policy_payload(None)
+        for key in (
+            "org_policy_locked",
+            "org_policy_locked_failure",
+            "org_policy_source",
+            "org_policy_sha256",
+            "org_policy_fingerprint",
+            "org_locked_watermark_attenuation",
+            "watermark_attenuation",
+            "proxy",
+            "retention",
+        ):
+            payload.setdefault(key, policy_summary.get(key))
     except (ValueError, FileNotFoundError, PrivacyError) as exc:
         stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
         raise typer.Exit(code=exit_code_for_privacy_error(exc)) from exc
@@ -469,6 +519,154 @@ def restore(
         "missing_placeholders": list(validation.missing_placeholders),
     }
     _emit(payload, as_json=as_json)
+
+
+@privacy_app.command("cleanup")
+def cleanup(
+    job_id: Annotated[
+        str | None, typer.Option("--job-id", help="Clean one job (default: whole root)")
+    ] = None,
+    work_root: Annotated[
+        Path, typer.Option("--work-root", help="Job work root directory")
+    ] = Path("work"),
+    zone: Annotated[
+        str, typer.Option("--zone", help="Retention zone: z0, z1, all")
+    ] = "all",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Plan only; delete nothing")
+    ] = False,
+    force: Annotated[
+        bool, typer.Option("--force", help="Ignore the retention window")
+    ] = False,
+    policy: Annotated[Path | None, typer.Option("--policy", help="Privacy policy YAML")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON")] = False,
+) -> None:
+    """Apply Z0/Z1 retention cleanup locally; never issues a network request."""
+    from video_scribe.web.privacy_governance_views import (
+        cleanup_job_privacy_payload,
+        cleanup_work_root_privacy_payload,
+    )
+
+    try:
+        privacy_config = (
+            resolve_cli_privacy_config(_load_base_config(), privacy_policy=policy)
+            if policy is not None
+            else None
+        )
+        if job_id:
+            payload = cleanup_job_privacy_payload(
+                work_root,
+                job_id,
+                zone=zone,
+                dry_run=dry_run,
+                force=force,
+                privacy_config=privacy_config,
+            )
+        else:
+            payload = cleanup_work_root_privacy_payload(
+                work_root,
+                zone=zone,
+                dry_run=dry_run,
+                force=force,
+                privacy_config=privacy_config,
+            )
+    except (ValueError, FileNotFoundError, PrivacyError) as exc:
+        stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
+        raise typer.Exit(code=exit_code_for_privacy_error(exc)) from exc
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2, default=str))
+        return
+    console.print(
+        f"[bold]dry_run:[/bold] {payload.get('dry_run')} "
+        f"[bold]zone:[/bold] {payload.get('requested_zone')}"
+    )
+    if payload.get("job_id"):
+        console.print(f"[bold]job_id:[/bold] {payload['job_id']}")
+    else:
+        console.print(f"[bold]jobs:[/bold] {len(payload.get('jobs') or ())}")
+    console.print(f"[dim]{payload.get('deletion_limitation_note', '')}[/dim]")
+
+
+def _audit_export_target(
+    output: Path, *, work_root: Path, job_id: str
+) -> Path:
+    target = Path(output).expanduser()
+    if target.is_symlink():
+        raise ValueError("refusing to write audit export through a symlink")
+    current = target.parent
+    while True:
+        if current.is_symlink():
+            raise ValueError("refusing to write audit export through a symlink")
+        if current.parent == current:
+            break
+        current = current.parent
+    root = Path(work_root).resolve()
+    job_dir = (root / job_id).resolve()
+    target_abs = target.parent.resolve() / target.name
+    if target_abs == job_dir or job_dir in target_abs.parents:
+        raise ValueError("refusing to write audit export inside the job directory")
+    if not target.parent.is_dir():
+        raise FileNotFoundError(f"output directory not found: {target.parent}")
+    return target_abs
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    tmp = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+@privacy_app.command("audit-export")
+def audit_export(
+    job_id: Annotated[str, typer.Option("--job-id", help="Job id")],
+    work_root: Annotated[
+        Path, typer.Option("--work-root", help="Job work root directory")
+    ] = Path("work"),
+    format: Annotated[
+        str, typer.Option("--format", help="Export format: json or md")
+    ] = "json",
+    output: Annotated[
+        Path | None, typer.Option("--output", help="Write the export to this path")
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON")] = False,
+) -> None:
+    """Export a body-free, secret-free privacy audit summary."""
+    from video_scribe.web.privacy_governance_views import (
+        export_job_privacy_audit_payload,
+    )
+
+    try:
+        payload = export_job_privacy_audit_payload(work_root, job_id, fmt=format)
+        if output is not None:
+            target = _audit_export_target(output, work_root=work_root, job_id=job_id)
+            _atomic_write_text(target, str(payload["content"]))
+            result = {
+                "job_id": payload["job_id"],
+                "format": payload["format"],
+                "output": str(target),
+                "bytes": len(str(payload["content"]).encode("utf-8")),
+            }
+            typer.echo(json.dumps(result, indent=2, default=str))
+            return
+    except (ValueError, FileNotFoundError, PrivacyError) as exc:
+        stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
+        raise typer.Exit(code=exit_code_for_privacy_error(exc)) from exc
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2, default=str))
+        return
+    typer.echo(str(payload["content"]))
 
 
 @privacy_app.command("policy")

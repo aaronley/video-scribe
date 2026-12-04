@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from video_scribe.config import PrivacyAuditConfig
 from video_scribe.privacy.models import PrivacyDecision
@@ -21,6 +23,19 @@ AUDIT_EVENT_TYPES: tuple[str, ...] = (
     "REVOKE",
     "RESTORE",
     "UNKNOWN_REQUEST_OUTCOME",
+    "EXPIRE",
+    "CLEANUP",
+)
+
+_PATH_REDACTION = "[REDACTED:PATH]"
+_PATH_REDACTION_RULES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"file://[^\s\"'<>|]+"),
+    re.compile(r"\\\\[^\s\"'<>|]+"),
+    re.compile(r"[A-Za-z]:[\\/][^\s\"'<>|]*"),
+    re.compile(
+        r"(?<![A-Za-z0-9_])/(?:Users|home|tmp|var|etc|root|opt|private|mnt|data|srv|Volumes)/"
+        r"[^\s\"'<>|]*"
+    ),
 )
 
 _REDACTION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -158,10 +173,304 @@ def build_job_audit_summary(store: JobStore, job_id: str) -> dict[str, Any]:
     }
 
 
+def _scrub_local_paths(text: str) -> str:
+    """Mask local filesystem paths so audit exports never leak host layout."""
+    scrubbed = str(text or "")
+    for pattern in _PATH_REDACTION_RULES:
+        scrubbed = pattern.sub(_PATH_REDACTION, scrubbed)
+    return scrubbed
+
+
+def _scrub_export_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _scrub_local_paths(redact_secrets_from_text(value))
+    if isinstance(value, dict):
+        return {
+            _scrub_local_paths(redact_secrets_from_text(str(key))): _scrub_export_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_scrub_export_value(item) for item in value]
+    return value
+
+
+def sanitize_audit_export_payload(value: Any, *, max_chars: int | None = None) -> Any:
+    """Recursively redact secrets and local filesystem paths from export data."""
+    sanitized = _scrub_export_value(value)
+    if max_chars is not None:
+        return _truncate_export_value(sanitized, max_chars)
+    return sanitized
+
+
+def _truncate_export_value(value: Any, max_chars: int) -> Any:
+    if isinstance(value, str):
+        return redact_secrets_from_text(value, max_chars=max_chars)
+    if isinstance(value, dict):
+        return {
+            key: _truncate_export_value(item, max_chars) for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_truncate_export_value(item, max_chars) for item in value]
+    return value
+
+
+def _parse_export_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    candidate = value.strip()
+    if candidate.endswith(("Z", "z")):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _counts(values: Sequence[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _authorization_summary(
+    authorizations: Sequence[dict[str, Any]], now: datetime
+) -> dict[str, Any]:
+    active = 0
+    expired = 0
+    revoked = 0
+    grantor_roles: list[str] = []
+    for authorization in authorizations:
+        role = str(authorization.get("grantor_role") or "")
+        if role:
+            grantor_roles.append(role)
+        if authorization.get("revoked_at_utc"):
+            revoked += 1
+            continue
+        expires = _parse_export_utc(authorization.get("expires_at_utc"))
+        if expires is None or expires <= now:
+            expired += 1
+        else:
+            active += 1
+    return {
+        "total": len(authorizations),
+        "active": active,
+        "expired": expired,
+        "revoked": revoked,
+        "grantor_roles": _counts(grantor_roles),
+    }
+
+
+def _approval_summary(approvals: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    states: list[str] = []
+    destinations: list[str] = []
+    for approval in approvals:
+        states.append(str(approval.get("dispatch_state") or ""))
+        destination = approval.get("destination_id")
+        if destination:
+            destinations.append(str(destination))
+    return {
+        "total": len(approvals),
+        "dispatch_state_counts": _counts([state for state in states if state]),
+        "destination_ids": sorted(set(destinations)),
+    }
+
+
+def _org_policy_export(org_policy_status: Any) -> dict[str, Any]:
+    if org_policy_status is None:
+        return {"present": False}
+    source = getattr(org_policy_status, "source", None)
+    return {
+        "present": True,
+        "source": str(getattr(source, "value", source or "")),
+        "locked": bool(getattr(org_policy_status, "locked", False)),
+        "locked_failure": bool(getattr(org_policy_status, "locked_failure", False)),
+        "integrity_pinned": bool(getattr(org_policy_status, "integrity_pinned", False)),
+        "sha256": getattr(org_policy_status, "sha256", None),
+        "policy_fingerprint": getattr(org_policy_status, "policy_fingerprint", None),
+        "error_code": getattr(org_policy_status, "error_code", None),
+    }
+
+
+def _retention_export(job: dict[str, Any]) -> dict[str, Any]:
+    snapshot = job.get("policy_snapshot") or {}
+    retention = snapshot.get("retention") if isinstance(snapshot, dict) else None
+    if not isinstance(retention, dict):
+        return {}
+    return {
+        "z0_retention_days": retention.get("z0_retention_days"),
+        "z1_retention_days": retention.get("z1_retention_days"),
+        "keep_audit_events": retention.get("keep_audit_events"),
+    }
+
+
+def _event_export(event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "event_type": event.get("event_type"),
+        "decision": event.get("decision"),
+        "purpose": event.get("purpose"),
+        "destination_id": event.get("destination_id"),
+        "policy_fingerprint": event.get("policy_fingerprint"),
+        "request_sha256": event.get("request_sha256"),
+        "approval_id": event.get("approval_id"),
+        "reason_codes": list(event.get("reason_codes") or ()),
+        "created_at_utc": event.get("created_at_utc"),
+    }
+
+
+def _markdown_cell(value: Any) -> str:
+    text = "" if value is None else str(value)
+    return text.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _render_markdown(summary: dict[str, Any]) -> str:
+    lines = [
+        "# Privacy Audit Summary",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        f"| Schema version | {_markdown_cell(summary['schema_version'])} |",
+        f"| Exported at (UTC) | {_markdown_cell(summary['exported_at_utc'])} |",
+        f"| Job ID | {_markdown_cell(summary['job_id'])} |",
+        f"| Privacy mode | {_markdown_cell(summary['privacy_mode'])} |",
+        f"| State | {_markdown_cell(summary['state'])} |",
+        f"| Source classification | {_markdown_cell(summary['source_classification'])} |",
+        f"| Policy fingerprint | {_markdown_cell(summary['policy_fingerprint'])} |",
+        "",
+        "## Event counts",
+        "",
+        "| Event type | Count |",
+        "| --- | --- |",
+    ]
+    for event_type, count in summary["event_counts"].items():
+        lines.append(f"| {_markdown_cell(event_type)} | {count} |")
+    if not summary["event_counts"]:
+        lines.append("| (none) | 0 |")
+    lines.extend(
+        [
+            "",
+            "## Decision counts",
+            "",
+            "| Decision | Count |",
+            "| --- | --- |",
+        ]
+    )
+    for decision, count in summary["decision_counts"].items():
+        lines.append(f"| {_markdown_cell(decision)} | {count} |")
+    if not summary["decision_counts"]:
+        lines.append("| (none) | 0 |")
+    lines.extend(
+        [
+            "",
+            "## Authorizations",
+            "",
+            f"- Total: {summary['authorization_summary']['total']}",
+            f"- Active: {summary['authorization_summary']['active']}",
+            f"- Expired: {summary['authorization_summary']['expired']}",
+            f"- Revoked: {summary['authorization_summary']['revoked']}",
+            "",
+            "## Approvals",
+            "",
+            f"- Total: {summary['approval_summary']['total']}",
+        ]
+    )
+    for state, count in summary["approval_summary"]["dispatch_state_counts"].items():
+        lines.append(f"- {_markdown_cell(state)}: {count}")
+    destinations = summary["approval_summary"]["destination_ids"]
+    if destinations:
+        lines.append(f"- Destination IDs: {', '.join(_markdown_cell(d) for d in destinations)}")
+    events = summary.get("events")
+    if events:
+        lines.extend(
+            [
+                "",
+                "## Events",
+                "",
+                "| Created at (UTC) | Event | Decision | Purpose | Destination | Reason codes |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for event in events:
+            lines.append(
+                "| "
+                + " | ".join(
+                    _markdown_cell(cell)
+                    for cell in (
+                        event.get("created_at_utc"),
+                        event.get("event_type"),
+                        event.get("decision"),
+                        event.get("purpose"),
+                        event.get("destination_id"),
+                        ", ".join(str(code) for code in event.get("reason_codes") or ()),
+                    )
+                )
+                + " |"
+            )
+    lines.extend(["", "## Limitation", "", summary["limitation_statement"], ""])
+    return "\n".join(lines)
+
+
+def export_job_audit_summary(
+    store: JobStore,
+    job_id: str,
+    *,
+    format: Literal["json", "markdown"] = "json",
+    include_events: bool = True,
+    org_policy_status: Any = None,
+    clock: Callable[[], datetime] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Build a body-free, secret-free audit export for ``job_id``."""
+    store.expire_stale_privacy_approvals(job_id, clock=clock)
+    now = clock() if clock is not None else datetime.now(UTC)
+    job = store.load_privacy_job(job_id) or {}
+    events = store.list_privacy_audit_events(job_id)
+    event_types = [str(event.get("event_type") or "") for event in events]
+    decisions = [str(event.get("decision") or "") for event in events if event.get("decision")]
+    summary: dict[str, Any] = {
+        "schema_version": "1.0",
+        "exported_at_utc": now.astimezone(UTC).isoformat(timespec="seconds"),
+        "job_id": job_id,
+        "privacy_mode": job.get("privacy_mode"),
+        "state": job.get("state"),
+        "source_classification": job.get("source_classification"),
+        "policy_fingerprint": job.get("policy_fingerprint"),
+        "org_policy": _org_policy_export(org_policy_status),
+        "event_counts": _counts([event for event in event_types if event]),
+        "decision_counts": _counts(decisions),
+        "authorization_summary": _authorization_summary(
+            store.list_privacy_authorizations(job_id), now
+        ),
+        "approval_summary": _approval_summary(store.list_privacy_approvals(job_id)),
+        "retention_policy": _retention_export(job),
+        "limitation_statement": (
+            "PR-020: audit exports contain metadata only; payload bodies, decryption "
+            "keys and local filesystem paths are never included. Secure deletion is "
+            "best-effort on SSD, copy-on-write and journaling filesystems."
+        ),
+    }
+    if include_events:
+        summary["events"] = sanitize_audit_export_payload(
+            [_event_export(event) for event in events]
+        )
+    summary = sanitize_audit_export_payload(summary)
+    if format == "json":
+        rendered = json.dumps(summary, indent=2, sort_keys=True)
+    elif format == "markdown":
+        rendered = _render_markdown(summary)
+    else:
+        raise ValueError(f"unsupported audit export format {format!r}")
+    return summary, rendered
+
+
 __all__ = [
     "AUDIT_EVENT_TYPES",
     "PrivacyAuditLogger",
     "build_job_audit_summary",
+    "export_job_audit_summary",
     "redact_secrets_from_mapping",
     "redact_secrets_from_text",
+    "sanitize_audit_export_payload",
 ]

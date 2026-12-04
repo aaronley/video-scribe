@@ -77,3 +77,11 @@ retention:
   z0_retention_days: 30
   z1_retention_days: 7
   keep_audit_events: true
+
+# Proxy trust boundary. The strict default is direct-only: no proxy is used and
+# any proxy configuration coming from a lower-precedence layer is discarded.
+# Corporate deployments opt in explicitly with `mode: corporate_explicit` plus
+# an https proxy URL and an explicit host allowlist (see the P4 contract).
+proxy:
+  mode: direct_only
+

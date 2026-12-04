@@ -91,19 +91,25 @@ def _pipeline(
     privacy_mode: str | None = None,
     privacy_policy: Path | None = None,
     privacy_auth: Path | None = None,
+    watermark_attenuation: str | None = None,
 ) -> VideoScribePipeline:
     """Build a pipeline whose progress lines stay off stdout when JSON is requested."""
     progress_console = stderr_console if progress_to_stderr else console
     base = _load_config(config_path, recognition_overrides=recognition_overrides)
     privacy_overrides: dict[str, object] | None = None
     privacy_authorization = None
-    if privacy_mode or privacy_policy or privacy_auth:
-        effective = resolve_cli_privacy_config(
-            base,
-            privacy_mode=privacy_mode,
-            privacy_policy=privacy_policy,
-            privacy_auth=privacy_auth,
-        )
+    if privacy_mode or privacy_policy or privacy_auth or watermark_attenuation is not None:
+        try:
+            effective = resolve_cli_privacy_config(
+                base,
+                privacy_mode=privacy_mode,
+                privacy_policy=privacy_policy,
+                privacy_auth=privacy_auth,
+                watermark_attenuation=watermark_attenuation,
+            )
+        except ValueError as exc:
+            stderr_console.print(f"[bold red]Config error:[/bold red] {exc}")
+            raise typer.Exit(code=2) from exc
         privacy_overrides = effective.model_dump(mode="json")
         if privacy_auth is not None:
             privacy_authorization = load_privacy_authorization_file(Path(privacy_auth))
@@ -243,6 +249,13 @@ def extract(
     privacy_auth: Annotated[
         Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
     ] = None,
+    watermark_attenuation: Annotated[
+        str | None,
+        typer.Option(
+            "--watermark-attenuation",
+            help="Watermark attenuation: off, auto, on",
+        ),
+    ] = None,
 ) -> None:
     """Run the full pipeline: probe, scan, recognize, stitch, and export."""
     enhance_value = _parse_enhance(enhance)
@@ -274,6 +287,7 @@ def extract(
         privacy_mode=privacy_mode,
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
+        watermark_attenuation=watermark_attenuation,
     )
     try:
         extract_kwargs: dict[str, object] = {
@@ -416,6 +430,13 @@ def extract_images(
     privacy_auth: Annotated[
         Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
     ] = None,
+    watermark_attenuation: Annotated[
+        str | None,
+        typer.Option(
+            "--watermark-attenuation",
+            help="Watermark attenuation: off, auto, on",
+        ),
+    ] = None,
 ) -> None:
     """Reconstruct Markdown/Word documents directly from ordered document photos."""
     enhance_value = _parse_enhance(enhance)
@@ -441,6 +462,7 @@ def extract_images(
         privacy_mode=privacy_mode,
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
+        watermark_attenuation=watermark_attenuation,
     )
     try:
         extract_kwargs: dict[str, object] = {
@@ -584,6 +606,13 @@ def resume(
     privacy_auth: Annotated[
         Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
     ] = None,
+    watermark_attenuation: Annotated[
+        str | None,
+        typer.Option(
+            "--watermark-attenuation",
+            help="Watermark attenuation: off, auto, on",
+        ),
+    ] = None,
 ) -> None:
     """Resume an interrupted or completed job without repeating cached VLM calls."""
     provider_value = _parse_provider(provider)
@@ -595,6 +624,7 @@ def resume(
         privacy_mode=privacy_mode,
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
+        watermark_attenuation=watermark_attenuation,
     )
     try:
         result = pipeline.resume(
@@ -650,6 +680,13 @@ def import_batches_command(
     privacy_auth: Annotated[
         Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
     ] = None,
+    watermark_attenuation: Annotated[
+        str | None,
+        typer.Option(
+            "--watermark-attenuation",
+            help="Watermark attenuation: off, auto, on",
+        ),
+    ] = None,
 ) -> None:
     """Import externally recognized batches and stitch/export without a VLM."""
     enhance_value = _parse_enhance(enhance)
@@ -658,6 +695,7 @@ def import_batches_command(
         privacy_mode=privacy_mode,
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
+        watermark_attenuation=watermark_attenuation,
     )
     try:
         import_kwargs: dict[str, object] = {
@@ -1066,6 +1104,13 @@ def revise_command(
     privacy_auth: Annotated[
         Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
     ] = None,
+    watermark_attenuation: Annotated[
+        str | None,
+        typer.Option(
+            "--watermark-attenuation",
+            help="Watermark attenuation: off, auto, on",
+        ),
+    ] = None,
 ) -> None:
     """Plan, apply, or VLM-revise extracted blocks from an offline review."""
 
@@ -1120,18 +1165,31 @@ def revise_command(
     )
     app_config = _load_config(config, recognition_overrides=recognition_overrides)
     privacy_authorization = None
-    if privacy_mode or privacy_policy or privacy_auth:
+    if (
+        privacy_mode
+        or privacy_policy
+        or privacy_auth
+        or watermark_attenuation is not None
+        or app_config.privacy.enabled
+        or app_config.privacy.org_policy_locked_failure
+    ):
         if privacy_auth is not None:
             privacy_authorization = load_privacy_authorization_file(Path(privacy_auth))
-        app_config = _load_config(
-            config,
-            recognition_overrides=recognition_overrides,
-            privacy_overrides=resolve_cli_privacy_config(
+        try:
+            effective_privacy = resolve_cli_privacy_config(
                 app_config,
                 privacy_mode=privacy_mode,
                 privacy_policy=privacy_policy,
                 privacy_auth=privacy_auth,
-            ).model_dump(mode="json"),
+                watermark_attenuation=watermark_attenuation,
+            )
+        except ValueError as exc:
+            stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(code=2) from exc
+        app_config = _load_config(
+            config,
+            recognition_overrides=recognition_overrides,
+            privacy_overrides=effective_privacy.model_dump(mode="json"),
             privacy_policy_path=privacy_policy,
         )
     export_options = app_config.export
@@ -1326,6 +1384,13 @@ def check_vlm_command(
     privacy_auth: Annotated[
         Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
     ] = None,
+    watermark_attenuation: Annotated[
+        str | None,
+        typer.Option(
+            "--watermark-attenuation",
+            help="Watermark attenuation: off, auto, on",
+        ),
+    ] = None,
 ) -> None:
     """Check that the configured VLM endpoint is reachable and serves the model."""
     provider_value = _parse_provider(provider)
@@ -1335,15 +1400,27 @@ def check_vlm_command(
             provider=provider_value, base_url=base_url, model=model
         ),
     )
-    if privacy_mode or privacy_policy or privacy_auth:
+    if (
+        privacy_mode
+        or privacy_policy
+        or privacy_auth
+        or watermark_attenuation is not None
+        or app_config.privacy.enabled
+        or app_config.privacy.org_policy_locked_failure
+    ):
         from video_scribe.web.settings_store import diagnose_vlm_connection
 
-        effective_privacy = resolve_cli_privacy_config(
-            app_config,
-            privacy_mode=privacy_mode,
-            privacy_policy=privacy_policy,
-            privacy_auth=privacy_auth,
-        )
+        try:
+            effective_privacy = resolve_cli_privacy_config(
+                app_config,
+                privacy_mode=privacy_mode,
+                privacy_policy=privacy_policy,
+                privacy_auth=privacy_auth,
+                watermark_attenuation=watermark_attenuation,
+            )
+        except ValueError as exc:
+            stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(code=2) from exc
         diag = diagnose_vlm_connection(
             group="local"
             if is_local_endpoint(app_config.recognition.base_url)
@@ -1586,6 +1663,13 @@ def batch_extract_command(
     privacy_auth: Annotated[
         Path | None, typer.Option("--privacy-auth", help="Local authorization JSON")
     ] = None,
+    watermark_attenuation: Annotated[
+        str | None,
+        typer.Option(
+            "--watermark-attenuation",
+            help="Watermark attenuation: off, auto, on",
+        ),
+    ] = None,
 ) -> None:
     """Batch-extract a mixed directory of videos and photo folders into one unified document."""
     enhance_value = _parse_enhance(enhance)
@@ -1637,6 +1721,7 @@ def batch_extract_command(
         privacy_mode=privacy_mode,
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
+        watermark_attenuation=watermark_attenuation,
     )
     export_opts = (
         pipeline.config.export.model_copy(update={"formats": parsed_formats})

@@ -436,6 +436,9 @@ def parse_common_job_options(
         if isinstance(payload.get("api_key"), str) and payload["api_key"].strip()
         else None
     )
+    watermark = str(payload.get("watermark_attenuation") or "").strip().lower() or None
+    if watermark is not None and watermark not in {"off", "auto", "on"}:
+        raise ValueError(f"Invalid watermark attenuation {watermark!r}")
     return {
         "formats": parsed_formats,
         "lang": lang_raw,
@@ -444,6 +447,7 @@ def parse_common_job_options(
         "base_url": base_url,
         "model": model,
         "api_key": api_key,
+        "watermark_attenuation": watermark,
     }
 
 

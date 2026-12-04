@@ -8,12 +8,18 @@ from here, including legacy non-privacy workflows via the passthrough helpers.
 from __future__ import annotations
 
 import ipaddress
+import os
 import secrets
 import socket
+import ssl
+import stat
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -46,8 +52,25 @@ from video_scribe.state.store import JobStore
 DNSResolver = Callable[[str, int], Sequence[str]]
 
 _EXTENSION_KEY = "vs_privacy"
+_ROUTE_EXTENSION_KEY = "vs_privacy_proxy_spec"
 _RETRYABLE_STATUS = frozenset({429, 503})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+@dataclass(frozen=True)
+class _ResolvedProxySpec:
+    """A fully validated corporate proxy route for one dispatch."""
+
+    proxy_url: str
+    ca_bundle_path: str | None = None
+    ssl_context: ssl.SSLContext | None = None
+
+
+def _canonical_authority(host: str, port: int | None) -> str:
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority = f"{authority}:{port}"
+    return authority
 
 
 def default_dns_resolver(host: str, port: int) -> Sequence[str]:
@@ -118,6 +141,10 @@ class PrivacyGateway:
         self.timeout = float(timeout)
         self.inner_transport = inner_transport
         self.inner_async_transport = inner_async_transport
+        self._direct_sync_transport: httpx.HTTPTransport | None = None
+        self._direct_async_transport: httpx.AsyncHTTPTransport | None = None
+        self._proxy_sync_transports: dict[str, httpx.HTTPTransport] = {}
+        self._proxy_async_transports: dict[str, httpx.AsyncHTTPTransport] = {}
 
     # ------------------------------------------------------------------ credentials
     def bind_credential(self, destination_id: str, authorization_header: str) -> None:
@@ -138,6 +165,202 @@ class PrivacyGateway:
             request.headers["authorization"] = token
         else:
             request.headers.pop("authorization", None)
+
+    # ------------------------------------------------------------------ proxy trust
+    def _verify_org_policy(self) -> None:
+        """Fail closed when the runtime no longer satisfies the locked org policy."""
+        from video_scribe.privacy.governance import verify_runtime_org_policy
+
+        status = verify_runtime_org_policy(self.config)
+        if status.locked_failure:
+            raise PrivacyPolicyError(
+                "organizational privacy policy failed integrity verification",
+                reason_codes=(ReasonCode.OFFLINE_MODE, ReasonCode.STALE_POLICY),
+                decision=PrivacyDecision.BLOCK,
+            )
+        if status.error_code == "runtime_policy_mismatch":
+            raise PrivacyPolicyError(
+                "effective privacy policy no longer satisfies the locked org policy",
+                reason_codes=(ReasonCode.STALE_POLICY,),
+                decision=PrivacyDecision.BLOCK,
+            )
+
+    def _resolve_proxy_spec(self, destination: Any) -> _ResolvedProxySpec | None:
+        """Return the validated corporate proxy route, or ``None`` for direct egress."""
+        trust_class = destination.trust_class
+        if trust_class == DestinationTrustClass.LOCAL_TRUSTED_RUNTIME:
+            return None
+        proxy = self.config.proxy
+        if proxy.mode == "direct_only":
+            return None
+        if trust_class != DestinationTrustClass.APPROVED_CLOUD:
+            return None
+        if (
+            proxy.proxy_hosts_locked_empty
+            or not proxy.proxy_url
+            or not proxy.allowed_proxy_hosts
+        ):
+            raise _gateway_error(
+                "corporate proxy trust boundary is empty or incomplete",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            )
+        parts = urlsplit(proxy.proxy_url)
+        scheme = parts.scheme.lower()
+        proxy_host = (parts.hostname or "").lower()
+        port = parts.port or _DEFAULT_PORTS.get(scheme, 443)
+        if not proxy_host or proxy_host not in set(proxy.allowed_proxy_hosts):
+            raise _gateway_error(
+                "corporate proxy host is not allowlisted",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            )
+        try:
+            raw_addresses = list(self.dns_resolver(proxy_host, port))
+        except OSError as exc:
+            raise _gateway_error(
+                "corporate proxy DNS resolution failed",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            ) from exc
+        if not raw_addresses:
+            raise _gateway_error(
+                "corporate proxy DNS resolution returned no addresses",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            )
+        for raw in raw_addresses:
+            try:
+                address = ipaddress.ip_address(str(raw).split("%", 1)[0])
+            except ValueError as exc:
+                raise _gateway_error(
+                    "corporate proxy DNS returned a non-IP address",
+                    ReasonCode.NETWORK_POLICY_VIOLATION,
+                ) from exc
+            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+                address = address.ipv4_mapped
+            if scheme == "http":
+                if (
+                    proxy.require_tls_proxy
+                    or not proxy.allow_loopback_http_proxy
+                    or not address.is_loopback
+                ):
+                    raise _gateway_error(
+                        "plaintext corporate proxies require an explicit loopback exception",
+                        ReasonCode.NETWORK_POLICY_VIOLATION,
+                    )
+                continue
+            if (
+                address.is_unspecified
+                or address.is_link_local
+                or address.is_multicast
+                or address.is_reserved
+            ):
+                raise _gateway_error(
+                    "corporate proxy resolved to a forbidden address",
+                    ReasonCode.NETWORK_POLICY_VIOLATION,
+                )
+            if address.is_loopback and not proxy.allow_loopback_http_proxy:
+                raise _gateway_error(
+                    "corporate proxy resolved to loopback without an explicit exception",
+                    ReasonCode.NETWORK_POLICY_VIOLATION,
+                )
+        ssl_context: ssl.SSLContext | None = None
+        if proxy.ca_bundle_path:
+            ca_path = Path(proxy.ca_bundle_path).expanduser()
+            try:
+                descriptor = os.open(
+                    str(ca_path),
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_BINARY", 0),
+                )
+            except OSError as exc:
+                raise _gateway_error(
+                    "corporate proxy CA bundle could not be opened safely",
+                    ReasonCode.NETWORK_POLICY_VIOLATION,
+                ) from exc
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise _gateway_error(
+                        "corporate proxy CA bundle is not a regular file",
+                        ReasonCode.NETWORK_POLICY_VIOLATION,
+                    )
+            finally:
+                os.close(descriptor)
+            try:
+                ssl_context = ssl.create_default_context(cafile=str(ca_path))
+            except (OSError, ssl.SSLError) as exc:
+                raise _gateway_error(
+                    "corporate proxy CA bundle could not be loaded",
+                    ReasonCode.NETWORK_POLICY_VIOLATION,
+                ) from exc
+        return _ResolvedProxySpec(
+            proxy_url=proxy.proxy_url,
+            ca_bundle_path=proxy.ca_bundle_path,
+            ssl_context=ssl_context,
+        )
+
+    def _transport_for_spec(
+        self, spec: _ResolvedProxySpec | None
+    ) -> httpx.BaseTransport:
+        if self.inner_transport is not None:
+            return self.inner_transport
+        if spec is None:
+            if self._direct_sync_transport is None:
+                self._direct_sync_transport = httpx.HTTPTransport(trust_env=False)
+            return self._direct_sync_transport
+        transport = self._proxy_sync_transports.get(spec.proxy_url)
+        if transport is None:
+            transport = httpx.HTTPTransport(
+                verify=spec.ssl_context or True,
+                proxy=httpx.Proxy(url=spec.proxy_url, ssl_context=spec.ssl_context),
+                trust_env=False,
+            )
+            self._proxy_sync_transports[spec.proxy_url] = transport
+        return transport
+
+    def _async_transport_for_spec(
+        self, spec: _ResolvedProxySpec | None
+    ) -> httpx.AsyncBaseTransport:
+        if self.inner_async_transport is not None:
+            return self.inner_async_transport
+        if spec is None:
+            if self._direct_async_transport is None:
+                self._direct_async_transport = httpx.AsyncHTTPTransport(trust_env=False)
+            return self._direct_async_transport
+        transport = self._proxy_async_transports.get(spec.proxy_url)
+        if transport is None:
+            transport = httpx.AsyncHTTPTransport(
+                verify=spec.ssl_context or True,
+                proxy=httpx.Proxy(url=spec.proxy_url, ssl_context=spec.ssl_context),
+                trust_env=False,
+            )
+            self._proxy_async_transports[spec.proxy_url] = transport
+        return transport
+
+    def _build_probe_transport(self, spec: _ResolvedProxySpec | None) -> httpx.BaseTransport:
+        if self.inner_transport is not None:
+            return self.inner_transport
+        if spec is None:
+            return httpx.HTTPTransport(trust_env=False)
+        return httpx.HTTPTransport(
+            verify=spec.ssl_context or True,
+            proxy=httpx.Proxy(url=spec.proxy_url, ssl_context=spec.ssl_context),
+            trust_env=False,
+        )
+
+    def close(self) -> None:
+        if self._direct_sync_transport is not None:
+            self._direct_sync_transport.close()
+            self._direct_sync_transport = None
+        for transport in self._proxy_sync_transports.values():
+            transport.close()
+        self._proxy_sync_transports.clear()
+
+    async def aclose(self) -> None:
+        if self._direct_async_transport is not None:
+            await self._direct_async_transport.aclose()
+            self._direct_async_transport = None
+        for transport in self._proxy_async_transports.values():
+            await transport.aclose()
+        self._proxy_async_transports.clear()
 
     # ------------------------------------------------------------------ clients
     def create_sync_client(
@@ -186,6 +409,7 @@ class PrivacyGateway:
         ttl_sec: int = 300,
     ) -> ApprovedRequest:
         """Validate, sign, and atomically persist a one-shot outbound approval."""
+        self._verify_org_policy()
         if authorization is None:
             raise PrivacyPolicyError(
                 "authorization is required before dispatch",
@@ -458,6 +682,7 @@ class PrivacyGateway:
         self, request: httpx.Request, *, wire_bytes: bytes | None = None
     ) -> ApprovedRequest:
         """Run the ten pre-dispatch checks and CAS the approval to ``DISPATCHING``."""
+        self._verify_org_policy()
         extension = request.extensions.pop(_EXTENSION_KEY, None)
         if not isinstance(extension, Mapping):
             raise _gateway_error(
@@ -491,11 +716,9 @@ class PrivacyGateway:
             purpose=approval.purpose,
             destination_id=approval.destination_id,
         )
-        self._resolve_and_validate(
-            destination.host,
-            _effective_port(destination.scheme, destination.port),
-            destination.trust_class,
-        )
+        proxy_spec = self._resolve_proxy_spec(destination)
+        self._validate_destination_host_for_route(destination, proxy_spec)
+        request.extensions[_ROUTE_EXTENSION_KEY] = proxy_spec
         self._consume_approval(
             approval,
             request,
@@ -604,6 +827,29 @@ class PrivacyGateway:
                 "job was cancelled", ReasonCode.JOB_CANCELLED
             )
 
+    def _validate_destination_host_for_route(
+        self,
+        destination: Any,
+        proxy_spec: _ResolvedProxySpec | None,
+    ) -> None:
+        if proxy_spec is None:
+            self._resolve_and_validate(
+                destination.host,
+                _effective_port(destination.scheme, destination.port),
+                destination.trust_class,
+            )
+            return
+        # Under corporate_explicit, external domain DNS is performed by the
+        # validated corporate proxy; still reject literal private/loopback IPs.
+        raw_host = str(destination.host).split("%", 1)[0]
+        try:
+            literal = ipaddress.ip_address(raw_host)
+        except ValueError:
+            return
+        if isinstance(literal, ipaddress.IPv6Address) and literal.ipv4_mapped:
+            literal = literal.ipv4_mapped
+        _validate_address(literal, destination.trust_class, destination.host)
+
     # ------------------------------------------------------------------ DNS
     def _resolve_and_validate(
         self,
@@ -700,6 +946,7 @@ class PrivacyGateway:
         method: str = "GET",
     ) -> httpx.Response:
         """Policy-checked connectivity probe; ``offline`` raises with zero requests."""
+        self._verify_org_policy()
         if self.policy_engine.is_offline:
             raise _gateway_error(
                 "offline mode forbids endpoint probes", ReasonCode.OFFLINE_MODE
@@ -710,13 +957,11 @@ class PrivacyGateway:
             purpose=purpose,
             destination_id=destination_id,
         )
-        self._resolve_and_validate(
-            destination.host,
-            _effective_port(destination.scheme, destination.port),
-            destination.trust_class,
-        )
+        proxy_spec = self._resolve_proxy_spec(destination)
+        self._validate_destination_host_for_route(destination, proxy_spec)
         client = create_passthrough_sync_client(
-            timeout=timeout, transport=self.inner_transport
+            timeout=timeout,
+            transport=self._build_probe_transport(proxy_spec),
         )
         try:
             request = client.build_request(
@@ -790,9 +1035,7 @@ class PrivacyGuardedTransport(httpx.BaseTransport):
         inner_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.gateway = gateway
-        self._inner = (
-            inner_transport or gateway.inner_transport or httpx.HTTPTransport()
-        )
+        self._injected = inner_transport or gateway.inner_transport
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         # Freeze the exact bytes first: no cached ``request.content`` and no
@@ -801,8 +1044,12 @@ class PrivacyGuardedTransport(httpx.BaseTransport):
         request.stream = httpx.ByteStream(wire_bytes)
         request._content = wire_bytes
         approval = self.gateway.authorize_request(request, wire_bytes=wire_bytes)
+        spec = request.extensions.pop(_ROUTE_EXTENSION_KEY, None)
+        inner = self._injected or self.gateway._transport_for_spec(
+            cast(_ResolvedProxySpec | None, spec)
+        )
         try:
-            response = self._inner.handle_request(request)
+            response = inner.handle_request(request)
         except httpx.TransportError as exc:
             self.gateway.record_unknown_outcome(approval.approval_id)
             raise PrivacyGatewayError(
@@ -815,7 +1062,8 @@ class PrivacyGuardedTransport(httpx.BaseTransport):
         return response
 
     def close(self) -> None:
-        self._inner.close()
+        if self._injected is not None:
+            self._injected.close()
 
 
 class PrivacyGuardedAsyncTransport(httpx.AsyncBaseTransport):
@@ -828,9 +1076,7 @@ class PrivacyGuardedAsyncTransport(httpx.AsyncBaseTransport):
         inner_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.gateway = gateway
-        self._inner = (
-            inner_transport or gateway.inner_async_transport or httpx.AsyncHTTPTransport()
-        )
+        self._injected = inner_transport or gateway.inner_async_transport
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         # Consume the stream *before* opening any SQLite transaction: the
@@ -839,8 +1085,12 @@ class PrivacyGuardedAsyncTransport(httpx.AsyncBaseTransport):
         request.stream = _StaticAsyncStream(wire_bytes)
         request._content = wire_bytes
         approval = self.gateway.authorize_request(request, wire_bytes=wire_bytes)
+        spec = request.extensions.pop(_ROUTE_EXTENSION_KEY, None)
+        inner = self._injected or self.gateway._async_transport_for_spec(
+            cast(_ResolvedProxySpec | None, spec)
+        )
         try:
-            response = await self._inner.handle_async_request(request)
+            response = await inner.handle_async_request(request)
         except httpx.TransportError as exc:
             self.gateway.record_unknown_outcome(approval.approval_id)
             raise PrivacyGatewayError(
@@ -853,7 +1103,8 @@ class PrivacyGuardedAsyncTransport(httpx.AsyncBaseTransport):
         return response
 
     async def aclose(self) -> None:
-        await self._inner.aclose()
+        if self._injected is not None:
+            await self._injected.aclose()
 
 
 def create_passthrough_sync_client(

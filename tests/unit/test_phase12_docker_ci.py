@@ -172,7 +172,7 @@ def test_dockerfile_non_root_and_env() -> None:
     assert "PYTHONIOENCODING=utf-8" in text
     assert "VIDEO_SCRIBE_BROWSER=/usr/bin/chromium" in text
     assert "VIDEO_SCRIBE_BROWSER_NO_SANDBOX=1" in text
-    assert 'pip install --no-cache-dir ".[heic]"' in text
+    assert 'pip install --no-cache-dir ".[heic,privacy,docs]"' in text
     assert "\nUSER scribe\n" in text
     assert "\nWORKDIR /data\n" in text
     assert "\nEXPOSE 8765\n" in text

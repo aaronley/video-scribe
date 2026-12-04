@@ -368,19 +368,13 @@ def _canonical_url(scheme: str, host: str, port: int, path: str) -> str:
 
 
 def _load_active_org_policy() -> PrivacyConfig | None:
-    from video_scribe.config import (
-        _fail_closed_privacy_config,
-        _load_privacy_document,
-        resolve_org_policy_path,
-    )
+    from video_scribe.config import _fail_closed_privacy_config
+    from video_scribe.privacy.governance import load_active_org_policy_with_status
 
-    org_path, explicit = resolve_org_policy_path()
-    if org_path is None:
-        return None
-    try:
-        return _load_privacy_document(org_path)
-    except Exception:
-        return _fail_closed_privacy_config() if explicit else None
+    policy, status = load_active_org_policy_with_status()
+    if status.locked_failure:
+        return _fail_closed_privacy_config()
+    return policy
 
 
 def resolve_effective_job_privacy_config(

@@ -18,10 +18,8 @@ from uuid import uuid4
 from video_scribe.config import (
     PrivacyConfig,
     _fail_closed_privacy_config,
-    _load_privacy_document,
     load_config,
     merge_privacy_configs,
-    resolve_org_policy_path,
     tighten_with_org_policy,
 )
 from video_scribe.privacy import (
@@ -30,6 +28,7 @@ from video_scribe.privacy import (
     build_job_audit_summary,
 )
 from video_scribe.privacy.engine import FramePrepareInput, PrivacyEngine
+from video_scribe.privacy.governance import load_active_org_policy_with_status
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     MarkCategory,
@@ -41,6 +40,11 @@ from video_scribe.schemas.privacy import (
 )
 from video_scribe.state.store import JobStore
 from video_scribe.web.job_models import _validate_studio_job_id
+from video_scribe.web.privacy_governance_views import (
+    build_org_policy_fields,
+    build_proxy_summary,
+    sanitize_http_privacy_overrides,
+)
 from video_scribe.web.privacy_review_helpers import (
     build_frame_entries,
     build_quality_summary,
@@ -109,14 +113,11 @@ def _resolve_policy(config: PrivacyConfig | None) -> PrivacyConfig:
 
 
 def load_org_locked_policy() -> PrivacyConfig | None:
-    """Load the org lock; a corrupt forced lock must fail closed."""
-    path, _explicit = resolve_org_policy_path()
-    if path is None:
-        return None
-    try:
-        return _load_privacy_document(path)
-    except Exception:
+    """Load the org lock through the single hardened governance entry point."""
+    policy, status = load_active_org_policy_with_status()
+    if status.locked_failure:
         return _fail_closed_privacy_config()
+    return policy
 
 
 def resolve_effective_privacy_config(
@@ -271,6 +272,7 @@ def get_effective_privacy_policy_payload(config_dir: Path | str | None) -> dict[
         }
         for destination in config.approved_destinations
     ]
+    org_fields = build_org_policy_fields()
     return {
         "enabled": bool(config.enabled),
         "mode": config.mode.value,
@@ -282,7 +284,9 @@ def get_effective_privacy_policy_payload(config_dir: Path | str | None) -> dict[
         "allow_raw_audio_upload": bool(config.allow_raw_audio_upload),
         "allow_external_tools": bool(config.allow_external_tools),
         "allow_unapproved_destinations": bool(config.allow_unapproved_destinations),
-        "org_policy_locked": bool(config.org_policy_locked_failure),
+        **org_fields,
+        "watermark_attenuation": config.watermark_attenuation,
+        "proxy": build_proxy_summary(config.proxy),
         "checks": config.checks.model_dump(mode="json"),
         "retention": config.retention.model_dump(mode="json"),
         "approved_destinations": destinations,
@@ -299,6 +303,7 @@ def get_effective_privacy_policy_payload(config_dir: Path | str | None) -> dict[
 def get_job_privacy_payload(work_root: Path | str, job_id: str) -> dict[str, Any]:
     """Read the local privacy state for one job; never returns plaintext secrets."""
     _, store = _open_store(work_root, job_id)
+    store.expire_stale_privacy_approvals(job_id)
     record = store.load_privacy_job(job_id)
     refs = store.list_privacy_artifact_refs(job_id)
     findings = [_finding_payload(f) for f in store.list_privacy_findings(job_id)]
@@ -409,15 +414,9 @@ def prepare_job_privacy(
 ) -> dict[str, Any]:
     """Build local Z1 candidates for a job.  This function performs zero egress."""
     work_dir, store = _open_store(work_root, job_id)
-    if policy_overrides:
-        semantic_override = policy_overrides.get("semantic")
-        if "logo_template_paths" in policy_overrides or (
-            isinstance(semantic_override, Mapping)
-            and "logo_template_paths" in semantic_override
-        ):
-            raise ValueError(
-                "policy_overrides may not change logo_template_paths"
-            )
+    sanitized_overrides = (
+        sanitize_http_privacy_overrides(policy_overrides) if policy_overrides else {}
+    )
     from video_scribe.privacy.policy import resolve_effective_job_privacy_config
 
     base_policy = (
@@ -428,9 +427,9 @@ def prepare_job_privacy(
     policy = resolve_effective_job_privacy_config(store, job_id, base_policy)
     if not policy.enabled:
         policy = resolve_effective_privacy_config(None, require_enabled=True)
-    if policy_overrides:
+    if sanitized_overrides:
         policy = merge_privacy_configs(
-            [policy, PrivacyConfig.model_validate(dict(policy_overrides))]
+            [policy, PrivacyConfig.model_validate(sanitized_overrides)]
         )
         locked = load_org_locked_policy()
         if locked is not None:
@@ -637,27 +636,11 @@ def revoke_job_privacy(
     record = store.load_privacy_job(job_id)
     if record is None:
         raise ValueError("privacy job not found")
-    revoked_at = _now().isoformat()
-    with store.session() as connection:
-        if authorization_id:
-            cursor = connection.execute(
-                "UPDATE privacy_authorizations SET revoked_at_utc = ? "
-                "WHERE authorization_id = ? AND job_id = ? AND revoked_at_utc IS NULL",
-                (revoked_at, authorization_id, job_id),
-            )
-        else:
-            cursor = connection.execute(
-                "UPDATE privacy_authorizations SET revoked_at_utc = ? "
-                "WHERE job_id = ? AND revoked_at_utc IS NULL",
-                (revoked_at, job_id),
-            )
-        revoked_auth = int(cursor.rowcount)
-        approval_cursor = connection.execute(
-            "UPDATE privacy_approvals SET dispatch_state = 'REVOKED' "
-            "WHERE job_id = ? AND dispatch_state IN ('ISSUED', 'DISPATCHING')",
-            (job_id,),
-        )
-        revoked_approvals = int(approval_cursor.rowcount)
+    revoked_auth, revoked_approvals = store.revoke_privacy_authorizations_and_approvals(
+        job_id,
+        authorization_id=authorization_id,
+        revoked_at_utc=_now().isoformat(),
+    )
     policy = _resolve_policy(None)
     store.append_privacy_audit_event(
         job_id=job_id,
