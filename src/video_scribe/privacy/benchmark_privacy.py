@@ -69,8 +69,8 @@ def _font(size: int) -> Any:
     from PIL import ImageFont
 
     try:
-        return ImageFont.truetype("arial.ttf", size)
-    except OSError:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # pragma: no cover - Pillow < 10.1
         return ImageFont.load_default()
 
 
