@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from collections import Counter
@@ -35,7 +38,6 @@ from video_scribe.config import (
     StitchingConfig,
 )
 from video_scribe.pipeline import PipelineResult, VideoScribePipeline
-from video_scribe.recognition.base import MockRecognizer
 from video_scribe.schemas import (
     BatchRecognitionResult,
     BlockType,
@@ -1019,38 +1021,101 @@ def test_streaming_extraction_stays_below_memory_ceiling(
     page_video: Path,
     tmp_path: Path,
 ) -> None:
-    process = psutil.Process()
+    """Measure streaming extraction peak RSS in a clean child process.
+
+    Running in an isolated interpreter prevents cumulative glibc malloc arena
+    retention from 1,400+ prior pytest tests from inflating baseline RSS while
+    keeping the strict 300 MB streaming ceiling unchanged.
+    """
+    cfg_path = tmp_path / "memory_cfg.json"
+    cfg_path.write_text(_config().model_dump_json(), encoding="utf-8")
+    out_meta = tmp_path / "memory_result.json"
+
+    worker_script = "\n".join(
+        [
+            "import json, sys, psutil",
+            "from pathlib import Path",
+            "from video_scribe.config import AppConfig",
+            "from video_scribe.pipeline import VideoScribePipeline",
+            "from video_scribe.recognition.base import MockRecognizer",
+            "cfg = AppConfig.model_validate_json(",
+            "    Path(sys.argv[1]).read_text(encoding='utf-8')",
+            ")",
+            "video = Path(sys.argv[2])",
+            "root = Path(sys.argv[3])",
+            "meta_path = Path(sys.argv[4])",
+            "proc = psutil.Process()",
+            "peak = proc.memory_info().rss",
+            "pipeline = VideoScribePipeline(",
+            "    cfg, work_root=root / 'work', recognizer=MockRecognizer()",
+            ")",
+            "res = pipeline.extract(",
+            "    video,",
+            "    job_id='job_memory',",
+            "    work_dir=root / 'work' / 'job_memory',",
+            "    output_dir=root / 'out',",
+            ")",
+            "peak = max(peak, proc.memory_info().rss)",
+            "payload = {",
+            "    'status': res.manifest.status.value,",
+            "    'keyframes': len(res.keyframes),",
+            "    'child_peak_rss': peak,",
+            "}",
+            "meta_path.write_text(json.dumps(payload), encoding='utf-8')",
+        ]
+    )
+
+    env = os.environ.copy()
+    env["VIDEO_SCRIBE_NO_STUDIO_FALLBACK"] = "1"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            worker_script,
+            str(cfg_path),
+            str(page_video),
+            str(tmp_path),
+            str(out_meta),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
+
     peak_rss = 0
     stop = threading.Event()
 
     def sample() -> None:
         nonlocal peak_rss
+        try:
+            child_ps = psutil.Process(proc.pid)
+        except psutil.Error:
+            return
         while not stop.is_set():
-            peak_rss = max(peak_rss, process.memory_info().rss)
+            try:
+                peak_rss = max(peak_rss, child_ps.memory_info().rss)
+            except psutil.Error:
+                break
             stop.wait(0.01)
 
     sampler = threading.Thread(target=sample, name="rss-sampler", daemon=True)
     sampler.start()
     try:
-        pipeline = VideoScribePipeline(
-            _config(),
-            work_root=tmp_path / "work",
-            recognizer=MockRecognizer(),
-        )
-        result = pipeline.extract(
-            page_video,
-            job_id="job_memory",
-            work_dir=tmp_path / "work" / "job_memory",
-            output_dir=tmp_path / "out",
-        )
+        stdout, stderr = proc.communicate(timeout=120)
     finally:
         stop.set()
         sampler.join(timeout=5.0)
         time.sleep(0.01)
 
     assert not sampler.is_alive()
-    assert result.manifest.status == JobStatus.COMPLETED
-    assert len(result.keyframes) == 6
+    assert proc.returncode == 0, f"child failed (rc={proc.returncode}): {stderr or stdout}"
+    meta = json.loads(out_meta.read_text(encoding="utf-8"))
+    peak_rss = max(peak_rss, int(meta["child_peak_rss"]))
+
+    assert meta["status"] == JobStatus.COMPLETED.value
+    assert meta["keyframes"] == 6
     assert peak_rss > 0
     assert peak_rss < 300 * 1024 * 1024, f"peak RSS {peak_rss / 1024 / 1024:.1f} MB >= 300 MB"
 
