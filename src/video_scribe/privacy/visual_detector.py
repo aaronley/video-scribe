@@ -187,8 +187,8 @@ def _estimate_background_rgb_and_gray(
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
     """Estimate smooth local paper/screen background using fast coarse median filtering."""
     h, w = rgb.shape[:2]
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
     if min(h, w) < 32:
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
         med_rgb = np.median(rgb.reshape(-1, 3), axis=0).astype(np.float32)
         bg_rgb = np.broadcast_to(med_rgb, (h, w, 3)).astype(np.float32)
         med_gray = float(np.median(gray))
@@ -201,9 +201,9 @@ def _estimate_background_rgb_and_gray(
     ksize = min(15, (min(sw, sh) // 2) * 2 - 1)
     ksize = max(3, ksize | 1)
     med_small = cv2.medianBlur(small_rgb, ksize)
-    bg_rgb = cv2.resize(med_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-    bg_gray = cv2.cvtColor(bg_rgb.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
-    return bg_rgb, bg_gray
+    bg_rgb_u8 = cv2.resize(med_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    bg_gray = cv2.cvtColor(bg_rgb_u8, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    return bg_rgb_u8.astype(np.float32), bg_gray
 
 
 def _bbox_iou(a: NormBBox, b: NormBBox) -> float:
@@ -390,32 +390,34 @@ def _compute_subtle_watermark_map(
         return np.zeros((0, 0), dtype=np.float32), h, w
 
     bg_rgb, bg_gray = _estimate_background_rgb_and_gray(rgb)
-    if scale < 1.0:
-        bg_gray_u8 = np.clip(
-            cv2.resize(
-                bg_gray,
-                (rgb_full.shape[1], rgb_full.shape[0]),
-                interpolation=cv2.INTER_LINEAR,
-            ),
-            0,
-            255,
-        ).astype(np.uint8)
-        gray_full_u8 = cv2.cvtColor(rgb_full, cv2.COLOR_RGB2GRAY)
-        diff_full_u8 = cv2.absdiff(gray_full_u8, bg_gray_u8)
-        ch_max = np.maximum(np.maximum(rgb_full[:, :, 0], rgb_full[:, :, 1]), rgb_full[:, :, 2])
-        ch_min = np.minimum(np.minimum(rgb_full[:, :, 0], rgb_full[:, :, 1]), rgb_full[:, :, 2])
-        chroma_full_u8 = ch_max - ch_min
-        ink_full = ((diff_full_u8 > 120) & (chroma_full_u8 < 28)).astype(np.uint8)
-        ink_down = cv2.resize(ink_full.astype(np.float32), (w, h), interpolation=cv2.INTER_AREA)
-        ink_mask = (ink_down > 0.01).astype(np.uint8)
-    else:
-        rgb_f_chk = rgb.astype(np.float32)
-        gray_chk = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
-        chroma_chk = np.max(rgb_f_chk, axis=2) - np.min(rgb_f_chk, axis=2)
-        ink_mask = ((np.abs(gray_chk - bg_gray) > 120.0) & (chroma_chk < 28.0)).astype(np.uint8)
+    bg_gray_u8_work = np.clip(bg_gray, 0.0, 255.0).astype(np.uint8)
 
-    rgb_f = rgb.astype(np.float32)
-    diff_rgb = np.max(np.abs(rgb_f - bg_rgb), axis=2)
+    if scale < 1.0:
+        # Compute dark-ink mask at 0.5x stride (4x fewer pixels than 1080p) only
+        # when the strided grid still exceeds the 640px working resolution.
+        stride = 2 if max(rgb_full.shape[:2]) >= 1400 else 1
+        rgb_s = rgb_full[::stride, ::stride]
+        bg_gray_s = cv2.resize(
+            bg_gray_u8_work,
+            (rgb_s.shape[1], rgb_s.shape[0]),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        gray_s = cv2.cvtColor(rgb_s, cv2.COLOR_RGB2GRAY)
+        diff_s = cv2.absdiff(gray_s, bg_gray_s)
+        ch_max = np.maximum(np.maximum(rgb_s[:, :, 0], rgb_s[:, :, 1]), rgb_s[:, :, 2])
+        ch_min = np.minimum(np.minimum(rgb_s[:, :, 0], rgb_s[:, :, 1]), rgb_s[:, :, 2])
+        ink_s = ((diff_s > 120) & ((ch_max - ch_min) < 28)).astype(np.uint8) * 255
+        ink_down = cv2.resize(ink_s, (w, h), interpolation=cv2.INTER_AREA)
+        ink_mask = (ink_down > 2).astype(np.uint8)
+    else:
+        gray_u8 = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        diff_u8 = cv2.absdiff(gray_u8, bg_gray_u8_work)
+        ch_max = np.maximum(np.maximum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
+        ch_min = np.minimum(np.minimum(rgb[:, :, 0], rgb[:, :, 1]), rgb[:, :, 2])
+        ink_mask = ((diff_u8 > 120) & ((ch_max - ch_min) < 28)).astype(np.uint8)
+
+    diff_f = np.abs(rgb.astype(np.float32) - bg_rgb)
+    diff_rgb = np.maximum(np.maximum(diff_f[:, :, 0], diff_f[:, :, 1]), diff_f[:, :, 2])
     ink_dilated = cv2.dilate(ink_mask, np.ones((5, 5), dtype=np.uint8), iterations=1)
     subtle = np.where((diff_rgb >= 8.0) & (ink_dilated == 0), diff_rgb, 0.0).astype(np.float32)
     return subtle, h, w
@@ -644,17 +646,20 @@ def _detect_corner_header_footer_emblems(
         return []
 
     bg_rgb, _ = _estimate_background_rgb_and_gray(rgb_work)
-    rgb_f = rgb_work.astype(np.float32)
-    fg_diff = np.max(np.abs(rgb_f - bg_rgb), axis=2)
-    chroma = np.max(rgb_f, axis=2) - np.min(rgb_f, axis=2)
+    bg_rgb_u8 = np.clip(bg_rgb, 0.0, 255.0).astype(np.uint8)
+    diff_c = cv2.absdiff(rgb_work, bg_rgb_u8)
+    fg_diff = np.maximum(np.maximum(diff_c[:, :, 0], diff_c[:, :, 1]), diff_c[:, :, 2])
+    c_max = np.maximum(np.maximum(rgb_work[:, :, 0], rgb_work[:, :, 1]), rgb_work[:, :, 2])
+    c_min = np.minimum(np.minimum(rgb_work[:, :, 0], rgb_work[:, :, 1]), rgb_work[:, :, 2])
+    chroma = c_max - c_min
 
     img_area = float(w * h)
     close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     detections: list[tuple[float, NormBBox]] = []
 
     branches: tuple[tuple[str, npt.NDArray[np.uint8]], ...] = (
-        ("chroma", ((chroma >= 32.0) & (fg_diff >= 25.0)).astype(np.uint8) * 255),
-        ("mono", ((fg_diff >= 45.0) & (chroma < 32.0)).astype(np.uint8) * 255),
+        ("chroma", ((chroma >= 32) & (fg_diff >= 25)).astype(np.uint8) * 255),
+        ("mono", ((fg_diff >= 45) & (chroma < 32)).astype(np.uint8) * 255),
     )
 
     for kind, raw_mask in branches:
