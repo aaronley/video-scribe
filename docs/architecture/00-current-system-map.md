@@ -1,6 +1,6 @@
 # 00 · Current System Map（Video-Scribe 当前架构全景与新会话首读导航）
 
-> **当前基线**：`v0.4.2`（Phase 14/14.5 完成；**Phase 15 — Privacy Shield · Milestone P0 & P1 已关闭签收，Milestone P2 已完成全量实现、独立红队 0 P0/0 P1 签收与 8 场景基准验证，待人工门禁关闭**）  
+> **当前基线**：`v0.4.2`（Phase 14/14.5 完成；**Phase 15 — Privacy Shield · Milestone P0 / P1 / P2 已全部正式关闭签收 `CLOSED / ACCEPTED`**）  
 > **受众**：新接入的开发者与全新 AI Agent 会话（开始任何任务前，先读本页 + `AGENTS.md`，再按需精读对应历史 Phase 契约）  
 > **审计与重构基线**：[docs/governance/03-maintainability-audit-v0.4.0.md](../governance/03-maintainability-audit-v0.4.0.md)
 
@@ -81,7 +81,7 @@
 | 19 | [19-privacy-shield-p0-contract.md](19-privacy-shield-p0-contract.md) / [video-scribe-privacy-shield-spec.md](video-scribe-privacy-shield-spec.md) | **Phase 15 — Privacy Shield（P0 审计与冻结架构总纲）**：18 处外发/泄露边界穷举、ADR-01..12、Pydantic v2 隐私契约、SQLite v3 DDL、缓存 v2 失效、强 AST 外发守卫与 P0–P4 施工白名单 | **P0 已冻结签收** |
 | 20 | [20-privacy-shield-p1-closure-report.md](20-privacy-shield-p1-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P1 最终关闭报告**：P1 全部 9 项门禁核验、EG-01..18 非 httpx/子进程/动态证据矩阵、2 项 skipped 审计、ADR-03 防降级边界、PR-001..20 需求追溯矩阵、3+1 任务台账与 Hydrogen 最终冷上下文 `APPROVE` 记录 | **P1 已正式关闭（`CLOSED / ACCEPTED`）** |
 | 21 | [21-privacy-shield-p2-contract.md](21-privacy-shield-p2-contract.md) | **Phase 15 — Privacy Shield · Milestone P2 架构契约（Frozen Rev 2.1）**：多引擎 7 语种/OCR 深度语义检测与组织定制规则、高级图像视觉匿名化与 PR-009 全链路、SQLite v4 与防 Stale-Z1 TOCTOU、交互式 Privacy Center 预览画框与零 `httpx` 隐私基准契约 | **P2 契约已冻结签收** |
-| 22 | [22-privacy-shield-p2-closure-report.md](22-privacy-shield-p2-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P2 最终关闭报告**：P2 四大支柱与 PR-009 验收、1,184 tests / 4 矩阵 `mypy`（58 文件）/ 8 场景基准实测、3+1 任务台账与 Hydrogen R1–R3 冷上下文终审（0 P0 / 0 P1）记录 | **P2 待人工门禁签收** |
+| 22 | [22-privacy-shield-p2-closure-report.md](22-privacy-shield-p2-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P2 最终关闭报告**：P2 四大支柱与 PR-009 验收、1,184 tests / 4 矩阵 `mypy`（58 文件）/ 8 场景基准实测、3+1 任务台账与 Hydrogen R1–R3 冷上下文终审（0 P0 / 0 P1）记录 | **P2 已正式关闭（`CLOSED / ACCEPTED`）** |
 
 ---
 

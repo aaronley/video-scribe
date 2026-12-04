@@ -1,6 +1,6 @@
 # 22 · Phase 15 — Privacy Shield · Milestone P2 最终关闭报告、追溯矩阵与安全审查记录
 
-> **里程碑状态**：**`READY FOR HUMAN GATE / CLOSURE`**（满足 P2 契约 Rev 2.1 全部退出门禁；独立冷上下文 Hydrogen 终审 **`Open P0 = 0, Open P1 = 0`**；待维护者确认本地提交并授权远端推送与 P3 启动）
+> **里程碑状态**：**`CLOSED / ACCEPTED`**（满足 P2 契约 Rev 2.1 全部退出门禁；独立冷上下文 Hydrogen 终审 **`Open P0 = 0, Open P1 = 0`**；维护者已正式批准关闭 P2 并授权推送 `origin/main`）
 > **基线提交**：`main @ ec0ada8`（P0 & P1 `CLOSED / ACCEPTED`）
 > **主控架构师**：Neon（`gemini-4-neon` · `high`）
 > **独立冷上下文最终安全签收**：Hydrogen（R1 `ctx_075d9588dfc0` `REJECT` 1 P0 / 4 P1 → R2 `ctx_7d5f41d14f3f` `APPROVE_WITH_REVISIONS` 0 P0 / 2 P1 → **R3 `ctx_673d24f81083` `PASS` · `Open P0 = 0, Open P1 = 0`**）
@@ -101,4 +101,4 @@ P1 全部已通过需求（PR-001..007, 010..020）保持全绿回归，**PR-009
 ## 6. 剩余范围与下一阶段（Milestone P3）
 
 - **P3 既定范围**（见 [19-privacy-shield-p0-contract.md](19-privacy-shield-p0-contract.md) §7.1）：AES-256-GCM 加密可逆假名化（`privacy/pseudonymizer.py` + `LocalKeyProvider` + 占位符冲突转义 + 云端响应校验与 `restore_locally`）、结构化文本+局部图最小投影、本地字幕/ASR 脱敏、合集跨源最严合并、以及 MIT/BSD 原生 PDF/DOCX/PPTX 安全输入适配器（禁用 AGPL `PyMuPDF`）。
-- **人工门禁待确认项**：请维护者审阅本次 P2 本地提交与本关闭报告，确认是否批准执行 `git push` 及开启 Milestone P3。
+- **人工门禁状态**：维护者已正式批准关闭 **Milestone P2**（`CLOSED / ACCEPTED`）并授权推送 `origin/main`；后续 **Milestone P3** 将按前置调研、契约冻结与独立审查流程另行启动。
