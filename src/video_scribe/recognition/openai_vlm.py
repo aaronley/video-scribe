@@ -197,11 +197,95 @@ def encode_image_data_uri(image_path: Path, config: RecognitionConfig) -> str:
     return _encode_pil_to_data_uri(image, config.max_image_long_edge)
 
 
+def _next_non_ws_index(text: str, start: int) -> int | None:
+    idx = start
+    length = len(text)
+    while idx < length and text[idx] in " \t\r\n":
+        idx += 1
+    return idx if idx < length else None
+
+
+def _is_valid_string_closer(
+    snippet: str,
+    quote_index: int,
+    *,
+    is_key: bool,
+    container_stack: list[str],
+) -> bool:
+    """Return True when ``snippet[quote_index]`` can legally close a JSON string."""
+    nxt_idx = _next_non_ws_index(snippet, quote_index + 1)
+    if nxt_idx is None:
+        return True
+    nxt = snippet[nxt_idx]
+    if is_key:
+        return nxt == ":"
+
+    if nxt not in ",}]":
+        return False
+
+    container = container_stack[-1] if container_stack else ""
+    if nxt == ",":
+        after_idx = _next_non_ws_index(snippet, nxt_idx + 1)
+        if after_idx is None:
+            return True
+        after = snippet[after_idx]
+        if container == "{":
+            # In a JSON object, a comma after a string value must be followed by
+            # the next quoted key or a trailing '}'.
+            return after in '"}'
+        if container == "[":
+            return after in '"{[-0123456789tfn]'
+        return True
+
+    if nxt == "}":
+        if container != "{":
+            return False
+        if len(container_stack) == 1:
+            return True
+        after_idx = _next_non_ws_index(snippet, nxt_idx + 1)
+        if after_idx is None:
+            return True
+        after = snippet[after_idx]
+        if after not in ",}]":
+            return False
+        if after == ",":
+            parent = container_stack[-2] if len(container_stack) >= 2 else ""
+            after_comma_idx = _next_non_ws_index(snippet, after_idx + 1)
+            if after_comma_idx is not None:
+                after_comma = snippet[after_comma_idx]
+                if parent == "[" and after_comma == "{":
+                    inside_idx = _next_non_ws_index(snippet, after_comma_idx + 1)
+                    if inside_idx is not None and snippet[inside_idx] not in '"}':
+                        return False
+                elif parent == "{" and after_comma not in '"}':
+                    return False
+        return True
+
+    # nxt == "]"
+    if container == "[":
+        if len(container_stack) == 1:
+            return True
+        after_idx = _next_non_ws_index(snippet, nxt_idx + 1)
+        if after_idx is None:
+            return True
+        return snippet[after_idx] in ",}]"
+    # Tolerate swapped/missing '}' right before an outer ']' at the end of a block
+    # (e.g. `{"blocks": [{"text": "..."]}]` emitted by small local VLMs).
+    if container == "{" and "[" in container_stack:
+        after_idx = _next_non_ws_index(snippet, nxt_idx + 1)
+        if after_idx is None or snippet[after_idx] in "}]":
+            return True
+    return False
+
+
 def repair_json_text(snippet: str) -> str:
     """Repair common LLM JSON defects in a single string-aware pass."""
     output: list[str] = []
     index = 0
     in_string = False
+    string_is_key = False
+    container_stack: list[str] = []
+    prev_non_ws = ""
     length = len(snippet)
     while index < length:
         char = snippet[index]
@@ -232,8 +316,18 @@ def repair_json_text(snippet: str) -> str:
                 index += 1
                 continue
             if char == '"':
-                output.append(char)
-                in_string = False
+                if _is_valid_string_closer(
+                    snippet,
+                    index,
+                    is_key=string_is_key,
+                    container_stack=container_stack,
+                ):
+                    output.append(char)
+                    in_string = False
+                    string_is_key = False
+                    prev_non_ws = '"'
+                else:
+                    output.append('\\"')
                 index += 1
                 continue
             if char == "\n":
@@ -253,6 +347,11 @@ def repair_json_text(snippet: str) -> str:
             continue
         if char == '"':
             in_string = True
+            string_is_key = (
+                bool(container_stack)
+                and container_stack[-1] == "{"
+                and prev_non_ws in ("{", ",")
+            )
             output.append(char)
             index += 1
             continue
@@ -263,10 +362,36 @@ def repair_json_text(snippet: str) -> str:
             if lookahead < length and snippet[lookahead] in "}]":
                 index += 1
                 continue
+            prev_non_ws = ","
+            output.append(char)
+            index += 1
+            continue
+        if char in "{[":
+            container_stack.append(char)
+            prev_non_ws = char
+        elif char in "}]":
+            expected_open = "{" if char == "}" else "["
+            if container_stack and container_stack[-1] == expected_open:
+                container_stack.pop()
+            elif expected_open in container_stack:
+                # Auto-close mismatched inner container(s) before emitting this closer.
+                while container_stack and container_stack[-1] != expected_open:
+                    missing = container_stack.pop()
+                    output.append("}" if missing == "{" else "]")
+                if container_stack and container_stack[-1] == expected_open:
+                    container_stack.pop()
+            prev_non_ws = char
+        elif char not in " \t\r\n":
+            prev_non_ws = char
         output.append(char)
         index += 1
     if in_string:
         output.append('"')
+    elif container_stack == ["{"]:
+        # Only auto-close a missing final root '}' after the inner arrays/objects
+        # already closed cleanly; mid-string or mid-block truncation must still fail
+        # parsing so recognize_batch triggers a retry instead of silently dropping text.
+        output.append("}")
     return "".join(output)
 
 
@@ -346,7 +471,7 @@ def _decode_json_object(content: str, *, allow_list: bool = True) -> dict[str, A
             while position != -1:
                 starts.append(position)
                 position = candidate.find("[", position + 1)
-        for start in sorted(starts):
+        for start in sorted(starts)[:16]:
             suffix = candidate[start:]
             try:
                 parsed, _end = decoder.raw_decode(suffix)
@@ -1037,27 +1162,104 @@ class OpenAIVLMRecognizer:
                 warnings=["No keyframes in batch; nothing to recognize"],
             )
 
-        payload = {
-            "model": self.config.model,
-            "messages": self._build_messages(batch_index, keyframes, anchor),
-            "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
-        }
-        response = await self._post_chat(payload)
-        content = _extract_message_content(response)
+        base_messages = self._build_messages(batch_index, keyframes, anchor)
+        format_retries = min(2, max(0, int(self.config.max_retries)))
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        total_cost = 0.0
+        last_error: VLMResponseError | None = None
+        last_content = ""
+        blocks: list[DocumentBlock] = []
         warnings: list[str] = []
-        parsed = _decode_json_object(content)
-        blocks = parse_blocks_payload(
-            parsed,
-            keyframes=keyframes,
-            batch_id=batch_id,
-            warnings=warnings,
-        )
-        prompt_tokens, completion_tokens, cost = _extract_usage(
-            response,
-            input_price=self._input_price,
-            output_price=self._output_price,
-        )
+
+        for attempt_idx in range(format_retries + 1):
+            if attempt_idx == 0:
+                messages = list(base_messages)
+                temperature = self.config.temperature
+            else:
+                # On the final retry when a sequential anchor was supplied, drop the
+                # anchor so a noisy previous code block cannot bias small local VLMs.
+                retry_source = (
+                    self._build_messages(batch_index, keyframes, None)
+                    if (anchor is not None and attempt_idx == format_retries)
+                    else base_messages
+                )
+                repair_instruction = (
+                    "IMPORTANT: Your previous output could not be parsed as valid "
+                    "Video-Scribe blocks JSON. Return ONLY one strict JSON object of "
+                    'the form {"blocks": [...]} with no prose or markdown outside JSON. '
+                    'Escape every double quote inside string values as \\" and every '
+                    "newline as \\n, and ensure every object/array bracket matches."
+                )
+                messages = []
+                for msg_idx, msg in enumerate(retry_source):
+                    if msg_idx == len(retry_source) - 1 and msg.get("role") == "user":
+                        msg_content = msg.get("content")
+                        if isinstance(msg_content, list):
+                            merged_parts = [
+                                *msg_content,
+                                {"type": "text", "text": repair_instruction},
+                            ]
+                            messages.append({"role": "user", "content": merged_parts})
+                        else:
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": f"{msg_content or ''}\n\n{repair_instruction}",
+                                }
+                            )
+                    else:
+                        messages.append(msg)
+                temperature = min(
+                    0.25, max(0.1, float(self.config.temperature) + 0.1 * attempt_idx)
+                )
+            payload = {
+                "model": self.config.model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": self.config.max_tokens,
+            }
+            response = await self._post_chat(payload)
+            p_tok, c_tok, req_cost = _extract_usage(
+                response,
+                input_price=self._input_price,
+                output_price=self._output_price,
+            )
+            total_prompt_tokens += p_tok
+            total_completion_tokens += c_tok
+            total_cost += req_cost
+            attempt_warnings: list[str] = []
+            try:
+                last_content = _extract_message_content(response)
+                parsed = _decode_json_object(last_content)
+            except VLMResponseError as exc:
+                last_error = exc
+                if attempt_idx < format_retries:
+                    continue
+                raise
+            attempt_blocks = parse_blocks_payload(
+                parsed,
+                keyframes=keyframes,
+                batch_id=batch_id,
+                warnings=attempt_warnings,
+            )
+            structural_drop = not attempt_blocks and any(
+                "no 'blocks' array" in w or "not a JSON object, skipped" in w
+                for w in attempt_warnings
+            )
+            blocks = attempt_blocks
+            warnings = attempt_warnings
+            last_error = None
+            if structural_drop and attempt_idx < format_retries:
+                continue
+            break
+
+        if last_error is not None:
+            raise last_error
+        prompt_tokens = total_prompt_tokens
+        completion_tokens = total_completion_tokens
+        cost = total_cost
+        content = last_content
         if (
             is_local_endpoint(self.config.base_url)
             and self._input_price == 0.0

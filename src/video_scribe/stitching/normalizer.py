@@ -48,6 +48,17 @@ _RUNNING_HEADER_MIN_RUNS = 3
 _RUNNING_HEADER_MIN_CHARS = 3
 _RUNNING_HEADER_MAX_CHARS = 80
 _RUNNING_HEADER_EDGE_RATIO = 0.75
+_HEADER_SECTION_NUM_RE = re.compile(r"^(\d+(?:\.\d+)+)(?=[\s、:：\-—–)）]|$)")
+
+
+def _parse_section_tuple(text: str) -> tuple[int, ...] | None:
+    match = _HEADER_SECTION_NUM_RE.match(text.strip())
+    if not match:
+        return None
+    try:
+        return tuple(int(part) for part in match.group(1).split("."))
+    except ValueError:
+        return None
 
 
 def _canonical_header_key(block: DocumentBlock) -> str | None:
@@ -98,7 +109,7 @@ def filter_running_headers(
     copied: list[list[DocumentBlock]] = [
         [block.model_copy(deep=True) for block in batch.blocks] for batch in batches
     ]
-    if len(copied) < _RUNNING_HEADER_MIN_RUNS:
+    if len(copied) < 2:
         return copied, 0
 
     occurrences: dict[str, list[tuple[int, int, bool]]] = defaultdict(list)
@@ -112,31 +123,70 @@ def filter_running_headers(
             occurrences[key].append((batch_pos, block_idx, is_edge))
 
     drop_positions: set[tuple[int, int]] = set()
-    for hits in occurrences.values():
-        distinct_batches = sorted({batch_pos for batch_pos, _, _ in hits})
-        if len(distinct_batches) < _RUNNING_HEADER_MIN_RUNS:
-            continue
-
-        # Count non-consecutive batch runs so a real heading visible across
-        # adjacent scroll frames counts as a single run, never a running header.
-        run_count = 1
-        for prev_pos, cur_pos in zip(distinct_batches, distinct_batches[1:], strict=False):
-            if cur_pos > prev_pos + 1:
-                run_count += 1
-        if run_count < _RUNNING_HEADER_MIN_RUNS:
-            continue
-
-        edge_hits = sum(1 for _, _, is_edge in hits if is_edge)
-        if edge_hits / len(hits) < _RUNNING_HEADER_EDGE_RATIO:
-            continue
-
-        preserve_opening = any(
-            batch_pos == 0 and block_idx == 0 for batch_pos, block_idx, _ in hits
-        )
-        for batch_pos, block_idx, _ in hits:
-            if preserve_opening and batch_pos == 0 and block_idx == 0:
+    if len(copied) >= _RUNNING_HEADER_MIN_RUNS:
+        for hits in occurrences.values():
+            distinct_batches = sorted({batch_pos for batch_pos, _, _ in hits})
+            if len(distinct_batches) < _RUNNING_HEADER_MIN_RUNS:
                 continue
-            drop_positions.add((batch_pos, block_idx))
+
+            # Count non-consecutive batch runs so a real heading visible across
+            # adjacent scroll frames counts as a single run, never a running header.
+            run_count = 1
+            for prev_pos, cur_pos in zip(distinct_batches, distinct_batches[1:], strict=False):
+                if cur_pos > prev_pos + 1:
+                    run_count += 1
+            if run_count < _RUNNING_HEADER_MIN_RUNS:
+                continue
+
+            edge_hits = sum(1 for _, _, is_edge in hits if is_edge)
+            if edge_hits / len(hits) < _RUNNING_HEADER_EDGE_RATIO:
+                continue
+
+            preserve_opening = any(
+                batch_pos == 0 and block_idx == 0 for batch_pos, block_idx, _ in hits
+            )
+            for batch_pos, block_idx, _ in hits:
+                if preserve_opening and batch_pos == 0 and block_idx == 0:
+                    continue
+                drop_positions.add((batch_pos, block_idx))
+
+    # Secondary pass: drop stray running chapter headers that reappear mid-document
+    # with a regressed ancestor section number (e.g., "1.1 ..." reappearing after
+    # "1.1.2" or "1.1.5" has already been entered). Only HEADING blocks or
+    # batch-edge blocks qualify so mid-page prose cross-references stay intact.
+    max_section_seen: tuple[int, ...] | None = None
+    seen_heading_keys: set[str] = set()
+    for batch_pos, blocks in enumerate(copied):
+        last_idx = len(blocks) - 1
+        for block_idx, block in enumerate(blocks):
+            if (batch_pos, block_idx) in drop_positions:
+                continue
+            key = _canonical_header_key(block)
+            if key is None:
+                continue
+            sec = _parse_section_tuple(key)
+            if sec is None:
+                if block.block_type == BlockType.HEADING:
+                    seen_heading_keys.add(key)
+                continue
+            is_edge = block_idx == 0 or block_idx == last_idx
+            is_ancestor_regression = (
+                max_section_seen is not None
+                and len(sec) < len(max_section_seen)
+                and max_section_seen[: len(sec)] == sec
+            )
+            repeats_known_header = key in seen_heading_keys or len(occurrences.get(key, ())) >= 2
+            if (
+                is_ancestor_regression
+                and repeats_known_header
+                and (block.block_type == BlockType.HEADING or is_edge)
+            ):
+                drop_positions.add((batch_pos, block_idx))
+                continue
+            if block.block_type == BlockType.HEADING:
+                seen_heading_keys.add(key)
+                if max_section_seen is None or sec > max_section_seen:
+                    max_section_seen = sec
 
     if not drop_positions:
         return copied, 0

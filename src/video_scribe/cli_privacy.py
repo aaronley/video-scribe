@@ -104,8 +104,13 @@ def resolve_cli_privacy_config(
         mode = privacy_mode.strip().lower()
         if mode not in {"standard", "strict", "offline"}:
             raise ValueError(f"invalid privacy mode: {privacy_mode!r}")
+        requested_mode = PrivacyMode(mode)
+        if base_config.privacy.enabled or privacy_policy is not None:
+            from video_scribe.config import _tightest_mode
+
+            requested_mode = _tightest_mode(effective.mode, requested_mode)
         effective = effective.model_copy(
-            update={"enabled": True, "mode": PrivacyMode(mode)}
+            update={"enabled": True, "mode": requested_mode}
         )
     if normalized_watermark is not None:
         order = {"off": 0, "auto": 1, "on": 2}

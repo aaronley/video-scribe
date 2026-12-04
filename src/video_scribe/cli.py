@@ -137,6 +137,44 @@ _CLASSIFIED_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+def _parse_export_formats(formats: list[str] | None) -> list[ExportFormat] | None:
+    if not formats:
+        return None
+    parsed: list[ExportFormat] = []
+    seen: set[ExportFormat] = set()
+    for raw in formats:
+        for item in raw.split(","):
+            token = item.strip().lower()
+            if not token:
+                continue
+            try:
+                fmt = ExportFormat(token)
+            except ValueError as exc:
+                stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
+                raise typer.Exit(code=2) from None
+            if fmt not in seen:
+                seen.add(fmt)
+                parsed.append(fmt)
+    if not parsed:
+        stderr_console.print("[bold red]Error:[/bold red] --format cannot be empty")
+        raise typer.Exit(code=2) from None
+    return parsed
+
+
+def _apply_export_formats(
+    pipeline: VideoScribePipeline, parsed_formats: list[ExportFormat] | None
+) -> None:
+    if not parsed_formats or not hasattr(pipeline, "config"):
+        return
+    pipeline.config = pipeline.config.model_copy(
+        update={
+            "export": pipeline.config.export.model_copy(
+                update={"formats": list(parsed_formats)}
+            )
+        }
+    )
+
+
 def _fail(exc: Exception) -> None:
     """Print a classified, user-facing error and exit with code 1."""
     from video_scribe.privacy import PrivacyError
@@ -266,14 +304,7 @@ def extract(
         model=model,
         photo_enhance=enhance_value,
     )
-    if formats:
-        try:
-            parsed_formats = [ExportFormat(value.strip().lower()) for value in formats]
-        except ValueError as exc:
-            stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
-            raise typer.Exit(code=2) from None
-        recognition_overrides = dict(recognition_overrides or {})
-        recognition_overrides["export"] = {"formats": parsed_formats}
+    parsed_formats = _parse_export_formats(formats)
     try:
         requested_mode = MotionMode(mode)
     except ValueError:
@@ -289,6 +320,7 @@ def extract(
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
     )
+    _apply_export_formats(pipeline, parsed_formats)
     try:
         extract_kwargs: dict[str, object] = {
             "job_id": job_id,
@@ -399,6 +431,14 @@ def extract_images(
     output_dir: Annotated[
         Path | None, typer.Option("--output", "-o", help="Export output directory")
     ] = None,
+    formats: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--format",
+            "-f",
+            help="Output format: md, docx, pdf, obsidian, notion, json (repeatable)",
+        ),
+    ] = None,
     enhance: Annotated[
         str | None,
         typer.Option(
@@ -449,6 +489,7 @@ def extract_images(
         model=model,
         photo_enhance=enhance_value,
     )
+    parsed_formats = _parse_export_formats(formats)
     try:
         requested_mode = MotionMode(mode)
     except ValueError:
@@ -464,6 +505,7 @@ def extract_images(
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
     )
+    _apply_export_formats(pipeline, parsed_formats)
     try:
         extract_kwargs: dict[str, object] = {
             "job_id": job_id,
@@ -596,6 +638,14 @@ def resume(
     output_dir: Annotated[
         Path | None, typer.Option("--output", "-o", help="Export output directory")
     ] = None,
+    formats: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--format",
+            "-f",
+            help="Output format: md, docx, pdf, obsidian, notion, json (repeatable)",
+        ),
+    ] = None,
     privacy_mode: Annotated[
         str | None,
         typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
@@ -616,6 +666,7 @@ def resume(
 ) -> None:
     """Resume an interrupted or completed job without repeating cached VLM calls."""
     provider_value = _parse_provider(provider)
+    parsed_formats = _parse_export_formats(formats)
     pipeline = _pipeline(
         config,
         recognition_overrides=_recognition_overrides(
@@ -626,6 +677,7 @@ def resume(
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
     )
+    _apply_export_formats(pipeline, parsed_formats)
     try:
         result = pipeline.resume(
             job_id,

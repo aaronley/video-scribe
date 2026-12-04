@@ -23,7 +23,11 @@ from video_scribe.schemas.pipeline import StitchDecision, StitchDecisionKind
 from video_scribe.schemas.privacy import SourceRef
 from video_scribe.schemas.video import KeyframeRecord, MotionMode
 from video_scribe.stitching.aligner import align_overlap
-from video_scribe.stitching.healer import heal_boundary, merge_adjacent_tables
+from video_scribe.stitching.healer import (
+    heal_boundary,
+    heal_implicit_paragraph_overlap,
+    merge_adjacent_tables,
+)
 from video_scribe.stitching.normalizer import filter_running_headers, normalize_document_blocks
 
 # Synchronous boundary arbiter (must be called outside any active asyncio event loop,
@@ -214,6 +218,25 @@ class DocumentStitcher:
                             dropped_right_blocks=dropped,
                             merged_boundary_block=True,
                             detail=arbiter_detail or "LLM arbiter resolved gray-zone seam",
+                        )
+                    )
+                    continue
+
+            if decision.kind == StitchDecisionKind.NO_OVERLAP and remaining_right:
+                implicit_heal = heal_implicit_paragraph_overlap(merged_blocks, remaining_right)
+                if implicit_heal.healed and implicit_heal.healed_block is not None:
+                    merged_blocks[-1] = implicit_heal.healed_block
+                    merged_blocks.extend(implicit_heal.remaining_right_blocks)
+                    healed_boundaries += 1
+                    decisions.append(
+                        StitchDecision(
+                            left_batch_id=left_batch_id,
+                            right_batch_id=right_batch.batch_id,
+                            kind=StitchDecisionKind.HEALED_SPLIT,
+                            similarity_score=1.0,
+                            dropped_right_blocks=1,
+                            merged_boundary_block=True,
+                            detail=implicit_heal.detail,
                         )
                     )
                     continue

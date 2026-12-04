@@ -946,7 +946,15 @@ class PrivacyConfig(BaseModel):
 
     @classmethod
     def strict_default(cls) -> PrivacyConfig:
-        """Return the fail-closed policy every Privacy Shield entry point starts from."""
+        """Return the fail-closed policy every Privacy Shield entry point starts from.
+
+        ``approved_destinations`` intentionally relies on the default empty list
+        rather than setting it in ``model_fields_set``, so an explicit user
+        ``--policy`` layer can supply approved endpoints without being
+        intersected to ``[]`` against the synthetic default layer, while an
+        unconfigured strict default still approves zero destinations and an
+        organization-locked policy always tightens every field unconditionally.
+        """
         return cls(
             enabled=True,
             mode=PrivacyMode.STRICT,
@@ -958,7 +966,6 @@ class PrivacyConfig(BaseModel):
             allow_raw_audio_upload=False,
             allow_external_tools=False,
             allow_unapproved_destinations=False,
-            approved_destinations=[],
         )
 
 

@@ -18,9 +18,10 @@ recognition:
   provider: ollama
   base_url: http://127.0.0.1:11434/v1
   model: qwen3-vl:8b-instruct
-  # 16 GB VRAM leaves little room for parallel vision requests.
+  # 16 GB VRAM leaves little room for parallel vision requests, and 8B local
+  # VLMs retain much cleaner JSON block fidelity at 1 high-res photo per batch.
   batch_size_scroll: 1
-  batch_size_page: 2
+  batch_size_page: 1
   concurrency: 1
   use_sequential_anchor: true
   request_timeout_sec: 300.0

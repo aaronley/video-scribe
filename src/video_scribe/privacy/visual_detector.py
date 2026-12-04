@@ -527,6 +527,73 @@ def _is_body_text_row_cluster(
     return med_high_ink >= 0.30 and med_p95 >= 140.0 and med_chroma < 75.0
 
 
+def _is_non_watermark_edge_cluster(
+    cluster: Sequence[tuple[float, NormBBox]],
+    subtle: npt.NDArray[np.float32],
+    chroma_work: npt.NDArray[np.float32],
+) -> bool:
+    """Reject achromatic 1D edge/bezel/diagram-line or incoherent tiny-patch matches.
+
+    Real repeated watermarks (even faint horizontal or vignetted ones) exhibit
+    2D glyph stroke gradients across both axes and consistent signal amplitude
+    across copies; screen-bezel shadows, flowchart borders, and moire fringes
+    matched via zero-mean normalized cross-correlation are strongly 1D and vary
+    wildly in amplitude across unrelated patches.
+    """
+    if not cluster:
+        return False
+    h, w = subtle.shape[:2]
+    areas: list[float] = []
+    scores: list[float] = []
+    sub_means: list[float] = []
+    nz_means: list[float] = []
+    chromas: list[float] = []
+    grad_isos: list[float] = []
+
+    for score, bbox in cluster:
+        px1, py1, px2, py2 = _patch_bounds(bbox, w, h)
+        pw, ph = px2 - px1, py2 - py1
+        ps = subtle[py1:py2, px1:px2]
+        pc = chroma_work[py1:py2, px1:px2]
+        areas.append(float(pw * ph))
+        scores.append(float(score))
+        sub_means.append(float(np.mean(ps)))
+        nz_pixels = ps[ps >= 8.0]
+        nz_means.append(float(np.mean(nz_pixels)) if nz_pixels.size else 0.0)
+        chromas.append(float(np.mean(pc)))
+        if pw >= 5 and ph >= 5:
+            gx = cv2.Sobel(ps, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(ps, cv2.CV_32F, 0, 1, ksize=3)
+            ex = float(np.sum(gx * gx))
+            ey = float(np.sum(gy * gy))
+            grad_isos.append(min(ex, ey) / max(ex, ey, 1e-6))
+
+    med_chroma = float(np.median(chromas))
+    if med_chroma >= 14.0:
+        return False
+
+    med_grad_iso = float(np.median(grad_isos)) if grad_isos else 1.0
+    # Pure 1D achromatic lines/box borders/shadows carry almost all gradient
+    # energy along a single axis (real text/logo glyphs stay >= 0.40).
+    if grad_isos and med_grad_iso < 0.18:
+        return True
+
+    mean_amp = float(np.mean(sub_means))
+    cv_amp = float(np.std(sub_means) / max(mean_amp, 1e-3))
+    if cv_amp < 0.45:
+        return False
+
+    if grad_isos and med_grad_iso < 0.36:
+        return True
+    nz_mean_amp = float(np.mean(nz_means))
+    cv_nz = float(np.std(nz_means) / max(nz_mean_amp, 1e-3))
+    return (
+        float(np.median(areas)) < 240.0
+        and float(np.median(scores)) < 0.85
+        and cv_nz >= 0.35
+    )
+
+
 def detect_repeated_visual_marks(
     image: Image.Image,
     *,
@@ -605,8 +672,14 @@ def detect_repeated_visual_marks(
             for score, mbox in matches
             if not _is_border_flush_bezel(mbox, gray_work, chroma_work, subtle)
         ]
-        if len(filtered_matches) >= cfg.min_repeat_tiles and not _is_body_text_row_cluster(
-            filtered_matches, gray_work, bg_gray_work, chroma_work
+        if (
+            len(filtered_matches) >= cfg.min_repeat_tiles
+            and not _is_body_text_row_cluster(
+                filtered_matches, gray_work, bg_gray_work, chroma_work
+            )
+            and not _is_non_watermark_edge_cluster(
+                filtered_matches, subtle, chroma_work
+            )
         ):
             for score, mbox in filtered_matches:
                 matched_detections.append((score, mbox))
