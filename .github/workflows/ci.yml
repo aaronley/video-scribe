@@ -46,14 +46,19 @@ jobs:
             Write-Host "Installing via Chocolatey: $($missing -join ', ')"
             choco install $missing --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $existingDirs = ($env:Path -split ';') | Where-Object { $_ }
             $regDirs = @(
               [Environment]::GetEnvironmentVariable('Path', 'Machine'),
               [Environment]::GetEnvironmentVariable('Path', 'User')
-            ) -join ';' -split ';' | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+            ) -join ';' -split ';' |
+              Where-Object {
+                $_ -and (Test-Path $_) -and ($_ -notlike '*\WindowsApps*') -and ($existingDirs -notcontains $_)
+              } |
+              Select-Object -Unique
             foreach ($dir in $regDirs) {
               $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
             }
-            $env:Path = ($regDirs + ($env:Path -split ';') | Where-Object { $_ } | Select-Object -Unique) -join ';'
+            $env:Path = (($env:Path -split ';') + $regDirs | Where-Object { $_ } | Select-Object -Unique) -join ';'
           }
           ffmpeg -version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -82,32 +87,7 @@ jobs:
         run: uv run video-scribe benchmark --work-dir "${{ runner.temp }}/ci-bench" --json
 
       - name: Build wheel and verify bundled templates
-        shell: bash
         run: |
-          rm -rf dist
+          uv run python -c "import shutil; shutil.rmtree('dist', ignore_errors=True)"
           uv build --wheel
-          uv run python - <<'PY'
-          import glob
-          import sys
-          import zipfile
-
-          wheels = glob.glob("dist/*.whl")
-          assert len(wheels) == 1, wheels
-          with zipfile.ZipFile(wheels[0]) as zf:
-              names = zf.namelist()
-          required = [
-              "video_scribe/export/templates/inspection_report.html",
-              "video_scribe/export/templates/vendor/mermaid.min.js",
-              "video_scribe/export/templates/vendor/LICENSE-mermaid.txt",
-              "video_scribe/web/templates/studio.html",
-              "LICENSE",
-          ]
-          hits = {
-              req: [n for n in names if n == req or n.endswith("/" + req)]
-              for req in required
-          }
-          for req, found in hits.items():
-              print(f"{req}: {found}")
-          sys.exit(0 if all(hits.values()) else 1)
-          PY
-          rm -rf dist
+          uv run python -c "import glob, shutil, sys, zipfile; wheels = glob.glob('dist/*.whl'); assert len(wheels) == 1, wheels; zf = zipfile.ZipFile(wheels[0]); names = zf.namelist(); zf.close(); reqs = ['video_scribe/export/templates/inspection_report.html', 'video_scribe/export/templates/vendor/mermaid.min.js', 'video_scribe/export/templates/vendor/LICENSE-mermaid.txt', 'video_scribe/web/templates/studio.html', 'LICENSE']; hits = {r: [n for n in names if n == r or n.endswith('/' + r)] for r in reqs}; [print(f'{r}: {f}') for r, f in hits.items()]; shutil.rmtree('dist', ignore_errors=True); sys.exit(0 if all(hits.values()) else 1)"

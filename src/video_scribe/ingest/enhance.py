@@ -153,6 +153,11 @@ def _compute_background_chroma_noise(
     is_dark_theme: bool,
 ) -> float:
     """Measure spatial chromatic moire noise on non-vivid background regions."""
+    # Exact fast-path: if chroma planes are globally constant (e.g. clean grayscale/monochrome
+    # digital slides), median residual and background dispersion are identically zero.
+    if int(a_u8.min()) == int(a_u8.max()) and int(b_u8.min()) == int(b_u8.max()):
+        return 0.0
+
     a = a_u8.astype(np.float32) - 128.0
     b = b_u8.astype(np.float32) - 128.0
     chroma = np.hypot(a, b)
@@ -364,7 +369,6 @@ def detect_screen_photo(image: np.ndarray) -> ScreenPhotoAssessment:
             is_dark_theme=is_dark,
         )
     )
-    moire_ratio = _compute_fft_moire_ratio(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
     discrete_frac, bg_hf_std = _compute_discrete_and_noise_stats(
         L_m,
         paper_L=paper_L,
@@ -377,6 +381,7 @@ def detect_screen_photo(image: np.ndarray) -> ScreenPhotoAssessment:
 
     # Clean digital screenshot hard guard:
     # Discrete palette/background modes + clean neutral background + low sensor micro-noise.
+    # Evaluated before the expensive full-frame 2D FFT moire scan.
     is_clean_digital = (
         discrete_frac >= 0.72
         and chroma_noise < 1.4
@@ -392,9 +397,11 @@ def detect_screen_photo(image: np.ndarray) -> ScreenPhotoAssessment:
             paper_luminance=paper_L,
             illumination_unevenness=illum_uneven,
             background_chroma_noise=chroma_noise,
-            moire_spectral_ratio=moire_ratio,
+            moire_spectral_ratio=0.0,
             reasons=tuple(reasons),
         )
+
+    moire_ratio = _compute_fft_moire_ratio(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
 
     score = 0.0
     # 1) Dim/gray fogged paper on light-theme document + continuous camera histogram
@@ -827,6 +834,7 @@ def enhance_pil_image(
     mode: EnhanceMode | str = EnhanceMode.AUTO,
     enable_deskew: bool = True,
     max_deskew_deg: float = 4.0,
+    copy_if_unchanged: bool = True,
 ) -> tuple[Image.Image, EnhanceResult]:
     """Pillow-friendly wrapper around :func:`enhance_document_image`.
 
@@ -845,7 +853,7 @@ def enhance_pil_image(
             max_deskew_deg=max_deskew_deg,
         )
         if not res.applied:
-            return img.copy(), res
+            return (img.copy() if copy_if_unchanged else img), res
         return Image.fromarray(res.image, mode="L"), res
 
     if orig_mode == "RGBA":
@@ -858,7 +866,7 @@ def enhance_pil_image(
             max_deskew_deg=max_deskew_deg,
         )
         if not res.applied:
-            return img.copy(), res
+            return (img.copy() if copy_if_unchanged else img), res
         out_rgba = cv2.cvtColor(res.image, cv2.COLOR_BGRA2RGBA)
         return Image.fromarray(out_rgba, mode="RGBA"), res
 
@@ -877,7 +885,7 @@ def enhance_pil_image(
             max_deskew_deg=max_deskew_deg,
         )
         if not res.applied:
-            return img.copy(), res
+            return (img.copy() if copy_if_unchanged else img), res
         out_arr = cv2.cvtColor(
             res.image,
             cv2.COLOR_BGRA2RGBA if has_alpha else cv2.COLOR_BGR2RGB,
@@ -898,7 +906,7 @@ def enhance_pil_image(
         max_deskew_deg=max_deskew_deg,
     )
     if not res.applied:
-        return img.copy(), res
+        return (img.copy() if copy_if_unchanged else img), res
     out_rgb = cv2.cvtColor(res.image, cv2.COLOR_BGR2RGB)
     out_pil = Image.fromarray(out_rgb, mode="RGB")
     if orig_mode == "1":

@@ -498,11 +498,11 @@ def sanitize_frame_to_z1(
             exif = raw_img.getexif()
             orientation = int(exif.get(0x0112, 1)) if exif else 1
             orig_size = raw_img.size
-            oriented_img = ImageOps.exif_transpose(raw_img)
-            if oriented_img is raw_img:
-                cur_img = raw_img.copy()
+            if orientation != 1:
+                oriented_img = ImageOps.exif_transpose(raw_img)
+                cur_img = raw_img.copy() if oriented_img is raw_img else oriented_img
             else:
-                cur_img = oriented_img
+                cur_img = raw_img.copy()
     except (UnidentifiedImageError, OSError) as exc:
         raise PrivacyValidationError(
             f"Unable to read source image {image_path.name}: unsupported or unreadable",
@@ -552,6 +552,7 @@ def sanitize_frame_to_z1(
                 cur_img,
                 mode=parsed_enhance,
                 enable_deskew=enable_deskew,
+                copy_if_unchanged=False,
             )
             if enhanced_img is not cur_img:
                 cur_img.close()

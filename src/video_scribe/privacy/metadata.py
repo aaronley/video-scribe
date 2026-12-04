@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+import struct
 import threading
 from pathlib import Path
 from typing import Any
@@ -184,13 +185,81 @@ def _make_finding(
     )
 
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_TEXT_CHUNKS = frozenset({b"tEXt", b"iTXt", b"zTXt"})
+_PNG_METADATA_CHUNKS = frozenset({b"eXIf", b"tEXt", b"iTXt", b"zTXt", b"iCCP"})
+
+
+def _png_scan_metadata_chunks(img: Image.Image) -> tuple[bool, bool, bool] | None:
+    """Scan PNG chunk headers without decompressing IDAT.
+
+    Returns ``(has_exif_chunk, has_text_chunk, has_post_idat_metadata)`` when
+    ``img`` is backed by a seekable PNG stream, or ``None`` to fall back to
+    full Pillow loading.
+    """
+    if img.format != "PNG":
+        return None
+    fp = getattr(img, "fp", None)
+    if (
+        fp is None
+        or not callable(getattr(fp, "seek", None))
+        or not callable(getattr(fp, "tell", None))
+    ):
+        return None
+    try:
+        orig_pos = fp.tell()
+    except Exception:
+        return None
+
+    has_exif = False
+    has_text = False
+    has_post_idat_meta = False
+    seen_idat = False
+    seen_iend = False
+    try:
+        fp.seek(0)
+        sig = fp.read(8)
+        if sig != _PNG_SIGNATURE:
+            return None
+        while True:
+            hdr = fp.read(8)
+            if len(hdr) < 8:
+                return None
+            length, chunk_type = struct.unpack(">I4s", hdr)
+            if chunk_type == b"eXIf":
+                has_exif = True
+            elif chunk_type in _PNG_TEXT_CHUNKS:
+                has_text = True
+            if chunk_type == b"IDAT":
+                seen_idat = True
+            elif seen_idat and chunk_type in _PNG_METADATA_CHUNKS:
+                has_post_idat_meta = True
+            if chunk_type == b"IEND":
+                seen_iend = True
+                break
+            fp.seek(length + 4, io.SEEK_CUR)
+        return (has_exif, has_text, has_post_idat_meta) if seen_iend else None
+    except Exception:
+        return None
+    finally:
+        try:
+            fp.seek(orig_pos)
+        except Exception:
+            pass
+
+
 def _collect_exif_details(
     img: Image.Image,
+    *,
+    png_scan: tuple[bool, bool, bool] | None = None,
 ) -> tuple[list[tuple[str, str]], bool]:
     """Return ([(tag_label, decoded_text)], has_thumbnail)."""
     items: list[tuple[str, str]] = []
     has_thumbnail = False
-    exif = img.getexif()
+    if png_scan is not None and not png_scan[0] and not png_scan[2] and "exif" not in img.info:
+        exif = None
+    else:
+        exif = img.getexif()
 
     if exif:
         for tag_id, value in exif.items():
@@ -256,15 +325,22 @@ def _inspect_opened_image(img: Image.Image) -> tuple[list[tuple[str, str, str]],
             seen_keys.add(key)
             records.append((detector_id, field_key, text))
 
+    png_scan = _png_scan_metadata_chunks(img)
+
     # 1. EXIF + sub-IFDs + embedded EXIF thumbnail
-    exif_items, has_thumbnail = _collect_exif_details(img)
+    exif_items, has_thumbnail = _collect_exif_details(img, png_scan=png_scan)
     for field_key, decoded_text in exif_items:
         _add("privacy.metadata.exif", field_key, decoded_text)
     if has_thumbnail:
         _add("privacy.metadata.thumbnail", "exif:IFD1.thumbnail", "")
 
     # 2. PNG text chunks (tEXt / iTXt / zTXt)
-    png_text = getattr(img, "text", None)
+    # Accessing PngImageFile.text forces full IDAT decompression to look for
+    # post-IDAT text chunks; skip it when header scan confirms zero text chunks.
+    if png_scan is not None and not png_scan[1] and not png_scan[2]:
+        png_text = None
+    else:
+        png_text = getattr(img, "text", None)
     if isinstance(png_text, dict):
         for k, v in png_text.items():
             key_str = str(k)
@@ -434,15 +510,18 @@ def strip_image_metadata(
     else:
         rgb = image.convert("RGB")
 
-    # Build a clean Image directly from raw RGB pixel bytes so .info is empty.
-    clean = Image.frombytes("RGB", rgb.size, rgb.tobytes())
+    # Copy only the raw pixel surface and clear all metadata dicts so zero ancillary chunks survive.
+    clean = rgb.copy()
+    clean.info.clear()
+    if hasattr(clean, "_exif"):
+        clean._exif = None
     if rgb is not image:
         rgb.close()
 
     buf = io.BytesIO()
     try:
         if fmt == "PNG":
-            clean.save(buf, format="PNG")
+            clean.save(buf, format="PNG", compress_level=1)
         elif fmt == "JPEG":
             clean.save(buf, format="JPEG", quality=int(quality), optimize=False)
         else:
