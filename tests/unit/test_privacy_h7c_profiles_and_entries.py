@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import inspect
 import json
-import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import click
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from video_scribe.cli import app as cli_app
@@ -512,18 +513,25 @@ def test_cli_privacy_profile_tightens_and_rejects_invalid() -> None:
 
 def test_cli_export_and_report_close_f13_privacy_options() -> None:
     runner = CliRunner()
-    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    root_cmd = typer.main.get_command(cli_app)
+    assert isinstance(root_cmd, click.Group)
     for command in ("export", "report"):
         result = runner.invoke(
             cli_app,
             [command, "--help"],
-            env={"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"},
+            env={
+                "TERMINAL_WIDTH": "240",
+                "COLUMNS": "240",
+                "NO_COLOR": "1",
+                "TERM": "dumb",
+            },
         )
         assert result.exit_code == 0
-        plain = ansi_re.sub("", result.output)
-        assert "--privacy-mode" in plain
-        assert "--privacy-policy" in plain
-        assert "--processing-profile" in plain
+        subcommand = root_cmd.commands[command]
+        option_flags = {opt for param in subcommand.params for opt in param.opts}
+        assert "--privacy-mode" in option_flags
+        assert "--privacy-policy" in option_flags
+        assert "--processing-profile" in option_flags
 
 
 # ---------------------------------------------------------- web entrypoints
