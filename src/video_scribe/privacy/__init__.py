@@ -84,6 +84,7 @@ from video_scribe.privacy.ocr_adapter import (
     RapidOcrLocalProvider,
     create_local_ocr_provider,
     is_rapidocr_available,
+    resolve_local_ocr_provider,
 )
 from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.privacy.projection import (
@@ -225,6 +226,7 @@ __all__ = [
     "redact_secrets_from_mapping",
     "redact_secrets_from_text",
     "require_allow",
+    "resolve_local_ocr_provider",
     "resolve_child_authorization",
     "restore_locally",
     "run_job_retention_cleanup",

@@ -68,13 +68,18 @@ class DocumentStitcher:
         content_loss_frame_ids: Collection[str] | None = None,
         semantic_policy: Any | None = None,
         visual_config: VisualDetectionConfig | None = None,
+        prefer_clean_z1_figures: bool = True,
+        watermark_attenuation: str = "off",
     ) -> tuple[MergedDocument, list[StitchDecision]]:
         """Run Level 1 Healing -> Level 2 Deterministic Suffix-Prefix Dedup ->
         Level 3 Optional Sync Arbiter -> Global Heading Normalization & Always-Crop Figures."""
         _ = diagram_mode  # Always crop when assets_dir is set; export chooses final mode.
         sanitized = privacy_view is not None and privacy_view.view_kind == "sanitized"
         crop_keyframes = keyframes_by_id
+        z1_used_frame_ids: set[str] = set()
         if sanitized:
+            # Hard security invariant: sanitized views strictly use Z1 only, never Z0,
+            # regardless of prefer_clean_z1_figures.
             z1_paths = z1_frame_paths or {}
             crop_keyframes = {
                 frame_id: record.model_copy(
@@ -83,6 +88,19 @@ class DocumentStitcher:
                 for frame_id, record in (keyframes_by_id or {}).items()
                 if frame_id in z1_paths
             }
+            z1_used_frame_ids = set(crop_keyframes.keys())
+        elif prefer_clean_z1_figures and z1_frame_paths:
+            merged_kfs: dict[str, KeyframeRecord] = {}
+            for frame_id, record in (keyframes_by_id or {}).items():
+                z1_candidate = z1_frame_paths.get(frame_id)
+                if z1_candidate is not None and Path(z1_candidate).is_file():
+                    merged_kfs[frame_id] = record.model_copy(
+                        update={"image_path": str(z1_candidate)}
+                    )
+                    z1_used_frame_ids.add(frame_id)
+                else:
+                    merged_kfs[frame_id] = record
+            crop_keyframes = merged_kfs
         effective_source = source_video
         if sanitized:
             effective_source = opaque_source_id or (
@@ -224,8 +242,16 @@ class DocumentStitcher:
 
             if decision.kind == StitchDecisionKind.NO_OVERLAP and remaining_right:
                 implicit_heal = heal_implicit_paragraph_overlap(merged_blocks, remaining_right)
-                if implicit_heal.healed and implicit_heal.healed_block is not None:
-                    merged_blocks[-1] = implicit_heal.healed_block
+                if implicit_heal.healed and (
+                    implicit_heal.replacement_left_blocks is not None
+                    or implicit_heal.healed_block is not None
+                ):
+                    if implicit_heal.replacement_left_blocks is not None:
+                        del merged_blocks[-implicit_heal.replaced_left_count :]
+                        merged_blocks.extend(implicit_heal.replacement_left_blocks)
+                    else:
+                        assert implicit_heal.healed_block is not None
+                        merged_blocks[-1] = implicit_heal.healed_block
                     merged_blocks.extend(implicit_heal.remaining_right_blocks)
                     healed_boundaries += 1
                     decisions.append(
@@ -234,7 +260,7 @@ class DocumentStitcher:
                             right_batch_id=right_batch.batch_id,
                             kind=StitchDecisionKind.HEALED_SPLIT,
                             similarity_score=1.0,
-                            dropped_right_blocks=1,
+                            dropped_right_blocks=implicit_heal.dropped_right_blocks,
                             merged_boundary_block=True,
                             detail=implicit_heal.detail,
                         )
@@ -258,6 +284,12 @@ class DocumentStitcher:
             assets_dir=assets_dir,
             warnings=warnings,
             photo_enhance=photo_enhance,
+            watermark_attenuation=(
+                watermark_attenuation
+                if (not sanitized and prefer_clean_z1_figures)
+                else "off"
+            ),
+            skip_watermark_frame_ids=z1_used_frame_ids,
         )
 
         privacy_view = _apply_privacy_postprocessing(

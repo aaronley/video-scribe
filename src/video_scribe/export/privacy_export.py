@@ -130,6 +130,7 @@ def export_local_restored_document(
                 Path(work_dir),
                 staging,
                 EnhanceMode.OFF,
+                prefer_clean_z1=False,
             )
             export_result = export_document(
                 restored_doc,

@@ -12,7 +12,7 @@ import os
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from video_scribe.config import (
@@ -26,9 +26,11 @@ from video_scribe.privacy import (
     ManualRedactionBox,
     PrivacyPolicyEngine,
     build_job_audit_summary,
+    resolve_local_ocr_provider,
 )
 from video_scribe.privacy.engine import FramePrepareInput, PrivacyEngine
 from video_scribe.privacy.governance import load_active_org_policy_with_status
+from video_scribe.privacy.sanitizer import LocalOcrProvider
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     MarkCategory,
@@ -411,6 +413,8 @@ def prepare_job_privacy(
     manual_boxes: Sequence[ManualRedactionBox | Mapping[str, Any]] | None = None,
     source_classification: SourceClassification | str | None = None,
     privacy_config: PrivacyConfig | None = None,
+    ocr_provider: LocalOcrProvider | None = None,
+    local_ocr: Literal["off", "auto", "on"] = "auto",
 ) -> dict[str, Any]:
     """Build local Z1 candidates for a job.  This function performs zero egress."""
     work_dir, store = _open_store(work_root, job_id)
@@ -472,7 +476,21 @@ def prepare_job_privacy(
             )
         )
     policy_engine = PrivacyPolicyEngine(policy)
-    engine = PrivacyEngine(policy_engine=policy_engine)
+    ocr_mode = str(local_ocr).strip().lower()
+    if ocr_mode not in {"off", "auto", "on"}:
+        raise ValueError(
+            f"invalid local OCR mode: {local_ocr!r}; expected 'off', 'auto', or 'on'"
+        )
+    effective_ocr = resolve_local_ocr_provider(
+        ocr_mode,
+        explicit_provider=ocr_provider,
+        ocr_deep_scan=bool(getattr(policy.checks, "ocr_deep_scan", True)),
+    )
+    engine = PrivacyEngine(
+        policy_engine=policy_engine,
+        ocr_provider=effective_ocr,
+        require_visual_ocr=(ocr_mode == "on"),
+    )
     z1_dir = work_dir / "privacy" / "candidates"
     z1_dir.mkdir(parents=True, exist_ok=True)
     destinations = list(policy.approved_destinations)
@@ -525,6 +543,7 @@ def prepare_job_privacy(
         "validation_id": outcome.validation.validation_id
         if outcome.validation is not None
         else None,
+        "local_ocr_active": effective_ocr is not None,
     }
     payload["decision"] = outcome.decision.value
     payload["reason_codes"] = [code.value for code in outcome.reason_codes]

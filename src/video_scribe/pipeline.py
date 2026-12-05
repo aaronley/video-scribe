@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -120,6 +120,7 @@ class VideoScribePipeline:
         privacy_gateway_transport: Any | None = None,
         privacy_ocr_provider: Any | None = None,
         privacy_dns_resolver: Any | None = None,
+        privacy_local_ocr: Literal["off", "auto", "on"] = "auto",
     ) -> None:
         self.config = config if config is not None else AppConfig()
         self.work_root = Path(work_root) if work_root is not None else Path("work")
@@ -131,6 +132,12 @@ class VideoScribePipeline:
         self.privacy_gateway_transport = privacy_gateway_transport
         self.privacy_ocr_provider = privacy_ocr_provider
         self.privacy_dns_resolver = privacy_dns_resolver
+        ocr_mode = str(privacy_local_ocr).strip().lower()
+        if ocr_mode not in {"off", "auto", "on"}:
+            raise ValueError(
+                f"privacy_local_ocr must be 'off', 'auto', or 'on': {privacy_local_ocr!r}"
+            )
+        self.privacy_local_ocr: Literal["off", "auto", "on"] = ocr_mode  # type: ignore[assignment]
         self._progress = progress or (lambda _message: None)
         self._active_arbiter: SyncOpenAIBoundaryArbiter | None = None
 
@@ -426,9 +433,20 @@ class VideoScribePipeline:
         work_dir: Path,
         staging_dir: Path,
         mode: EnhanceMode,
+        *,
+        z1_frame_paths: Mapping[str, Path] | None = None,
+        prefer_clean_z1: bool = True,
+        watermark_attenuation: str = "off",
     ) -> int:
         return pipeline_import_export.recrop_figures_for_export(
-            document, keyframes, work_dir, staging_dir, mode
+            document,
+            keyframes,
+            work_dir,
+            staging_dir,
+            mode,
+            z1_frame_paths=z1_frame_paths,
+            prefer_clean_z1=prefer_clean_z1,
+            watermark_attenuation=watermark_attenuation,
         )
 
     def generate_report(

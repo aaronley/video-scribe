@@ -25,6 +25,7 @@ class ExportOptions(BaseModel):
     include_provenance_json: bool = True
     docx_reference_path: str | None = None
     prefer_pandoc: bool = True
+    prefer_clean_z1_figures: bool = True
 
 
 class ExportArtifact(BaseModel):

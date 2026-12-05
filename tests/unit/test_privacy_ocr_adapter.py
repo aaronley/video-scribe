@@ -6,6 +6,7 @@ import math
 import sys
 import time
 import types
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from video_scribe.privacy.ocr_adapter import (
     RapidOcrLocalProvider,
     create_local_ocr_provider,
     is_rapidocr_available,
+    resolve_local_ocr_provider,
 )
 from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.schemas.privacy import MarkCategory, ReasonCode, SourceRef
@@ -343,3 +345,142 @@ def test_provider_feeds_protected_watermark_into_privacy_findings(tmp_path: Path
     assert finding.bbox_norm.y2 == pytest.approx(0.4)
     assert finding.policy_reason == ReasonCode.PROTECTED_MARK
     assert finding.confidence is not None and finding.confidence <= 0.95
+
+def test_resolve_local_ocr_provider_mode_off_returns_none() -> None:
+    assert resolve_local_ocr_provider("off") is None
+
+
+def test_resolve_local_ocr_provider_explicit_provider_always_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "video_scribe.privacy.ocr_adapter.is_rapidocr_available", lambda: False
+    )
+    explicit = RapidOcrLocalProvider(engine=lambda _im: None)
+    assert resolve_local_ocr_provider("off", explicit_provider=explicit) is explicit
+    assert resolve_local_ocr_provider("on", explicit_provider=explicit) is explicit
+
+
+def test_resolve_local_ocr_provider_invalid_mode_raises() -> None:
+    with pytest.raises(ValueError):
+        resolve_local_ocr_provider("sometimes")
+    with pytest.raises(ValueError):
+        resolve_local_ocr_provider("")
+
+
+def test_resolve_local_ocr_provider_auto_respects_deep_scan_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "video_scribe.privacy.ocr_adapter.is_rapidocr_available", lambda: True
+    )
+    assert resolve_local_ocr_provider("auto", ocr_deep_scan=False) is None
+
+
+def test_resolve_local_ocr_provider_on_missing_dependency_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "video_scribe.privacy.ocr_adapter.is_rapidocr_available", lambda: False
+    )
+    with pytest.raises(PrivacyValidationError) as excinfo:
+        resolve_local_ocr_provider("on")
+    assert ReasonCode.DETECTOR_UNAVAILABLE in excinfo.value.reason_codes
+    assert resolve_local_ocr_provider("auto") is None
+
+
+def test_resolve_local_ocr_provider_auto_returns_cached_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeRapidOcr:
+        def __init__(self) -> None:
+            pass
+
+        def __call__(self, _array: np.ndarray) -> object:
+            return ([], [0.01])
+
+    monkeypatch.setattr(
+        "video_scribe.privacy.ocr_adapter.is_rapidocr_available", lambda: True
+    )
+    monkeypatch.setattr(
+        "video_scribe.privacy.ocr_adapter._load_rapidocr_class", lambda: FakeRapidOcr
+    )
+
+    first = resolve_local_ocr_provider("auto", min_confidence=0.3)
+    second = resolve_local_ocr_provider("auto", min_confidence=0.3)
+    other = resolve_local_ocr_provider("on", min_confidence=0.5)
+
+    assert isinstance(first, RapidOcrLocalProvider)
+    assert first is second
+    assert other is not first
+    assert first.min_confidence == pytest.approx(0.3)
+    assert other is not None and other.min_confidence == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    "bad_confidence",
+    [1.5, -0.1, math.nan, math.inf, -math.inf, "high", None],
+)
+def test_resolve_local_ocr_provider_validates_min_confidence_before_any_exit(
+    bad_confidence: object,
+) -> None:
+    """P2-1: invalid confidence fails before off/explicit short-circuits."""
+    with pytest.raises(ValueError):
+        resolve_local_ocr_provider("off", min_confidence=bad_confidence)  # type: ignore[arg-type]
+
+    explicit = RapidOcrLocalProvider(engine=lambda _im: None)
+    with pytest.raises(ValueError):
+        resolve_local_ocr_provider(
+            "off",
+            explicit_provider=explicit,
+            min_confidence=bad_confidence,  # type: ignore[arg-type]
+        )
+
+
+def test_resolve_local_ocr_provider_cache_isolates_classes_without_id_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1: weak, class-keyed cache never aliases distinct engine classes."""
+    from video_scribe.privacy import ocr_adapter
+
+    class FirstBackend:
+        def __init__(self) -> None:
+            pass
+
+        def __call__(self, _array: np.ndarray) -> object:
+            return ([], [0.01])
+
+    class SecondBackend(FirstBackend):
+        pass
+
+    monkeypatch.setattr(ocr_adapter, "is_rapidocr_available", lambda: True)
+    monkeypatch.setattr(ocr_adapter, "_load_rapidocr_class", lambda: FirstBackend)
+    first = resolve_local_ocr_provider("on", min_confidence=0.2)
+    again = resolve_local_ocr_provider("on", min_confidence=0.2)
+    monkeypatch.setattr(ocr_adapter, "_load_rapidocr_class", lambda: SecondBackend)
+    second = resolve_local_ocr_provider("on", min_confidence=0.2)
+
+    assert first is again
+    assert isinstance(first, RapidOcrLocalProvider)
+    assert second is not first
+    assert isinstance(ocr_adapter._SHARED_PROVIDERS, weakref.WeakKeyDictionary)
+    assert FirstBackend in ocr_adapter._SHARED_PROVIDERS
+    assert SecondBackend in ocr_adapter._SHARED_PROVIDERS
+
+
+def test_resolve_local_ocr_provider_degrades_for_non_weakrefable_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1: non-weakrefable test doubles are never cached and never raise."""
+    from video_scribe.privacy import ocr_adapter
+
+    dummy = object()  # object instances do not support weak references.
+    monkeypatch.setattr(ocr_adapter, "is_rapidocr_available", lambda: True)
+    monkeypatch.setattr(ocr_adapter, "_load_rapidocr_class", lambda: dummy)
+
+    first = resolve_local_ocr_provider("on", min_confidence=0.2)
+    second = resolve_local_ocr_provider("on", min_confidence=0.2)
+
+    assert isinstance(first, RapidOcrLocalProvider)
+    assert isinstance(second, RapidOcrLocalProvider)
+    assert first is not second

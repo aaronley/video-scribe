@@ -15,6 +15,7 @@ from video_scribe.pipeline_common import (
     _resolve_privacy_destination_id,
     _write_json_atomic,
     _z1_frame_paths_from_store,
+    resolve_verified_z1_frame_paths,
 )
 from video_scribe.privacy.engine import PrivacyEngine
 from video_scribe.privacy.gateway import PrivacyGateway
@@ -270,16 +271,28 @@ def _prepare_revision_frames(
     source_classification: SourceClassification,
     cancel_token: Any | None,
     destination_id: str,
+    ocr_provider: Any | None = None,
+    local_ocr_mode: str = "auto",
 ) -> dict[str, bytes]:
     """Sanitize only the candidate keyframes needed for block revision."""
     from video_scribe.privacy.engine import load_verified_z1_artifacts
+    from video_scribe.privacy.ocr_adapter import resolve_local_ocr_provider
 
     reused = load_verified_z1_artifacts(
         store, manifest.job_id, policy_fingerprint=policy.policy_fingerprint
     )
+    effective_ocr = resolve_local_ocr_provider(
+        local_ocr_mode,
+        explicit_provider=ocr_provider,
+        ocr_deep_scan=bool(
+            getattr(getattr(privacy_config, "checks", None), "ocr_deep_scan", True)
+        ),
+    )
     engine = PrivacyEngine(
         policy_engine=policy,
         validator=PrivacyValidator(policy, config=privacy_config),
+        ocr_provider=effective_ocr,
+        require_visual_ocr=(str(local_ocr_mode).strip().lower() == "on"),
     )
     by_id = {record.frame_id: record for record in keyframes}
     frozen: dict[str, bytes] = {}
@@ -396,6 +409,22 @@ def _run_cached_vlm_revisions(
                 job_id=manifest.job_id,
                 edits=[produced],
             )
+            sanitized_doc = (
+                document.privacy_view is not None
+                and document.privacy_view.view_kind == "sanitized"
+            )
+            prefer_clean_z1 = bool(
+                getattr(host.config.export, "prefer_clean_z1_figures", True)
+            )
+            rev_z1_paths = (
+                _z1_frame_paths_from_store(store, document.job_id)
+                if sanitized_doc
+                else (
+                    resolve_verified_z1_frame_paths(store, document.job_id)
+                    if prefer_clean_z1
+                    else None
+                )
+            )
             apply_patch_to_document(
                 document,
                 dry_run_patch,
@@ -403,9 +432,8 @@ def _run_cached_vlm_revisions(
                 keyframes=keyframes,
                 dry_run=True,
                 photo_enhance=enhance_mode,
-                z1_frame_paths=_z1_frame_paths_from_store(
-                    store, document.job_id
-                ),
+                z1_frame_paths=rev_z1_paths,
+                prefer_clean_z1=prefer_clean_z1,
             )
             cache.put(key, produced)
             edits.append(produced)
@@ -439,6 +467,8 @@ def _prepare_revision_privacy(
     dict[str, bytes],
     SourceClassification,
 ]:
+    from video_scribe.privacy.models import PrivacyValidationError
+    from video_scribe.privacy.ocr_adapter import resolve_local_ocr_provider
     from video_scribe.privacy.policy import (
         load_active_job_authorization,
         resolve_effective_job_privacy_config,
@@ -483,6 +513,21 @@ def _prepare_revision_privacy(
         if authorization is not None
         else SourceClassification.UNKNOWN
     )
+    local_ocr_mode = str(getattr(host, "privacy_local_ocr", "auto")).strip().lower()
+    try:
+        local_ocr_provider = resolve_local_ocr_provider(
+            local_ocr_mode,
+            explicit_provider=getattr(host, "privacy_ocr_provider", None),
+            ocr_deep_scan=bool(
+                getattr(getattr(config, "checks", None), "ocr_deep_scan", True)
+            ),
+        )
+    except PrivacyValidationError as exc:
+        raise PrivacyPolicyError(
+            "Privacy policy blocked VLM revision because required local OCR is unavailable",
+            reason_codes=exc.reason_codes,
+            decision=PrivacyDecision.BLOCK,
+        ) from exc
     frozen = _prepare_revision_frames(
         store=store,
         manifest=manifest,
@@ -499,6 +544,8 @@ def _prepare_revision_privacy(
             host._effective_recognition_config().model,
             RequestPurpose.BLOCK_REVISION,
         ),
+        ocr_provider=local_ocr_provider,
+        local_ocr_mode=local_ocr_mode,
     )
     return (
         config,
@@ -675,6 +722,25 @@ def apply_patch_and_cascade(
             f"Revision history belongs to job {history.job_id!r}, "
             f"not {document.job_id!r}"
         )
+    sanitized_doc = (
+        document.privacy_view is not None
+        and document.privacy_view.view_kind == "sanitized"
+    )
+    effective_export = (
+        export_options if export_options is not None else host.config.export
+    )
+    prefer_clean_z1 = bool(
+        getattr(effective_export, "prefer_clean_z1_figures", True)
+    )
+    patch_z1_paths = (
+        _z1_frame_paths_from_store(store, document.job_id)
+        if sanitized_doc
+        else (
+            resolve_verified_z1_frame_paths(store, document.job_id)
+            if prefer_clean_z1
+            else None
+        )
+    )
     outcome = apply_patch_to_document(
         document,
         patch,
@@ -685,7 +751,8 @@ def apply_patch_and_cascade(
             if photo_enhance is not None
             else host.config.ingest.photo_enhance
         ),
-        z1_frame_paths=_z1_frame_paths_from_store(store, document.job_id),
+        z1_frame_paths=patch_z1_paths,
+        prefer_clean_z1=prefer_clean_z1,
     )
     store.save_merged_document(outcome.document)
     entries = [

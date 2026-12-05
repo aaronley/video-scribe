@@ -6,7 +6,7 @@ import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 import typer
@@ -304,6 +304,10 @@ def prepare(
     job_id: Annotated[
         str | None, typer.Option("--job-id", help="Job id (defaults to directory name)")
     ] = None,
+    local_ocr: Annotated[
+        Literal["off", "auto", "on"],
+        typer.Option("--local-ocr", help="Local offline OCR: off, auto, on"),
+    ] = "auto",
     work_root: Annotated[
         Path | None, typer.Option("--work-root", help="Job work root directory")
     ] = None,
@@ -320,7 +324,9 @@ def prepare(
             privacy_policy=policy,
             watermark_attenuation=watermark_attenuation,
         )
-        payload = prepare_job_privacy(root, resolved_job, privacy_config=config)
+        payload = prepare_job_privacy(
+            root, resolved_job, privacy_config=config, local_ocr=local_ocr
+        )
     except (ValueError, FileNotFoundError, PrivacyError) as exc:
         stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
         raise typer.Exit(code=exit_code_for_privacy_error(exc)) from exc

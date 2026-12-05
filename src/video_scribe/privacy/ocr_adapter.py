@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import threading
+import weakref
 from typing import Any, Literal
 
 import numpy as np
@@ -24,7 +25,16 @@ __all__ = [
     "RapidOcrLocalProvider",
     "create_local_ocr_provider",
     "is_rapidocr_available",
+    "resolve_local_ocr_provider",
 ]
+
+_SHARED_PROVIDERS_LOCK = threading.Lock()
+# Keyed by the RapidOCR class object (not ``id()``) so garbage-collected or
+# monkeypatched classes cannot collide with a reused numeric id. Classes that
+# do not support weak references simply bypass the cache.
+_SHARED_PROVIDERS: weakref.WeakKeyDictionary[
+    Any, dict[float, RapidOcrLocalProvider]
+] = weakref.WeakKeyDictionary()
 
 _MISSING_DEPENDENCY_MESSAGE = (
     "rapidocr-onnxruntime is not installed; install optional extra 'video-scribe[ocr]'"
@@ -250,3 +260,62 @@ def create_local_ocr_provider(
             reason_codes=(ReasonCode.DETECTOR_UNAVAILABLE,),
         )
     return None
+
+
+def resolve_local_ocr_provider(
+    mode: Literal["off", "auto", "on"] | str = "auto",
+    *,
+    explicit_provider: LocalOcrProvider | None = None,
+    ocr_deep_scan: bool = True,
+    min_confidence: float = 0.0,
+) -> LocalOcrProvider | None:
+    """Resolve an explicit or cached offline RapidOCR provider for pipeline/CLI entry points.
+
+    - ``explicit_provider`` always wins when supplied by caller/tests.
+    - ``mode="off"`` disables automatic local OCR.
+    - ``mode="auto"`` reuses a cached ``RapidOcrLocalProvider`` when
+      ``ocr_deep_scan`` is enabled and ``rapidocr-onnxruntime`` is installed,
+      otherwise returns ``None``.
+    - ``mode="on"`` requires ``rapidocr-onnxruntime`` and fails closed with
+      ``ReasonCode.DETECTOR_UNAVAILABLE`` when absent.
+    """
+    try:
+        confidence = float(min_confidence)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("min_confidence must be within [0.0, 1.0]") from exc
+    if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+        raise ValueError("min_confidence must be within [0.0, 1.0]")
+    if explicit_provider is not None:
+        return explicit_provider
+    normalized = str(mode).strip().lower()
+    if normalized not in {"off", "auto", "on"}:
+        raise ValueError(
+            f"Invalid local OCR mode {mode!r}; expected 'off', 'auto', or 'on'"
+        )
+    if normalized == "off":
+        return None
+    if normalized == "auto" and not ocr_deep_scan:
+        return None
+    if not is_rapidocr_available():
+        if normalized == "on":
+            raise PrivacyValidationError(
+                _MISSING_DEPENDENCY_MESSAGE,
+                reason_codes=(ReasonCode.DETECTOR_UNAVAILABLE,),
+            )
+        return None
+    rapidocr_cls = _load_rapidocr_class()
+    with _SHARED_PROVIDERS_LOCK:
+        try:
+            per_confidence = _SHARED_PROVIDERS.get(rapidocr_cls)
+            if per_confidence is None:
+                per_confidence = {}
+                _SHARED_PROVIDERS[rapidocr_cls] = per_confidence
+        except TypeError:
+            # A test double or builtin class may not support weak references;
+            # degrade safely by returning an uncached instance.
+            return RapidOcrLocalProvider(min_confidence=confidence)
+        cached = per_confidence.get(confidence)
+        if cached is None:
+            cached = RapidOcrLocalProvider(min_confidence=confidence)
+            per_confidence[confidence] = cached
+        return cached

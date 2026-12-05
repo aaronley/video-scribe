@@ -656,6 +656,7 @@ def _crop_png(source: Path, bbox: NormBBox, *, photo_enhance: str = "auto") -> b
             bottom = max(top + 1, min(height, int(round(bbox.y2 * height))))
             crop = image.crop((left, top, right, bottom))
             crop, _ = enhance_pil_image(crop, mode=enhance_mode)
+            crop.info.clear()
             try:
                 buffer = io.BytesIO()
                 crop.save(buffer, format="PNG")
@@ -675,6 +676,7 @@ def apply_patch_to_document(
     dry_run: bool = False,
     photo_enhance: str = "auto",
     z1_frame_paths: Mapping[str, Path] | None = None,
+    prefer_clean_z1: bool = True,
 ) -> PatchOutcome:
     """Validate every edit in memory, then atomically write recropped PNGs."""
     if patch.job_id is not None and patch.job_id != document.job_id:
@@ -705,6 +707,7 @@ def apply_patch_to_document(
     work = Path(work_dir)
     assets_dir = (work / "assets").resolve()
     keyframes_dir = (work / "keyframes").resolve()
+    selected_frames_dir = (work / "selected_frames").resolve()
     kf_map = _frame_map(keyframes)
     name_counts = _collect_asset_names(assets_dir, document.blocks)
     allocated: set[str] = set()
@@ -813,17 +816,38 @@ def apply_patch_to_document(
                             f"a Z1 frame for {frame_id!r}; no Z0 fallback is permitted"
                         )
                     source = Path(z1_source)
+                    if not _contained(source, work.resolve()) or _contained(
+                        source, keyframes_dir
+                    ) or _contained(source, selected_frames_dir):
+                        raise RevisionError(
+                            f"Block {candidate.block_id}: Z1 frame escapes privacy directory: "
+                            f"{source}"
+                        )
                 else:
-                    if record is None:
-                        raise RevisionError(
-                            f"Block {candidate.block_id}: unknown keyframe {frame_id!r}"
-                        )
-                    source = Path(record.image_path)
-                    if not _contained(source, keyframes_dir):
-                        raise RevisionError(
-                            f"Block {candidate.block_id}: keyframe escapes the "
-                            f"keyframes directory: {source}"
-                        )
+                    z1_source = (
+                        (z1_frame_paths or {}).get(frame_id)
+                        if prefer_clean_z1
+                        else None
+                    )
+                    if (
+                        z1_source is not None
+                        and Path(z1_source).is_file()
+                        and _contained(Path(z1_source), work.resolve())
+                        and not _contained(Path(z1_source), keyframes_dir)
+                        and not _contained(Path(z1_source), selected_frames_dir)
+                    ):
+                        source = Path(z1_source)
+                    else:
+                        if record is None:
+                            raise RevisionError(
+                                f"Block {candidate.block_id}: unknown keyframe {frame_id!r}"
+                            )
+                        source = Path(record.image_path)
+                        if not _contained(source, keyframes_dir):
+                            raise RevisionError(
+                                f"Block {candidate.block_id}: keyframe escapes the "
+                                f"keyframes directory: {source}"
+                            )
                 if not source.is_file():
                     raise RevisionError(
                         f"Block {candidate.block_id}: keyframe image missing: {source}"

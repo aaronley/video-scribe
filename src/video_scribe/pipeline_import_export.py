@@ -6,21 +6,20 @@ import json
 import re
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
 from pydantic import ValidationError
 
-from video_scribe.cancellation import CancelToken, raise_if_cancelled
+from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
 from video_scribe.export import (
     ReportArtifact,
     export_document,
     export_inspection_report,
     export_local_restored_document,
 )
-from video_scribe.ingest.enhance import EnhanceMode, enhance_pil_image
+from video_scribe.ingest.enhance import EnhanceMode
 from video_scribe.pipeline_common import (
     PipelineError,
     PipelineHost,
@@ -28,15 +27,29 @@ from video_scribe.pipeline_common import (
     _accepts_keyword,
     _coerce_batch_entries,
     _is_full_roi,
+)
+from video_scribe.privacy.figure_reuse import (
     _opaque_source_id,
-    _z1_frame_paths_from_store,
+    build_local_clean_stitch_kwargs,
+    compute_export_figure_staging_plan,
+)
+from video_scribe.privacy.figure_reuse import (
+    has_croppable_figures as has_croppable_figures,
+)
+from video_scribe.privacy.figure_reuse import (
+    is_contained_z1_file as is_contained_z1_file,
+)
+from video_scribe.privacy.figure_reuse import (
+    recrop_figures_for_export as recrop_figures_for_export,
+)
+from video_scribe.privacy.figure_reuse import (
+    z1_frame_paths_from_store as _z1_frame_paths_from_store,
 )
 from video_scribe.privacy.models import PlaceholderValidationReport, PrivacyDecision
 from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.revision import RevisionError, load_revision_history
 from video_scribe.schemas.document_ir import (
     BatchRecognitionResult,
-    BlockType,
     MergedDocument,
     PrivacyViewMetadata,
 )
@@ -49,6 +62,9 @@ from video_scribe.schemas.privacy import (
 )
 from video_scribe.schemas.video import KeyframeRecord
 from video_scribe.state.store import JobStore
+
+_has_croppable_figures = has_croppable_figures
+_is_contained_z1_file = is_contained_z1_file
 
 
 def load_batches(source: Path) -> list[BatchRecognitionResult]:
@@ -237,6 +253,20 @@ def _stitch_and_export_imported_batches(
             stitch_kwargs["opaque_source_id"] = _opaque_source_id(
                 manifest.job_id, str(manifest.video_meta.path)
             )
+        else:
+            prefer_clean_z1 = bool(
+                getattr(host.config.export, "prefer_clean_z1_figures", True)
+            )
+            stitch_kwargs.update(
+                build_local_clean_stitch_kwargs(
+                    store,
+                    manifest.job_id,
+                    host.config.privacy,
+                    stitcher.stitch,
+                    prefer_clean_z1=prefer_clean_z1,
+                    accepts_keyword_fn=_accepts_keyword,
+                )
+            )
         stitched = stitcher.stitch(batches, **stitch_kwargs)
     finally:
         if host._active_arbiter is not None:
@@ -365,96 +395,6 @@ def import_batches(
     )
 
 
-def recrop_figures_for_export(
-    document: MergedDocument,
-    keyframes: list[KeyframeRecord],
-    work_dir: Path,
-    staging_dir: Path,
-    mode: EnhanceMode,
-    z1_frame_paths: Mapping[str, Path] | None = None,
-) -> int:
-    """Re-crop valid figure blocks into ``staging_dir`` (Z1-only for sanitized docs)."""
-    work = Path(work_dir).resolve()
-    keyframes_dir = (work / "keyframes").resolve()
-    selected_frames_dir = (work / "selected_frames").resolve()
-    assets_root = (work / "assets").resolve()
-    staging_root = Path(staging_dir).resolve()
-    by_id = {record.frame_id: record for record in keyframes}
-    sanitized = (
-        document.privacy_view is not None
-        and document.privacy_view.view_kind == "sanitized"
-    )
-    if sanitized and z1_frame_paths is None:
-        z1_frame_paths = _z1_frame_paths_from_store(
-            JobStore(work), document.job_id
-        )
-    recropped = 0
-    for block in document.blocks:
-        if (
-            block.block_type != BlockType.FIGURE
-            or block.figure_bbox is None
-            or not block.figure_asset_path
-        ):
-            continue
-        relative = Path(str(block.figure_asset_path).replace("\\", "/"))
-        if relative.is_absolute() or relative.parts != ("assets", relative.name):
-            continue
-        name = relative.name
-        if name in {"", ".", ".."} or "/" in name or "\\" in name:
-            continue
-        try:
-            if not (assets_root / name).resolve().is_relative_to(assets_root):
-                continue
-            destination = (staging_root / name).resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if not destination.is_relative_to(staging_root):
-            continue
-        frame_id = block.figure_frame_id
-        if not frame_id and block.provenance and block.provenance.frame_ids:
-            frame_id = block.provenance.frame_ids[0]
-        if sanitized:
-            z1_source = (z1_frame_paths or {}).get(frame_id) if frame_id else None
-            if z1_source is None:
-                continue
-            try:
-                source = Path(z1_source).resolve()
-            except (OSError, RuntimeError, ValueError):
-                continue
-            if not source.is_file():
-                continue
-        else:
-            record = by_id.get(frame_id) if frame_id else None
-            if record is None or not record.image_path or "\x00" in record.image_path:
-                continue
-            try:
-                source = Path(record.image_path).resolve()
-            except (OSError, RuntimeError, ValueError):
-                continue
-            if not source.is_file() or not (
-                source.is_relative_to(keyframes_dir)
-                or source.is_relative_to(selected_frames_dir)
-            ):
-                continue
-        bbox = block.figure_bbox
-        try:
-            with Image.open(source) as opened:
-                image = opened.convert("RGB")
-                width, height = image.size
-                left = max(0, min(width - 1, int(round(bbox.x1 * width))))
-                top = max(0, min(height - 1, int(round(bbox.y1 * height))))
-                right = max(left + 1, min(width, int(round(bbox.x2 * width))))
-                bottom = max(top + 1, min(height, int(round(bbox.y2 * height))))
-                cropped = image.crop((left, top, right, bottom))
-        except (OSError, ValueError):
-            continue
-        cropped, _ = enhance_pil_image(cropped, mode=mode)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        cropped.save(destination, format="PNG")
-        recropped += 1
-    return recropped
-
-
 def re_export(
     host: PipelineHost,
     job_id: str | None = None,
@@ -491,16 +431,32 @@ def re_export(
     explicit_enhance = photo_enhance is not None or (
         options is not None and getattr(options, "photo_enhance", None) is not None
     )
+    sanitized = (
+        document.privacy_view is not None
+        and document.privacy_view.view_kind == "sanitized"
+    )
+    prefer_clean_z1 = bool(getattr(export_options, "prefer_clean_z1_figures", True))
+    plan = compute_export_figure_staging_plan(
+        store, document, host.config.privacy, prefer_clean_z1=prefer_clean_z1
+    )
+    verified_z1 = plan.verified_z1
+    wm_mode = plan.wm_mode
+    needs_clean_staging = plan.needs_clean_staging
+    needs_original_staging = plan.needs_original_staging
     target = Path(output_dir) if output_dir is not None else store.work_dir / "output"
-    if explicit_enhance:
+    if explicit_enhance or needs_clean_staging or needs_original_staging:
         keyframes = store.load_keyframes()
-        if keyframes:
-            mode = EnhanceMode(
-                str(
-                    effective_enhance
-                    if effective_enhance is not None
-                    else (photo_enhance or "")
+        if keyframes or (needs_clean_staging and verified_z1):
+            mode = (
+                EnhanceMode(
+                    str(
+                        effective_enhance
+                        if effective_enhance is not None
+                        else (photo_enhance or "")
+                    )
                 )
+                if explicit_enhance
+                else EnhanceMode.OFF
             )
             with tempfile.TemporaryDirectory(
                 prefix="vs-enhanced-assets-", ignore_cleanup_errors=True
@@ -508,8 +464,24 @@ def re_export(
                 staging = Path(staging_tmp)
                 if store.assets_dir.is_dir():
                     shutil.copytree(store.assets_dir, staging, dirs_exist_ok=True)
+                recrop_kwargs: dict[str, Any] = {}
+                if _accepts_keyword(host._recrop_figures_for_export, "z1_frame_paths"):
+                    recrop_kwargs["z1_frame_paths"] = (
+                        verified_z1 if (not sanitized and prefer_clean_z1) else None
+                    )
+                if _accepts_keyword(host._recrop_figures_for_export, "prefer_clean_z1"):
+                    recrop_kwargs["prefer_clean_z1"] = prefer_clean_z1
+                if _accepts_keyword(
+                    host._recrop_figures_for_export, "watermark_attenuation"
+                ):
+                    recrop_kwargs["watermark_attenuation"] = wm_mode
                 host._recrop_figures_for_export(
-                    document, keyframes, store.work_dir, staging, mode
+                    document,
+                    keyframes,
+                    store.work_dir,
+                    staging,
+                    mode,
+                    **recrop_kwargs,
                 )
                 return export_document(
                     document, target, export_options, source_assets_dir=staging
@@ -741,19 +713,40 @@ def reexport_job(
         and getattr(export_options, "photo_enhance", None) is not None
     )
 
-    if explicit_enhance and keyframes:
-        sanitized = (
-            document.privacy_view is not None
-            and document.privacy_view.view_kind == "sanitized"
-        )
+    sanitized = (
+        document.privacy_view is not None
+        and document.privacy_view.view_kind == "sanitized"
+    )
+    prefer_clean_z1 = bool(getattr(effective_opts, "prefer_clean_z1_figures", True))
+    has_state_db = (resolved_dir / "state.db").is_file()
+    job_store = (
+        JobStore(resolved_dir)
+        if has_state_db and not sanitized and has_croppable_figures(document)
+        else None
+    )
+    plan = compute_export_figure_staging_plan(
+        job_store, document, host.config.privacy, prefer_clean_z1=prefer_clean_z1
+    )
+    verified_z1 = plan.verified_z1
+    wm_mode = plan.wm_mode
+    needs_clean_staging = plan.needs_clean_staging
+    needs_original_staging = plan.needs_original_staging
+
+    if (explicit_enhance or needs_clean_staging or needs_original_staging) and (
+        keyframes or (needs_clean_staging and verified_z1)
+    ):
         if not sanitized:
             keyframes = _apply_selected_roi_paths(resolved_dir, keyframes)
-        mode = EnhanceMode(
-            str(
-                effective_enhance
-                if effective_enhance is not None
-                else (photo_enhance or "")
+        mode = (
+            EnhanceMode(
+                str(
+                    effective_enhance
+                    if effective_enhance is not None
+                    else (photo_enhance or "")
+                )
             )
+            if explicit_enhance
+            else EnhanceMode.OFF
         )
         with tempfile.TemporaryDirectory(
             prefix="vs-enhanced-assets-", ignore_cleanup_errors=True
@@ -761,8 +754,24 @@ def reexport_job(
             staging = Path(staging_tmp)
             if assets_dir.is_dir():
                 shutil.copytree(assets_dir, staging, dirs_exist_ok=True)
+            recrop_kwargs: dict[str, Any] = {}
+            if _accepts_keyword(host._recrop_figures_for_export, "z1_frame_paths"):
+                recrop_kwargs["z1_frame_paths"] = (
+                    verified_z1 if (not sanitized and prefer_clean_z1) else None
+                )
+            if _accepts_keyword(host._recrop_figures_for_export, "prefer_clean_z1"):
+                recrop_kwargs["prefer_clean_z1"] = prefer_clean_z1
+            if _accepts_keyword(
+                host._recrop_figures_for_export, "watermark_attenuation"
+            ):
+                recrop_kwargs["watermark_attenuation"] = wm_mode
             host._recrop_figures_for_export(
-                document, keyframes, resolved_dir, staging, mode
+                document,
+                keyframes,
+                resolved_dir,
+                staging,
+                mode,
+                **recrop_kwargs,
             )
             result = export_document(
                 document,
@@ -785,3 +794,78 @@ def reexport_job(
     )
     host._record_export_artifacts(resolved_dir, result, merge_existing=True)
     return result
+
+
+def handle_job_error(
+
+    store: JobStore,
+
+    exc: Exception,
+
+    *,
+
+    include_type_on_cancel: bool = True,
+
+) -> None:
+
+    """Persist PAUSED/CANCELLED/FAILED manifest status before re-raising."""
+
+    if isinstance(exc, JobCancelledError):
+
+        msg = (
+
+            f"{exc.__class__.__name__}: {exc}"[:2000]
+
+            if include_type_on_cancel
+
+            else str(exc)[:2000]
+
+        )
+
+        store.update_manifest(
+
+            status=JobStatus.PAUSED if exc.reason == "paused" else JobStatus.CANCELLED,
+
+            error_message=msg,
+
+        )
+
+        return
+
+    store.update_manifest(
+
+        status=JobStatus.FAILED,
+
+        error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
+
+    )
+
+
+
+def image_keyframes_intact(keyframes: Sequence[KeyframeRecord], work_dir: Path) -> bool:
+
+    if not keyframes:
+
+        return False
+
+    keyframes_root = (Path(work_dir) / "keyframes").resolve()
+
+    for record in keyframes:
+
+        if not record.image_path or "\x00" in record.image_path:
+
+            return False
+
+        try:
+
+            resolved = Path(record.image_path).resolve()
+
+        except (OSError, RuntimeError, ValueError):
+
+            return False
+
+        if not resolved.is_file() or not resolved.is_relative_to(keyframes_root):
+
+            return False
+
+    return True

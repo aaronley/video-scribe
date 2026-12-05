@@ -11,9 +11,22 @@ from difflib import SequenceMatcher
 
 from video_scribe.schemas.document_ir import BlockType, DocumentBlock, ProvenanceRef
 
-_NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
+_NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)*")
 _FUZZY_OVERLAP_MIN_NORM_CHARS = 28
 _FUZZY_OVERLAP_MIN_SIMILARITY = 0.88
+_MULTI_OVERLAP_MAX_BLOCKS = 6
+_SINGLE_OVERLAP_ANCHOR_TYPES = frozenset({BlockType.PARAGRAPH, BlockType.CALLOUT})
+_MULTI_OVERLAP_WINDOW_TYPES = frozenset(
+    {
+        BlockType.PARAGRAPH,
+        BlockType.CALLOUT,
+        BlockType.HEADING,
+        BlockType.FOOTNOTE,
+    }
+)
+_SENTENCE_END_CHARS = frozenset("。！？.!?")
+_SEAM_NOISE_CHARS = frozenset(" \t.,;:!?。，；：！？^")
+_CJK_NEGATION_CHARS = frozenset("不非无未没勿别反否莫無沒別")
 
 
 def _normalize_with_map(text: str) -> tuple[str, list[int]]:
@@ -32,22 +45,97 @@ def _normalize_with_map(text: str) -> tuple[str, list[int]]:
     return "".join(chars), pos_map
 
 
-def _find_fuzzy_suffix_prefix_overlap(
+def _safe_right_orig_end(right_text: str, right_map: list[int], r_end_norm: int) -> int:
+    """Map normalized end offset back to ``right_text`` without splitting casefold expansions."""
+    n_map = len(right_map)
+    if r_end_norm >= n_map:
+        return len(right_text)
+    if r_end_norm > 0 and right_map[r_end_norm] == right_map[r_end_norm - 1]:
+        prev_orig = right_map[r_end_norm - 1]
+        while r_end_norm < n_map and right_map[r_end_norm] == prev_orig:
+            r_end_norm += 1
+        if r_end_norm >= n_map:
+            return len(right_text)
+    return right_map[r_end_norm]
+
+
+def _splits_numeric_token(text: str, idx: int) -> bool:
+    """Return True if slicing ``text`` at ``idx`` splits a numeric or version token."""
+    if idx <= 0 or idx >= len(text):
+        return False
+    if text[idx - 1].isdigit() and text[idx].isdigit():
+        return True
+    if (
+        text[idx - 1].isdigit()
+        and text[idx] == "."
+        and idx + 1 < len(text)
+        and text[idx + 1].isdigit()
+    ):
+        return True
+    if (
+        text[idx - 1] == "."
+        and text[idx].isdigit()
+        and idx >= 2
+        and text[idx - 2].isdigit()
+    ):
+        return True
+    return any(m.start() < idx < m.end() for m in _NUM_TOKEN_RE.finditer(text))
+
+
+def _has_adjacent_decimal_continuation(text: str, idx: int) -> bool:
+    """Return True if ``idx`` sits right before or after a ``.digit`` continuation."""
+    if idx < 0 or idx > len(text):
+        return False
+    if idx + 1 < len(text) and text[idx] == "." and text[idx + 1].isdigit():
+        return True
+    if 0 < idx < len(text) and text[idx - 1] == "." and text[idx].isdigit():
+        return True
+    return False
+
+
+def _splits_ascii_word(text: str, idx: int) -> bool:
+    """Return True if ``idx`` splits inside a contiguous ASCII alphanumeric word."""
+    return (
+        0 < idx < len(text)
+        and text[idx - 1].isascii()
+        and text[idx - 1].isalnum()
+        and text[idx].isascii()
+        and text[idx].isalnum()
+    )
+
+
+def _lstrip_seam_noise(tail: str) -> str:
+    """Strip leading seam whitespace/punctuation while preserving leading ``.digit`` decimals."""
+    idx = 0
+    n = len(tail)
+    while idx < n and tail[idx] in _SEAM_NOISE_CHARS:
+        if tail[idx] == "." and idx + 1 < n and tail[idx + 1].isdigit():
+            break
+        idx += 1
+    return tail[idx:]
+
+
+def _find_fuzzy_suffix_prefix_overlap_span(
     left_text: str,
     right_text: str,
-) -> int | None:
-    """Return the cut index in ``right_text`` when a long suffix of ``left_text``
-    overlaps a prefix of ``right_text`` (tolerating minor OCR punctuation drift).
+) -> tuple[int, int, int] | None:
+    """Return ``(l_orig_start, r_orig_end, r_start_norm)`` when a long suffix of
+    ``left_text`` overlaps a prefix of ``right_text`` (tolerating minor OCR drift).
 
-    Strict safety guards prevent deleting distinct numbered items or non-suffix
-    interior matches:
+    Strict safety guards prevent deleting distinct numbered items, negation/label
+    prefixes, or non-suffix interior matches:
     1. Only a tiny clipped-line fragment (<= 6 normalized chars) may precede the
-       matched anchor at the start of ``right_text``, and it must not introduce
-       any numeric token missing from the matched suffix of ``left_text``.
+       matched anchor at the start of ``right_text``, and it must match
+       ``left_norm`` directly (with a narrow fallback only for repeated/adjacent
+       non-negation CJK clipped fragments <= 3 chars).
     2. The matched region must reach the suffix end of ``left_text`` (at most 4
        trailing normalized chars of OCR drift).
-    3. Numeric tokens across the full overlapping prefix ``right_text[:r_orig_end]``
-       must match the corresponding suffix of ``left_text`` exactly.
+    3. Numeric/version tokens across the full overlapping prefix
+       ``right_text[:r_orig_end]`` must match ``left_text[l_orig_start:]``
+       exactly, and cut offsets may never split a multi-segment number or touch
+       a ``.digit`` continuation.
+    4. Unicode ``casefold()`` multi-char expansions never produce invalid or
+       mid-character slice offsets.
     """
     if len(left_text.strip()) < 40 or len(right_text.strip()) < 40:
         return None
@@ -61,71 +149,123 @@ def _find_fuzzy_suffix_prefix_overlap(
 
     anchor_len = 14
     max_r_start = min(6, len(right_norm) - _FUZZY_OVERLAP_MIN_NORM_CHARS)
-    best_cut: int | None = None
+    best_span: tuple[int, int, int] | None = None
     best_overlap_len = 0
 
+    def _evaluate_candidate(pos: int, r_start: int, *, require_head_sim: bool = False) -> None:
+        nonlocal best_span, best_overlap_len
+        left_rem = len(left_norm) - pos
+        right_rem = len(right_norm) - r_start
+        len_slack = min(12, max(4, int(left_rem * 0.02)))
+        # Match must actually reach the suffix end of left_norm (not an interior hit).
+        if left_rem < _FUZZY_OVERLAP_MIN_NORM_CHARS or left_rem > right_rem + len_slack:
+            return
+        if r_start > 0:
+            lead = right_norm[:r_start]
+            exact_lead = pos >= r_start and left_norm[pos - r_start : pos] == lead
+            # Only allow non-exact lead for narrow CJK clipped scroll fragments
+            # already present near the seam in left_norm (never Latin/Roman/negations).
+            cjk_clip_ok = (
+                pos > 0
+                and r_start <= 3
+                and all(_is_cjk(ch) for ch in lead)
+                and not any(ch in _CJK_NEGATION_CHARS for ch in lead)
+                and (
+                    (
+                        right_norm[r_start : r_start * 2] == lead
+                        and lead in left_norm[max(0, pos - 16) : pos + r_start]
+                    )
+                    or lead in left_norm[max(0, pos - 16) : pos]
+                )
+            )
+            if not (exact_lead or cjk_clip_ok):
+                return
+        drift_slack = min(24, max(6, int(left_rem * 0.03)))
+        right_win_len = min(right_rem, left_rem + drift_slack)
+        left_seg = left_norm[pos:]
+        right_seg = right_norm[r_start : r_start + right_win_len]
+        if require_head_sim:
+            head_matcher = SequenceMatcher(
+                None, left_seg[:anchor_len], right_seg[:anchor_len]
+            )
+            if head_matcher.ratio() < 0.75:
+                return
+            head_blocks = [b for b in head_matcher.get_matching_blocks() if b.size > 0]
+            if (
+                not head_blocks
+                or head_blocks[0].a > 1
+                or head_blocks[0].b > 1
+                or head_blocks[0].a != head_blocks[0].b
+                or head_blocks[0].size < 4
+            ):
+                return
+        matcher = SequenceMatcher(None, left_seg, right_seg)
+        blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
+        if not blocks:
+            return
+        last_blk = blocks[-1]
+        left_tail_gap = len(left_seg) - (last_blk.a + last_blk.size)
+        if left_tail_gap > 4:
+            return
+        aligned_r_len = last_blk.b + last_blk.size
+        if aligned_r_len < _FUZZY_OVERLAP_MIN_NORM_CHARS:
+            return
+        sim = SequenceMatcher(None, left_seg, right_seg[:aligned_r_len]).ratio()
+        if sim < _FUZZY_OVERLAP_MIN_SIMILARITY:
+            return
+        l_orig_start = left_map[max(0, pos - r_start)]
+        if require_head_sim and _splits_ascii_word(left_text, l_orig_start):
+            return
+        r_end_norm = r_start + aligned_r_len
+        r_orig_end = _safe_right_orig_end(right_text, right_map, r_end_norm)
+        if (
+            _splits_numeric_token(left_text, l_orig_start)
+            or _splits_numeric_token(right_text, r_orig_end)
+            or _has_adjacent_decimal_continuation(left_text, l_orig_start)
+            or _has_adjacent_decimal_continuation(right_text, r_orig_end)
+        ):
+            return
+        # Numeric guard checks from index 0 of right_text so distinct
+        # leading numbers ("Step 1:" vs "Step 2:") can never be bypassed.
+        l_nums = _NUM_TOKEN_RE.findall(left_text[l_orig_start:])
+        r_nums = _NUM_TOKEN_RE.findall(right_text[:r_orig_end])
+        if l_nums == r_nums:
+            if aligned_r_len > best_overlap_len:
+                best_overlap_len = aligned_r_len
+                best_span = (l_orig_start, r_orig_end, r_start)
+
+    search_from = max(0, len(left_norm) - len(right_norm) - 120)
     for r_start in range(0, max_r_start + 1):
         anchor = right_norm[r_start : r_start + anchor_len]
         if len(anchor) < anchor_len:
             break
-        search_from = max(0, len(left_norm) - len(right_norm) - 120)
         pos = left_norm.find(anchor, search_from)
         while pos != -1:
-            left_rem = len(left_norm) - pos
-            right_rem = len(right_norm) - r_start
-            # Match must actually reach the suffix end of left_norm (not an interior hit).
-            if left_rem >= _FUZZY_OVERLAP_MIN_NORM_CHARS and left_rem <= right_rem + 4:
-                # If right_norm has a tiny leading fragment before r_start, verify it
-                # either matches the immediately preceding chars of left_norm or is a
-                # tiny non-numeric orphan fragment (<= 4 chars, e.g., half-clipped CJK tail).
-                if r_start > 0:
-                    prefix_ok = (
-                        pos >= r_start and left_norm[pos - r_start : pos] == right_norm[:r_start]
-                    ) or (
-                        pos > 0
-                        and r_start <= 4
-                        and not any(ch.isdigit() for ch in right_norm[:r_start])
-                    )
-                    if not prefix_ok:
-                        pos = left_norm.find(anchor, pos + 1)
-                        continue
-                # Compare left suffix against right prefix window (with small drift slack).
-                right_win_len = min(right_rem, left_rem + 6)
-                left_seg = left_norm[pos:]
-                right_seg = right_norm[r_start : r_start + right_win_len]
-                matcher = SequenceMatcher(None, left_seg, right_seg)
-                blocks = [b for b in matcher.get_matching_blocks() if b.size > 0]
-                if blocks:
-                    last_blk = blocks[-1]
-                    # Confirm alignment reaches near the true end of left_seg.
-                    left_tail_gap = len(left_seg) - (last_blk.a + last_blk.size)
-                    if left_tail_gap <= 4:
-                        aligned_r_len = last_blk.b + last_blk.size
-                        sim = SequenceMatcher(
-                            None, left_seg, right_seg[:aligned_r_len]
-                        ).ratio()
-                        if (
-                            aligned_r_len >= _FUZZY_OVERLAP_MIN_NORM_CHARS
-                            and sim >= _FUZZY_OVERLAP_MIN_SIMILARITY
-                        ):
-                            l_orig_start = left_map[max(0, pos - r_start)]
-                            r_end_norm = r_start + aligned_r_len
-                            r_orig_end = (
-                                right_map[r_end_norm]
-                                if r_end_norm < len(right_map)
-                                else len(right_text)
-                            )
-                            # Numeric guard checks from index 0 of right_text so distinct
-                            # leading numbers ("Step 1:" vs "Step 2:") can never be bypassed.
-                            l_nums = _NUM_TOKEN_RE.findall(left_text[l_orig_start:])
-                            r_nums = _NUM_TOKEN_RE.findall(right_text[:r_orig_end])
-                            if (not l_nums and not r_nums) or l_nums == r_nums:
-                                if aligned_r_len > best_overlap_len:
-                                    best_overlap_len = aligned_r_len
-                                    best_cut = r_orig_end
+            _evaluate_candidate(pos, r_start)
             pos = left_norm.find(anchor, pos + 1)
 
-    return best_cut
+    # Secondary anchor probe tolerates a minor 1-3 char OCR typo inside the
+    # opening 14 chars while still enforcing full prefix-from-0 alignment.
+    if best_span is None and len(right_norm) >= anchor_len * 2:
+        probe = anchor_len
+        anchor2 = right_norm[probe : probe + anchor_len]
+        pos2 = left_norm.find(anchor2, search_from)
+        while pos2 != -1:
+            if pos2 >= probe:
+                _evaluate_candidate(pos2 - probe, 0, require_head_sim=True)
+            pos2 = left_norm.find(anchor2, pos2 + 1)
+
+    return best_span
+
+
+def _find_fuzzy_suffix_prefix_overlap(
+    left_text: str,
+    right_text: str,
+) -> int | None:
+    """Return the cut index in ``right_text`` when a long suffix of ``left_text``
+    overlaps a prefix of ``right_text`` (tolerating minor OCR punctuation drift)."""
+    span = _find_fuzzy_suffix_prefix_overlap_span(left_text, right_text)
+    return span[1] if span is not None else None
 
 
 def _merge_fuzzy_overlapping_paragraph(left_text: str, right_text: str, cut_index: int) -> str:
@@ -133,7 +273,7 @@ def _merge_fuzzy_overlapping_paragraph(left_text: str, right_text: str, cut_inde
     a = left_text.rstrip()
     tail = right_text[cut_index:]
     # Strip leading orphan punctuation/footnote superscripts left right at the seam.
-    tail_stripped = tail.lstrip(" \t.,;:!?。，；：！？^")
+    tail_stripped = _lstrip_seam_noise(tail)
     if not tail_stripped:
         return a
     if tail.startswith("\n") or tail_stripped.startswith("\n"):
@@ -151,6 +291,9 @@ class HealBoundaryResult:
     healed_block: DocumentBlock | None
     remaining_right_blocks: list[DocumentBlock]
     detail: str = ""
+    replaced_left_count: int = 1
+    replacement_left_blocks: list[DocumentBlock] | None = None
+    dropped_right_blocks: int = 1
 
 
 def _is_cjk(ch: str) -> bool:
@@ -552,11 +695,263 @@ def heal_boundary(
     )
 
 
+def _join_blocks_with_spans(
+    blocks: Sequence[DocumentBlock],
+) -> tuple[str, list[tuple[int, int]]]:
+    """Concatenate block texts with ``\\n\\n`` and return exact ``[start, end)`` spans."""
+    parts: list[str] = []
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for idx, blk in enumerate(blocks):
+        if idx > 0:
+            parts.append("\n\n")
+            cursor += 2
+        start = cursor
+        parts.append(blk.text)
+        cursor += len(blk.text)
+        spans.append((start, cursor))
+    return "".join(parts), spans
+
+
+def _collect_left_prose_window(
+    left_blocks: Sequence[DocumentBlock],
+    *,
+    max_blocks: int,
+) -> list[DocumentBlock]:
+    window: list[DocumentBlock] = []
+    for blk in reversed(left_blocks):
+        if len(window) >= max_blocks:
+            break
+        if blk.block_type not in _MULTI_OVERLAP_WINDOW_TYPES:
+            break
+        window.append(blk)
+    window.reverse()
+    return window
+
+
+def _collect_right_prose_window(
+    right_blocks: Sequence[DocumentBlock],
+    *,
+    max_blocks: int,
+) -> list[DocumentBlock]:
+    window: list[DocumentBlock] = []
+    for blk in right_blocks:
+        if len(window) >= max_blocks:
+            break
+        if blk.block_type not in _MULTI_OVERLAP_WINDOW_TYPES:
+            break
+        window.append(blk)
+    return window
+
+
+def _is_clean_left_cut(left_text: str, l_orig_start: int) -> bool:
+    if l_orig_start <= 0:
+        return True
+    prefix = left_text[:l_orig_start]
+    if prefix.endswith("\n"):
+        return True
+    stripped = prefix.rstrip()
+    return not stripped or stripped[-1] in _SENTENCE_END_CHARS
+
+
+def _heal_many_left_to_one_right(
+    left_blocks: list[DocumentBlock],
+    right_blocks: list[DocumentBlock],
+    *,
+    max_window_blocks: int,
+) -> HealBoundaryResult | None:
+    right = right_blocks[0]
+    if right.block_type not in _SINGLE_OVERLAP_ANCHOR_TYPES or len(left_blocks) < 2:
+        return None
+    left_win = _collect_left_prose_window(left_blocks, max_blocks=max_window_blocks)
+    if len(left_win) < 2 or not any(
+        b.block_type in _SINGLE_OVERLAP_ANCHOR_TYPES for b in left_win
+    ):
+        return None
+    left_cat, left_spans = _join_blocks_with_spans(left_win)
+    span = _find_fuzzy_suffix_prefix_overlap_span(left_cat, right.text)
+    if span is None:
+        return None
+    l_orig_start, cut_idx, _r_start = span
+    first_idx = len(left_win) - 1
+    for idx, (_s, end) in enumerate(left_spans):
+        if l_orig_start < end:
+            first_idx = idx
+            break
+    # Must span >= 2 left blocks (1-to-1 is handled by the single-block path).
+    if first_idx >= len(left_win) - 1:
+        return None
+
+    matched_count = len(left_win) - first_idx
+    replacement = [blk.model_copy(deep=True) for blk in left_win[first_idx:]]
+    for blk in replacement:
+        blk.provenance = merge_provenance(blk.provenance, right.provenance)
+        blk.redaction_uncertain = blk.redaction_uncertain or right.redaction_uncertain
+
+    tail = right.text[cut_idx:]
+    tail_stripped = _lstrip_seam_noise(tail)
+    if tail_stripped:
+        last_left = replacement[-1]
+        last_text = last_left.text.rstrip()
+        ends_sentence = bool(last_text) and last_text[-1] in _SENTENCE_END_CHARS
+        if (
+            last_left.block_type in _SINGLE_OVERLAP_ANCHOR_TYPES
+            and not tail.startswith("\n")
+            and not tail_stripped.startswith("\n")
+            and not ends_sentence
+        ):
+            last_left.text = _merge_fuzzy_overlapping_paragraph(
+                last_left.text, right.text, cut_idx
+            )
+            last_left.truncated_bottom = right.truncated_bottom
+            last_left.confidence = min(last_left.confidence, right.confidence)
+        else:
+            remainder = right.model_copy(deep=True)
+            remainder.text = tail_stripped.lstrip()
+            remainder.truncated_top = False
+            remainder.continued_from_prev = False
+            replacement.append(remainder)
+
+    return HealBoundaryResult(
+        healed=True,
+        healed_block=replacement[-1],
+        remaining_right_blocks=list(right_blocks[1:]),
+        detail=(
+            f"Trimmed overlapping {right.block_type.value} prefix across "
+            f"{matched_count} trailing blocks"
+        ),
+        replaced_left_count=matched_count,
+        replacement_left_blocks=replacement,
+        dropped_right_blocks=1,
+    )
+
+
+def _heal_one_left_to_many_right(
+    left_blocks: list[DocumentBlock],
+    right_blocks: list[DocumentBlock],
+    *,
+    max_window_blocks: int,
+) -> HealBoundaryResult | None:
+    left = left_blocks[-1]
+    if left.block_type not in _SINGLE_OVERLAP_ANCHOR_TYPES or len(right_blocks) < 2:
+        return None
+    right_win = _collect_right_prose_window(right_blocks, max_blocks=max_window_blocks)
+    if len(right_win) < 2 or not any(
+        b.block_type in _SINGLE_OVERLAP_ANCHOR_TYPES for b in right_win
+    ):
+        return None
+    right_cat, right_spans = _join_blocks_with_spans(right_win)
+    span = _find_fuzzy_suffix_prefix_overlap_span(left.text, right_cat)
+    if span is None:
+        return None
+    l_orig_start, cut_idx, r_start = span
+    last_idx = -1
+    for idx, (start, _end) in enumerate(right_spans):
+        if start < cut_idx:
+            last_idx = idx
+    # Must span >= 2 right blocks.
+    if last_idx < 1:
+        return None
+
+    # Prefer keeping the cleaner multi-block right structure when the overlap
+    # starts cleanly at index 0 of right_win[0] and at a clean boundary in left.
+    if r_start == 0 and _is_clean_left_cut(left.text, l_orig_start):
+        replacement: list[DocumentBlock] = []
+        left_prefix = left.text[:l_orig_start].rstrip()
+        if left_prefix:
+            trimmed_left = left.model_copy(deep=True)
+            trimmed_left.text = left_prefix
+            trimmed_left.truncated_bottom = False
+            replacement.append(trimmed_left)
+        for idx in range(last_idx + 1):
+            r_copy = right_win[idx].model_copy(deep=True)
+            r_copy.provenance = merge_provenance(left.provenance, r_copy.provenance)
+            r_copy.redaction_uncertain = (
+                left.redaction_uncertain or r_copy.redaction_uncertain
+            )
+            if not replacement:
+                r_copy.block_id = left.block_id
+            replacement.append(r_copy)
+        return HealBoundaryResult(
+            healed=True,
+            healed_block=replacement[-1],
+            remaining_right_blocks=list(right_blocks[last_idx + 1 :]),
+            detail=(
+                f"Resolved 1-to-{last_idx + 1} overlapping {left.block_type.value} "
+                "boundary (preserved structured right blocks)"
+            ),
+            replaced_left_count=1,
+            replacement_left_blocks=replacement,
+            dropped_right_blocks=last_idx + 1,
+        )
+
+    # Otherwise keep left intact (never slice mid-sentence) and trim covered right blocks.
+    merged_left = left.model_copy(deep=True)
+    for idx in range(last_idx + 1):
+        merged_left.provenance = merge_provenance(
+            merged_left.provenance, right_win[idx].provenance
+        )
+        merged_left.redaction_uncertain = (
+            merged_left.redaction_uncertain or right_win[idx].redaction_uncertain
+        )
+        merged_left.confidence = min(merged_left.confidence, right_win[idx].confidence)
+
+    last_right = right_win[last_idx]
+    local_cut = max(0, min(len(last_right.text), cut_idx - right_spans[last_idx][0]))
+    local_tail = last_right.text[local_cut:]
+    local_tail_stripped = _lstrip_seam_noise(local_tail)
+    remaining = list(right_blocks[last_idx + 1 :])
+    dropped_count = last_idx + 1
+
+    if local_tail_stripped:
+        left_stripped = merged_left.text.rstrip()
+        ends_sentence = bool(left_stripped) and left_stripped[-1] in _SENTENCE_END_CHARS
+        if (
+            last_right.block_type in _SINGLE_OVERLAP_ANCHOR_TYPES
+            and not local_tail.startswith("\n")
+            and not local_tail_stripped.startswith("\n")
+            and not ends_sentence
+        ):
+            merged_left.text = _merge_fuzzy_overlapping_paragraph(
+                merged_left.text, last_right.text, local_cut
+            )
+            merged_left.truncated_bottom = last_right.truncated_bottom
+        else:
+            trimmed_right = last_right.model_copy(deep=True)
+            trimmed_right.text = local_tail_stripped.lstrip()
+            trimmed_right.truncated_top = False
+            trimmed_right.continued_from_prev = False
+            remaining.insert(0, trimmed_right)
+            dropped_count = last_idx
+    else:
+        merged_left.truncated_bottom = last_right.truncated_bottom
+
+    return HealBoundaryResult(
+        healed=True,
+        healed_block=merged_left,
+        remaining_right_blocks=remaining,
+        detail=(
+            f"Trimmed {last_idx + 1} overlapping right blocks against "
+            f"{left.block_type.value} suffix"
+        ),
+        replaced_left_count=1,
+        replacement_left_blocks=[merged_left],
+        dropped_right_blocks=dropped_count,
+    )
+
+
 def heal_implicit_paragraph_overlap(
     left_blocks: list[DocumentBlock],
     right_blocks: list[DocumentBlock],
+    *,
+    max_window_blocks: int = _MULTI_OVERLAP_MAX_BLOCKS,
 ) -> HealBoundaryResult:
-    """Fallback overlap seam trimmer when VLM omits truncation flags on long merged blocks."""
+    """Fallback overlap seam trimmer when VLM omits truncation flags on long merged blocks.
+
+    Supports 1-to-1 single-block overlap as well as multi-block window overlap
+    (many trailing blocks vs. one merged right block, and one merged left block
+    vs. multiple leading right blocks).
+    """
     if not left_blocks or not right_blocks:
         return HealBoundaryResult(
             healed=False,
@@ -565,39 +960,52 @@ def heal_implicit_paragraph_overlap(
         )
     left = left_blocks[-1]
     right = right_blocks[0]
-    if left.block_type != right.block_type or left.block_type not in {
-        BlockType.PARAGRAPH,
-        BlockType.CALLOUT,
-    }:
-        return HealBoundaryResult(
-            healed=False,
-            healed_block=None,
-            remaining_right_blocks=list(right_blocks),
-        )
-    fuzzy_cut = _find_fuzzy_suffix_prefix_overlap(left.text, right.text)
-    if fuzzy_cut is None:
-        return HealBoundaryResult(
-            healed=False,
-            healed_block=None,
-            remaining_right_blocks=list(right_blocks),
-        )
-    merged_text = _merge_fuzzy_overlapping_paragraph(left.text, right.text, fuzzy_cut)
-    merged = DocumentBlock(
-        block_id=left.block_id,
-        block_type=left.block_type,
-        text=merged_text,
-        truncated_top=left.truncated_top,
-        truncated_bottom=right.truncated_bottom,
-        continued_from_prev=left.continued_from_prev,
-        provenance=merge_provenance(left.provenance, right.provenance),
-        confidence=min(left.confidence, right.confidence),
-        redaction_uncertain=left.redaction_uncertain or right.redaction_uncertain,
+    if (
+        left.block_type == right.block_type
+        and left.block_type in _SINGLE_OVERLAP_ANCHOR_TYPES
+    ):
+        fuzzy_cut = _find_fuzzy_suffix_prefix_overlap(left.text, right.text)
+        if fuzzy_cut is not None:
+            merged_text = _merge_fuzzy_overlapping_paragraph(
+                left.text, right.text, fuzzy_cut
+            )
+            merged = DocumentBlock(
+                block_id=left.block_id,
+                block_type=left.block_type,
+                text=merged_text,
+                truncated_top=left.truncated_top,
+                truncated_bottom=right.truncated_bottom,
+                continued_from_prev=left.continued_from_prev,
+                provenance=merge_provenance(left.provenance, right.provenance),
+                confidence=min(left.confidence, right.confidence),
+                redaction_uncertain=left.redaction_uncertain or right.redaction_uncertain,
+            )
+            return HealBoundaryResult(
+                healed=True,
+                healed_block=merged,
+                remaining_right_blocks=list(right_blocks[1:]),
+                detail=f"Trimmed overlapping {left.block_type.value} prefix across boundary",
+                replaced_left_count=1,
+                replacement_left_blocks=None,
+                dropped_right_blocks=1,
+            )
+
+    many_to_one = _heal_many_left_to_one_right(
+        left_blocks, right_blocks, max_window_blocks=max_window_blocks
     )
+    if many_to_one is not None:
+        return many_to_one
+
+    one_to_many = _heal_one_left_to_many_right(
+        left_blocks, right_blocks, max_window_blocks=max_window_blocks
+    )
+    if one_to_many is not None:
+        return one_to_many
+
     return HealBoundaryResult(
-        healed=True,
-        healed_block=merged,
-        remaining_right_blocks=list(right_blocks[1:]),
-        detail=f"Trimmed overlapping {left.block_type.value} prefix across boundary",
+        healed=False,
+        healed_block=None,
+        remaining_right_blocks=list(right_blocks),
     )
 
 

@@ -6,7 +6,7 @@ import dataclasses
 import json
 import webbrowser
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from rich.table import Table
@@ -92,6 +92,7 @@ def _pipeline(
     privacy_policy: Path | None = None,
     privacy_auth: Path | None = None,
     watermark_attenuation: str | None = None,
+    local_ocr: str = "auto",
 ) -> VideoScribePipeline:
     """Build a pipeline whose progress lines stay off stdout when JSON is requested."""
     progress_console = stderr_console if progress_to_stderr else console
@@ -123,6 +124,7 @@ def _pipeline(
         work_root=work_root,
         progress=lambda message: progress_console.print(f"[dim]{message}[/dim]"),
         privacy_authorization=privacy_authorization,
+        privacy_local_ocr=_ensure_local_ocr_available(local_ocr),
     )
 
 
@@ -135,6 +137,36 @@ _CLASSIFIED_ERRORS: tuple[type[BaseException], ...] = (
     FileNotFoundError,
     OSError,
 )
+
+
+def _parse_local_ocr(value: str) -> Literal["off", "auto", "on"]:
+    normalized = str(value).strip().lower()
+    if normalized not in {"off", "auto", "on"}:
+        stderr_console.print(
+            f"[bold red]Error:[/bold red] invalid --local-ocr {value!r}; use off/auto/on"
+        )
+        raise typer.Exit(code=2)
+    return normalized  # type: ignore[return-value]
+
+
+def _ensure_local_ocr_available(value: str) -> Literal["off", "auto", "on"]:
+    """Fail closed (exit 12) when ``--local-ocr on`` lacks its local engine.
+
+    Explicitly requesting local OCR must never silently degrade to no OCR, even
+    on commands that would not otherwise touch the Privacy Shield pipeline.
+    """
+    mode = _parse_local_ocr(value)
+    if mode != "on":
+        return mode
+    from video_scribe.privacy.models import PrivacyValidationError
+    from video_scribe.privacy.ocr_adapter import resolve_local_ocr_provider
+
+    try:
+        resolve_local_ocr_provider(mode)
+    except PrivacyValidationError as exc:
+        stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_BLOCKED) from exc
+    return mode
 
 
 def _parse_export_formats(formats: list[str] | None) -> list[ExportFormat] | None:
@@ -294,6 +326,10 @@ def extract(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    local_ocr: Annotated[
+        str,
+        typer.Option("--local-ocr", help="Local offline OCR: off, auto, on"),
+    ] = "auto",
 ) -> None:
     """Run the full pipeline: probe, scan, recognize, stitch, and export."""
     enhance_value = _parse_enhance(enhance)
@@ -319,6 +355,7 @@ def extract(
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
+        local_ocr=local_ocr,
     )
     _apply_export_formats(pipeline, parsed_formats)
     try:
@@ -477,6 +514,10 @@ def extract_images(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    local_ocr: Annotated[
+        str,
+        typer.Option("--local-ocr", help="Local offline OCR: off, auto, on"),
+    ] = "auto",
 ) -> None:
     """Reconstruct Markdown/Word documents directly from ordered document photos."""
     enhance_value = _parse_enhance(enhance)
@@ -504,6 +545,7 @@ def extract_images(
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
+        local_ocr=local_ocr,
     )
     _apply_export_formats(pipeline, parsed_formats)
     try:
@@ -663,6 +705,10 @@ def resume(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    local_ocr: Annotated[
+        str,
+        typer.Option("--local-ocr", help="Local offline OCR: off, auto, on"),
+    ] = "auto",
 ) -> None:
     """Resume an interrupted or completed job without repeating cached VLM calls."""
     provider_value = _parse_provider(provider)
@@ -676,6 +722,7 @@ def resume(
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
+        local_ocr=local_ocr,
     )
     _apply_export_formats(pipeline, parsed_formats)
     try:
@@ -825,6 +872,16 @@ def export_command(
             help="Figure enhancement: auto, on, or off (default: config value)",
         ),
     ] = None,
+    prefer_clean_figures: Annotated[
+        bool | None,
+        typer.Option(
+            "--prefer-clean-figures/--keep-original-figures",
+            help=(
+                "Reuse verified clean Z1 figures for local exports when available "
+                "(default: config value; sanitized views always enforce Z1)"
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Re-export a stored merged document offline (no video or VLM calls)."""
     enhance_value = _parse_enhance(enhance)
@@ -846,6 +903,10 @@ def export_command(
             summary = summary.model_copy(update={"export_mermaid_svg": mermaid_svg})
         if enhance_value is not None:
             summary = summary.model_copy(update={"photo_enhance": enhance_value})
+        if prefer_clean_figures is not None:
+            summary = summary.model_copy(
+                update={"prefer_clean_z1_figures": prefer_clean_figures}
+            )
     except ValueError as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=2) from None
@@ -1163,6 +1224,10 @@ def revise_command(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    local_ocr: Annotated[
+        str,
+        typer.Option("--local-ocr", help="Local offline OCR: off, auto, on"),
+    ] = "auto",
 ) -> None:
     """Plan, apply, or VLM-revise extracted blocks from an offline review."""
 
@@ -1272,6 +1337,7 @@ def revise_command(
         app_config,
         progress=lambda message: progress_console.print(f"[dim]{message}[/dim]"),
         privacy_authorization=privacy_authorization,
+        privacy_local_ocr=_ensure_local_ocr_available(local_ocr),
     )
 
     if plan_only:

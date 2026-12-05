@@ -16,6 +16,7 @@ from video_scribe.cancellation import CancelToken
 from video_scribe.config import AppConfig, RecognitionConfig
 from video_scribe.export import ReportArtifact
 from video_scribe.ingest.extractor import RoiDetectorFn
+from video_scribe.privacy import figure_reuse as _figure_reuse
 from video_scribe.privacy.engine import FramePrepareInput
 from video_scribe.privacy.gateway import PrivacyGateway
 from video_scribe.privacy.models import (
@@ -39,6 +40,11 @@ from video_scribe.schemas.privacy import (
 )
 from video_scribe.schemas.video import KeyframeRecord, VideoMeta
 from video_scribe.state.store import JobStore
+
+_resolve_privacy_destination_id = _figure_reuse._resolve_privacy_destination_id
+resolve_job_watermark_attenuation = _figure_reuse.resolve_job_watermark_attenuation
+resolve_verified_z1_frame_paths = _figure_reuse.resolve_verified_z1_frame_paths
+_z1_frame_paths_from_store = _figure_reuse.z1_frame_paths_from_store
 
 if TYPE_CHECKING:
     from video_scribe.ingest.enhance import EnhanceMode
@@ -400,6 +406,10 @@ class PipelineHost(Protocol):
         work_dir: Path,
         staging_dir: Path,
         mode: EnhanceMode,
+        *,
+        z1_frame_paths: Mapping[str, Path] | None = None,
+        prefer_clean_z1: bool = True,
+        watermark_attenuation: str = "off",
     ) -> int: ...
 
     @staticmethod
@@ -555,16 +565,24 @@ def _prepare_missing_z1_artifacts(
     manual_boxes_by_frame: Mapping[str, Sequence[ManualRedactionBox]] | None = None,
     manual_boxes_sha256: str = "",
     ocr_provider: Any | None = None,
+    local_ocr_mode: str = "auto",
 ) -> dict[str, PreparedFrameArtifact]:
     from video_scribe.privacy.engine import PrivacyEngine
     from video_scribe.privacy.models import PrivacyError
+    from video_scribe.privacy.ocr_adapter import resolve_local_ocr_provider
     from video_scribe.privacy.validator import PrivacyValidator
     from video_scribe.schemas.privacy import RequestPurpose
 
+    effective_ocr = resolve_local_ocr_provider(
+        local_ocr_mode,
+        explicit_provider=ocr_provider,
+        ocr_deep_scan=bool(getattr(getattr(privacy_config, "checks", None), "ocr_deep_scan", True)),
+    )
     engine = PrivacyEngine(
         policy_engine=policy,
         validator=PrivacyValidator(policy, config=privacy_config),
-        ocr_provider=ocr_provider,
+        ocr_provider=effective_ocr,
+        require_visual_ocr=(str(local_ocr_mode).strip().lower() == "on"),
     )
     frames = _privacy_frame_inputs(manifest, missing_keyframes, manual_boxes_by_frame)
     try:
@@ -620,7 +638,8 @@ def _prepare_privacy_stage(
 ) -> _PrivacyRuntime | None:
     from video_scribe.privacy.engine import load_verified_z1_artifacts
     from video_scribe.privacy.gateway import PrivacyGateway
-    from video_scribe.privacy.models import PrivacyError
+    from video_scribe.privacy.models import PrivacyError, PrivacyValidationError
+    from video_scribe.privacy.ocr_adapter import resolve_local_ocr_provider
     from video_scribe.privacy.policy import (
         PrivacyPolicyEngine,
         load_active_job_authorization,
@@ -639,9 +658,24 @@ def _prepare_privacy_stage(
         load_active_job_authorization(store, manifest.job_id)
     )
     source_classification = (
-        authorization.source_classification if authorization else SourceClassification.UNKNOWN
+        authorization.source_classification
+        if authorization
+        else SourceClassification.UNKNOWN
     )
     fingerprint = policy.policy_fingerprint
+    local_ocr_mode = str(getattr(host, "privacy_local_ocr", "auto")).strip().lower()
+    try:
+        local_ocr_provider = resolve_local_ocr_provider(
+            local_ocr_mode,
+            explicit_provider=getattr(host, "privacy_ocr_provider", None),
+            ocr_deep_scan=bool(
+                getattr(getattr(privacy_config, "checks", None), "ocr_deep_scan", True)
+            ),
+        )
+    except PrivacyValidationError as exc:
+        _raise_privacy_block(
+            store, manifest.job_id, fingerprint, PrivacyDecision.BLOCK, exc.reason_codes
+        )
 
     # P0-1: read persisted findings/manual boxes BEFORE any write that could
     # downgrade the job or erase the evidence that must keep it blocked.
@@ -649,25 +683,21 @@ def _prepare_privacy_stage(
     persisted_boxes, persisted_boxes_sha = store.load_privacy_manual_boxes(manifest.job_id)
 
     gateway = PrivacyGateway(
-        store=store,
-        policy_engine=policy,
-        config=privacy_config,
+        store=store, policy_engine=policy, config=privacy_config,
         cancel_token=cancel_token,
         inner_async_transport=getattr(host, "privacy_gateway_transport", None),
         dns_resolver=getattr(host, "privacy_dns_resolver", None),
     )
     store.upsert_privacy_job(
-        job_id=manifest.job_id,
-        privacy_mode=privacy_config.mode,
-        state="CLASSIFIED",
-        source_classification=source_classification,
-        policy_fingerprint=fingerprint,
+        job_id=manifest.job_id, privacy_mode=privacy_config.mode, state="CLASSIFIED",
+        source_classification=source_classification, policy_fingerprint=fingerprint,
         policy_snapshot=privacy_config.model_dump(mode="json"),
     )
     try:
         evaluation = policy.evaluate_findings(
             tuple(persisted_findings),
-            source_classification=source_classification, authorization=authorization,
+            source_classification=source_classification,
+            authorization=authorization,
             purpose=RequestPurpose.RECOGNIZE_BATCH,
         )
     except PrivacyError as exc:
@@ -683,15 +713,10 @@ def _prepare_privacy_stage(
 
     effective = host._effective_recognition_config()
     destination_id = _resolve_privacy_destination_id(
-        policy,
-        effective.base_url,
-        effective.model,
-        RequestPurpose.RECOGNIZE_BATCH,
+        policy, effective.base_url, effective.model, RequestPurpose.RECOGNIZE_BATCH
     )
     reused = load_verified_z1_artifacts(
-        store,
-        manifest.job_id,
-        policy_fingerprint=fingerprint,
+        store, manifest.job_id, policy_fingerprint=fingerprint,
         expected_manual_boxes_sha256=persisted_boxes_sha,
     )
     boxes_by_frame: dict[str, list[ManualRedactionBox]] = {}
@@ -705,106 +730,37 @@ def _prepare_privacy_stage(
     if missing_keyframes:
         artifacts.update(
             _prepare_missing_z1_artifacts(
-                store=store, manifest=manifest,
-                missing_keyframes=missing_keyframes,
+                store=store, manifest=manifest, missing_keyframes=missing_keyframes,
                 policy=policy, privacy_config=privacy_config,
-                source_classification=source_classification,
-                authorization=authorization,
+                source_classification=source_classification, authorization=authorization,
                 destination_id=destination_id, model_id=effective.model,
                 base_url=effective.base_url, fingerprint=fingerprint,
-                cancel_token=cancel_token,
-                manual_boxes_by_frame=boxes_by_frame,
+                cancel_token=cancel_token, manual_boxes_by_frame=boxes_by_frame,
                 manual_boxes_sha256=persisted_boxes_sha,
-                ocr_provider=getattr(host, "privacy_ocr_provider", None),
+                ocr_provider=local_ocr_provider, local_ocr_mode=local_ocr_mode,
             )
         )
     store.upsert_privacy_job(
-        job_id=manifest.job_id,
-        privacy_mode=privacy_config.mode,
-        state="CANDIDATE_READY",
-        source_classification=source_classification,
-        policy_fingerprint=fingerprint,
+        job_id=manifest.job_id, privacy_mode=privacy_config.mode, state="CANDIDATE_READY",
+        source_classification=source_classification, policy_fingerprint=fingerprint,
         policy_snapshot=privacy_config.model_dump(mode="json"),
     )
     store.append_privacy_audit_event(
-        job_id=manifest.job_id,
-        event_type="INSPECT",
-        policy_fingerprint=fingerprint,
-        decision=PrivacyDecision.ALLOW,
-        purpose=RequestPurpose.RECOGNIZE_BATCH,
+        job_id=manifest.job_id, event_type="INSPECT", policy_fingerprint=fingerprint,
+        decision=PrivacyDecision.ALLOW, purpose=RequestPurpose.RECOGNIZE_BATCH,
     )
     context = PrivacyContext(
-        enabled=True,
-        mode=privacy_config.mode,
-        policy_fingerprint=fingerprint,
+        enabled=True, mode=privacy_config.mode, policy_fingerprint=fingerprint,
         authorization_id=authorization.authorization_id if authorization else "",
         destination_id=destination_id,
-        artifact_hashes=tuple(
-            artifact.artifact_ref.sha256 for artifact in artifacts.values()
-        ),
+        artifact_hashes=tuple(a.artifact_ref.sha256 for a in artifacts.values()),
     )
     return _PrivacyRuntime(
-        context=context,
-        gateway=gateway,
-        authorization=authorization,
-        artifacts=artifacts,
-        validator=PrivacyValidator(policy, config=privacy_config),
-        source_classification=source_classification,
-        policy_fingerprint=fingerprint,
-        z1_frame_paths={
-            frame_id: artifact.output_path for frame_id, artifact in artifacts.items()
-        },
+        context=context, gateway=gateway, authorization=authorization,
+        artifacts=artifacts, validator=PrivacyValidator(policy, config=privacy_config),
+        source_classification=source_classification, policy_fingerprint=fingerprint,
+        z1_frame_paths={fid: a.output_path for fid, a in artifacts.items()},
     )
-
-
-def _opaque_source_id(job_id: str, source_video: str) -> str:
-    import hashlib
-
-    digest = hashlib.sha256(f"{job_id}|{source_video}".encode()).hexdigest()
-    return f"opaque_{digest[:16]}"
-
-
-_UNMATCHED_DESTINATION_ID = "unmatched_destination"
-
-
-def _resolve_privacy_destination_id(
-    policy: Any,
-    endpoint: str | None,
-    model_id: str,
-    purpose: Any,
-) -> str:
-    """Resolve the configured endpoint to an approved destination id, or fail closed."""
-    from video_scribe.privacy.models import PrivacyError
-
-    text = (endpoint or "").strip()
-    if not text:
-        return _UNMATCHED_DESTINATION_ID
-    try:
-        _url, destination = policy.normalize_and_check_destination(
-            text,
-            model_id=model_id or "default",
-            purpose=purpose,
-        )
-    except PrivacyError:
-        return _UNMATCHED_DESTINATION_ID
-    return str(destination.destination_id)
-
-
-def _z1_frame_paths_from_store(store: JobStore, job_id: str) -> dict[str, Path]:
-    """Map frame ids to persisted Z1 sanitized artifacts (never Z0 keyframes)."""
-    paths: dict[str, Path] = {}
-    for row in store.list_privacy_artifact_refs(job_id):
-        if str(row.get("zone") or "").upper() != "Z1":
-            continue
-        frame_id = str(row.get("frame_id") or "")
-        rel_path = str(row.get("rel_path") or "")
-        if not frame_id or not rel_path:
-            continue
-        path = Path(rel_path)
-        if not path.is_absolute():
-            path = store.work_dir / path
-        paths[frame_id] = path
-    return paths
 
 
 def build_stitch_privacy_kwargs(

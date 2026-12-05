@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
 from PIL import Image
@@ -301,58 +301,99 @@ def crop_figure_assets(
     assets_dir: Path | None,
     warnings: list[str],
     photo_enhance: str = "auto",
+    watermark_attenuation: str = "off",
+    skip_watermark_frame_ids: Collection[str] | None = None,
 ) -> None:
     """Always-crop valid figure bounding boxes into assets_dir as PNGs when assets_dir is set.
 
     When ``photo_enhance`` is not ``"off"`` each derived crop is passed through
-    the pure in-memory screen-photo enhancer before saving.  The source keyframe
-    is only ever read, never modified.
+    the pure in-memory screen-photo enhancer before saving.  When
+    ``watermark_attenuation`` is ``"auto"`` or ``"on"`` and a source frame is
+    not already a clean Z1 artifact (``skip_watermark_frame_ids``), faint
+    watermarks are attenuated in-memory on the full frame prior to cropping.
+    The source keyframe is only ever read, never modified, and saved PNGs carry
+    no EXIF/GPS/ICC metadata.
     """
     if assets_dir is None:
         return
 
     enhance_mode = EnhanceMode(photo_enhance)
+    wm_mode = str(watermark_attenuation or "off").strip().lower()
+    skip_wm = set(skip_watermark_frame_ids or ())
+    attenuated_frames: dict[str, Image.Image] = {}
     assets_dir.mkdir(parents=True, exist_ok=True)
     fig_idx = 1
-    for block in blocks:
-        if block.block_type != BlockType.FIGURE or block.figure_bbox is None:
-            continue
+    try:
+        for block in blocks:
+            if block.block_type != BlockType.FIGURE or block.figure_bbox is None:
+                continue
 
-        frame_id = block.figure_frame_id
-        if not frame_id and block.provenance and block.provenance.frame_ids:
-            frame_id = block.provenance.frame_ids[0]
+            frame_id = block.figure_frame_id
+            if not frame_id and block.provenance and block.provenance.frame_ids:
+                frame_id = block.provenance.frame_ids[0]
 
-        if not frame_id:
-            warnings.append(
-                "Figure block missing figure_frame_id and provenance frame_ids; skipped crop"
-            )
-            continue
+            if not frame_id:
+                warnings.append(
+                    "Figure block missing figure_frame_id and provenance frame_ids; skipped crop"
+                )
+                continue
 
-        kf = keyframes_by_id.get(frame_id) if keyframes_by_id is not None else None
-        if kf is None:
-            warnings.append(f"Keyframe {frame_id!r} not found for figure crop; skipped")
-            continue
+            kf = keyframes_by_id.get(frame_id) if keyframes_by_id is not None else None
+            if kf is None:
+                warnings.append(f"Keyframe {frame_id!r} not found for figure crop; skipped")
+                continue
 
-        src_path = Path(kf.image_path)
-        if not src_path.exists():
-            warnings.append(f"Keyframe image missing on disk: {src_path}; skipped figure crop")
-            continue
+            src_path = Path(kf.image_path)
+            if not src_path.exists():
+                warnings.append(f"Keyframe image missing on disk: {src_path}; skipped figure crop")
+                continue
 
-        bbox = block.figure_bbox
-        with Image.open(src_path) as img:
-            img_w, img_h = img.size
-            px1 = max(0, min(img_w - 1, int(round(bbox.x1 * img_w))))
-            py1 = max(0, min(img_h - 1, int(round(bbox.y1 * img_h))))
-            px2 = max(px1 + 1, min(img_w, int(round(bbox.x2 * img_w))))
-            py2 = max(py1 + 1, min(img_h, int(round(bbox.y2 * img_h))))
-            cropped = img.crop((px1, py1, px2, py2))
+            bbox = block.figure_bbox
+            needs_wm = wm_mode in {"auto", "on"} and frame_id not in skip_wm
+            if needs_wm:
+                source_img = attenuated_frames.get(frame_id)
+                if source_img is None:
+                    from video_scribe.privacy.watermark_cleaner import (
+                        attenuate_faint_watermarks_pil,
+                    )
+
+                    with Image.open(src_path) as opened:
+                        rgb_img = opened.convert("RGB")
+                    cleaned_img, _wm_res = attenuate_faint_watermarks_pil(
+                        rgb_img, mode=wm_mode
+                    )
+                    if cleaned_img is not rgb_img:
+                        rgb_img.close()
+                    attenuated_frames[frame_id] = cleaned_img
+                    source_img = cleaned_img
+                img_w, img_h = source_img.size
+                px1 = max(0, min(img_w - 1, int(round(bbox.x1 * img_w))))
+                py1 = max(0, min(img_h - 1, int(round(bbox.y1 * img_h))))
+                px2 = max(px1 + 1, min(img_w, int(round(bbox.x2 * img_w))))
+                py2 = max(py1 + 1, min(img_h, int(round(bbox.y2 * img_h))))
+                cropped = source_img.crop((px1, py1, px2, py2)).convert("RGB")
+            else:
+                with Image.open(src_path) as img:
+                    rgb = img.convert("RGB")
+                    img_w, img_h = rgb.size
+                    px1 = max(0, min(img_w - 1, int(round(bbox.x1 * img_w))))
+                    py1 = max(0, min(img_h - 1, int(round(bbox.y1 * img_h))))
+                    px2 = max(px1 + 1, min(img_w, int(round(bbox.x2 * img_w))))
+                    py2 = max(py1 + 1, min(img_h, int(round(bbox.y2 * img_h))))
+                    cropped = rgb.crop((px1, py1, px2, py2))
+
             cropped, _ = enhance_pil_image(cropped, mode=enhance_mode)
+            cropped.info.clear()
             filename = f"fig_{fig_idx:03d}.png"
             out_path = assets_dir / filename
             cropped.save(out_path, format="PNG")
+            cropped.close()
 
-        block.figure_asset_path = f"assets/{filename}"
-        fig_idx += 1
+            block.figure_asset_path = f"assets/{filename}"
+            fig_idx += 1
+    finally:
+        for cached_img in attenuated_frames.values():
+            cached_img.close()
 
 
 def normalize_document_blocks(
@@ -365,6 +406,8 @@ def normalize_document_blocks(
     assets_dir: Path | None = None,
     warnings: list[str] | None = None,
     photo_enhance: str = "auto",
+    watermark_attenuation: str = "off",
+    skip_watermark_frame_ids: Collection[str] | None = None,
 ) -> list[str]:
     """Normalize headings, validate Mermaid/LaTeX/reading-order, crop figures, assign IDs."""
     local_warnings = warnings if warnings is not None else []
@@ -398,5 +441,7 @@ def normalize_document_blocks(
         assets_dir=assets_dir,
         warnings=local_warnings,
         photo_enhance=photo_enhance,
+        watermark_attenuation=watermark_attenuation,
+        skip_watermark_frame_ids=skip_watermark_frame_ids,
     )
     return local_warnings

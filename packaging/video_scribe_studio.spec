@@ -89,6 +89,7 @@ a = Analysis(
         "video_scribe.privacy.adapters.pptx",
         "video_scribe.privacy.adapters.text",
         "video_scribe.privacy.engine",
+        "video_scribe.privacy.figure_reuse",
         "video_scribe.privacy.benchmark_privacy",
         "video_scribe.export.privacy_export",
         "video_scribe.export.report_privacy",

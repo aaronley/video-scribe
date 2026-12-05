@@ -11,7 +11,7 @@ from typing import Any
 
 from PIL import Image
 
-from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
+from video_scribe.cancellation import CancelToken, raise_if_cancelled
 from video_scribe.export import export_document
 from video_scribe.ingest.dewarp import DEWARP_MODES, DewarpMode
 from video_scribe.ingest.images import (
@@ -33,7 +33,6 @@ from video_scribe.pipeline_common import (
     SelectionValidationError,
     _accepts_keyword,
     _is_full_roi,
-    _opaque_source_id,
     _plain_job_dir_name,
     _prepare_privacy_stage,
     _PrivacyRuntime,
@@ -43,6 +42,11 @@ from video_scribe.pipeline_common import (
     build_host_stitch_privacy_kwargs,
     make_job_id,
     normalize_roi_norm,
+)
+from video_scribe.pipeline_import_export import handle_job_error, image_keyframes_intact
+from video_scribe.privacy.figure_reuse import (
+    _opaque_source_id,
+    build_local_clean_stitch_kwargs,
 )
 from video_scribe.privacy.models import PrivacyDecision, PrivacyPolicyError
 from video_scribe.recognition.batcher import (
@@ -69,43 +73,6 @@ _DEWARP_MODE_MAP: dict[str, DewarpMode] = {
     "off": "off",
 }
 
-def handle_job_error(
-    store: JobStore,
-    exc: Exception,
-    *,
-    include_type_on_cancel: bool = True,
-) -> None:
-    """Persist PAUSED/CANCELLED/FAILED manifest status before re-raising."""
-    if isinstance(exc, JobCancelledError):
-        msg = (
-            f"{exc.__class__.__name__}: {exc}"[:2000]
-            if include_type_on_cancel
-            else str(exc)[:2000]
-        )
-        store.update_manifest(
-            status=JobStatus.PAUSED if exc.reason == "paused" else JobStatus.CANCELLED,
-            error_message=msg,
-        )
-        return
-    store.update_manifest(
-        status=JobStatus.FAILED,
-        error_message=f"{exc.__class__.__name__}: {exc}"[:2000],
-    )
-
-def image_keyframes_intact(keyframes: Sequence[KeyframeRecord], work_dir: Path) -> bool:
-    if not keyframes:
-        return False
-    keyframes_root = (Path(work_dir) / "keyframes").resolve()
-    for record in keyframes:
-        if not record.image_path or "\x00" in record.image_path:
-            return False
-        try:
-            resolved = Path(record.image_path).resolve()
-        except (OSError, RuntimeError, ValueError):
-            return False
-        if not resolved.is_file() or not resolved.is_relative_to(keyframes_root):
-            return False
-    return True
 
 def validate_image_sequence_ready(
     store: JobStore, manifest: JobManifest
@@ -574,6 +541,7 @@ def run_stitching_stage(
     stage_label: str = "Stage 4: stitching document blocks",
     cancel_token: CancelToken | None = None,
     privacy_runtime: _PrivacyRuntime | None = None,
+    export_options: ExportOptions | None = None,
 ) -> tuple[MergedDocument, JobManifest]:
     """Run or reuse Stage 4 document stitching and save merged IR."""
     host._progress(stage_label)
@@ -620,6 +588,23 @@ def run_stitching_stage(
             stitch_kwargs["opaque_source_id"] = _opaque_source_id(manifest.job_id, source_video)
             stitch_kwargs.update(
                 build_host_stitch_privacy_kwargs(host, store, manifest.job_id, privacy_runtime)
+            )
+        else:
+            effective_export = (
+                export_options if export_options is not None else host.config.export
+            )
+            prefer_clean_z1 = bool(
+                getattr(effective_export, "prefer_clean_z1_figures", True)
+            )
+            stitch_kwargs.update(
+                build_local_clean_stitch_kwargs(
+                    store,
+                    manifest.job_id,
+                    host.config.privacy,
+                    stitcher.stitch,
+                    prefer_clean_z1=prefer_clean_z1,
+                    accepts_keyword_fn=_accepts_keyword,
+                )
             )
         stitched = stitcher.stitch(batches, **stitch_kwargs)
     finally:
@@ -842,6 +827,7 @@ def extract_from_scan(
             reuse_stored_document=False,
             stage_label="Stage 4: stitching selected document blocks",
             cancel_token=cancel_token,
+            export_options=effective_export_opts,
         )
         host._progress("Stage 5: exporting selected document formats")
         raise_if_cancelled(cancel_token)
