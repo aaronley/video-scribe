@@ -174,9 +174,13 @@ def _finding(
     )
 
 
-def _dictionary_pattern(term: str) -> re.Pattern[str]:
+def _dictionary_pattern(
+    term: str, *, allow_underscore_boundary: bool = False
+) -> re.Pattern[str]:
     escaped = re.escape(term)
     if term.isascii():
+        if allow_underscore_boundary and len(term) >= 4:
+            return re.compile(rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])", re.IGNORECASE)
         return re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
     return re.compile(escaped)
 
@@ -774,7 +778,9 @@ class OrgCustomPolicyEngine:
 
         high_terms = tuple(policy.high_sensitivity_terms) if policy else ()
         for term in high_terms:
-            for match in _dictionary_pattern(term).finditer(text):
+            for match in _dictionary_pattern(
+                term, allow_underscore_boundary=True
+            ).finditer(text):
                 hits.append(
                     (
                         match.start(),
@@ -793,12 +799,15 @@ class OrgCustomPolicyEngine:
             term_groups.extend(_dictionary_term_groups(policy))
         seen_terms: set[tuple[str, str]] = set()
         for terms, category, detector_id, reason in term_groups:
+            allow_underscore = detector_id == _DICT_PROJECT
             for term in terms:
                 key = (detector_id, term)
                 if key in seen_terms:
                     continue
                 seen_terms.add(key)
-                for match in _dictionary_pattern(term).finditer(text):
+                for match in _dictionary_pattern(
+                    term, allow_underscore_boundary=allow_underscore
+                ).finditer(text):
                     hits.append(
                         (
                             match.start(),

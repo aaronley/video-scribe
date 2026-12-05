@@ -434,6 +434,21 @@ def detect_screen_photo(image: np.ndarray) -> ScreenPhotoAssessment:
         score += 0.20 * tex_s
         reasons.append("camera_sensor_texture")
 
+    # 6) Multi-cue screen-photo convergence: real high-res phone screen captures
+    # often exhibit dim gray paper + uneven lighting + periodic subpixel moire
+    # with moderate chromatic noise (1.2-1.8) where each single cue is modest.
+    if (
+        not is_dark
+        and paper_L <= 228.0
+        and discrete_frac < 0.65
+        and chroma_noise >= 1.2
+        and "dim_gray_paper" in reasons
+        and "uneven_illumination" in reasons
+        and "periodic_moire_peaks" in reasons
+    ):
+        score += 0.16
+        reasons.append("multi_cue_screen_photo")
+
     confidence = float(np.clip(score, 0.0, 1.0))
     is_screen_photo = confidence >= 0.32
     if not reasons:

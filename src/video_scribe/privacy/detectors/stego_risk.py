@@ -377,9 +377,29 @@ def _classify_metrics(
     uncertain_decision = PrivacyDecision.LOCAL_ONLY if strict_like else PrivacyDecision.REVIEW
 
     # 1. Tracing / periodic micro-dot lattice (highest priority security escalation)
-    strong_microdot = (
-        metrics.microdot_kurtosis >= 8.0 and metrics.microdot_density >= 0.0003
+    # Real high-resolution camera/screen photos exhibit moderate aperiodic chroma/Bayer
+    # kurtosis (10-19) with low residual FFT peak SNR (< 2.0) alongside uneven lighting
+    # AND physical sensor/compression noise. Require multi-cue camera evidence so a
+    # smooth digital gradient alone cannot spoof camera mode, and keep fft_snr >= 2.2
+    # escalated rather than ALLOW.
+    is_camera_or_screen_photo = (
+        (not metrics.is_clean_digital)
+        and metrics.illumination_unevenness >= 10.0
+        and (
+            metrics.chroma_noise >= 1.2
+            or metrics.background_hf_std >= 0.50
+            or metrics.jpeg_blockiness_excess >= 0.15
+        )
     )
+    if is_camera_or_screen_photo:
+        strong_microdot = metrics.microdot_density >= 0.0003 and (
+            metrics.microdot_kurtosis >= 30.0
+            or (metrics.microdot_kurtosis >= 8.0 and metrics.residual_fft_peak_snr >= 4.0)
+        )
+    else:
+        strong_microdot = (
+            metrics.microdot_kurtosis >= 8.0 and metrics.microdot_density >= 0.0003
+        )
     periodic_dot_lattice = (
         metrics.residual_fft_peak_snr >= 6.5 and metrics.microdot_kurtosis >= 5.0
     )
@@ -419,10 +439,22 @@ def _classify_metrics(
         )
 
     # 3. Unknown ambiguous implicit spatial/spectral anomaly
+    unknown_kurt_thresh = 22.0 if is_camera_or_screen_photo else 5.5
+    unknown_density_thresh = 0.0003 if is_camera_or_screen_photo else 0.0005
+    camera_periodic_suspect = (
+        is_camera_or_screen_photo
+        and metrics.microdot_kurtosis >= 8.0
+        and metrics.microdot_density >= 0.0003
+        and metrics.residual_fft_peak_snr >= 2.2
+    )
     if (
-        metrics.residual_fft_peak_snr >= 6.5
-        and metrics.is_clean_digital
-    ) or (metrics.microdot_kurtosis >= 5.5 and metrics.microdot_density >= 0.0005):
+        (metrics.residual_fft_peak_snr >= 6.5 and metrics.is_clean_digital)
+        or camera_periodic_suspect
+        or (
+            metrics.microdot_kurtosis >= unknown_kurt_thresh
+            and metrics.microdot_density >= unknown_density_thresh
+        )
+    ):
         return (
             ImplicitSignalCategory.UNKNOWN_IMPLICIT_SIGNAL,
             uncertain_decision,

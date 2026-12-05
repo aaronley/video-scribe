@@ -133,28 +133,78 @@ def _extract_zxing_bbox(item: Any, width: int, height: int) -> NormBBox | None:
     return None
 
 
+def _qr_candidate_transition_score(
+    patch: npt.NDArray[np.uint8],
+    gx_patch: npt.NDArray[np.float32],
+    gy_patch: npt.NDArray[np.float32],
+) -> float:
+    """Return ``min(row_trans, col_trans)`` if patch matches QR density, else ``0.0``."""
+    if patch.size == 0 or float(np.std(patch)) < 35.0:
+        return 0.0
+    _, bw = cv2.threshold(patch, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    dark_frac = float(np.count_nonzero(bw == 0)) / float(bw.size)
+    if not (0.20 <= dark_frac <= 0.80):
+        return 0.0
+    ex = float(np.sum(gx_patch * gx_patch))
+    ey = float(np.sum(gy_patch * gy_patch))
+    if min(ex, ey) / max(ex, ey, 1e-6) < 0.40:
+        return 0.0
+    row_trans = float(np.mean(np.sum(bw[:, 1:] != bw[:, :-1], axis=1)))
+    col_trans = float(np.mean(np.sum(bw[1:, :] != bw[:-1, :], axis=0)))
+    min_side = min(patch.shape[0], patch.shape[1])
+    # Tiny (<44px) blurred Version-1 / Micro-QR codes drop near 5.5-7.4 transitions/axis;
+    # larger (44-87px) patches require >= 7.2 to separate QR (~9-14) from CJK glyphs (~5-6.7).
+    min_thresh = 5.5 if min_side < 44 else 7.2
+    min_trans = min(row_trans, col_trans)
+    return min_trans if min_trans >= min_thresh else 0.0
+
+
 def _is_qr_candidate_patch(
     patch: npt.NDArray[np.uint8],
     gx_patch: npt.NDArray[np.float32],
     gy_patch: npt.NDArray[np.float32],
 ) -> bool:
-    if patch.size == 0 or float(np.std(patch)) < 35.0:
-        return False
-    _, bw = cv2.threshold(patch, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    dark_frac = float(np.count_nonzero(bw == 0)) / float(bw.size)
-    if not (0.20 <= dark_frac <= 0.80):
-        return False
-    ex = float(np.sum(gx_patch * gx_patch))
-    ey = float(np.sum(gy_patch * gy_patch))
-    if min(ex, ey) / max(ex, ey, 1e-6) < 0.40:
-        return False
-    row_trans = float(np.mean(np.sum(bw[:, 1:] != bw[:, :-1], axis=1)))
-    col_trans = float(np.mean(np.sum(bw[1:, :] != bw[:-1, :], axis=0)))
-    return row_trans >= 5.0 and col_trans >= 5.0
+    return _qr_candidate_transition_score(patch, gx_patch, gy_patch) > 0.0
+
+
+def _has_horizontal_glyph_siblings(
+    idx: int,
+    cx: int,
+    cy: int,
+    cw: int,
+    ch: int,
+    y_buckets: dict[int, list[tuple[int, int, int, int, int]]],
+    excluded_ids: set[int],
+) -> bool:
+    """Return True when a borderline square sits inside a horizontal text-glyph row."""
+    siblings = 0
+    max_gap = max(1.8 * float(max(cw, ch)), 20.0)
+    y2 = cy + ch
+    x2 = cx + cw
+    b_lo = max(0, (cy - ch) // 32)
+    b_hi = (y2 // 32) + 1
+    seen: set[int] = set()
+    for bucket_key in range(b_lo, b_hi + 1):
+        for o_idx, ox, oy, ow, oh in y_buckets.get(bucket_key, ()):
+            if o_idx == idx or o_idx in excluded_ids or o_idx in seen:
+                continue
+            seen.add(o_idx)
+            if not (0.60 * ch <= oh <= 1.55 * ch):
+                continue
+            oy2 = oy + oh
+            overlap_y = min(y2, oy2) - max(cy, oy)
+            if overlap_y < 0.55 * float(min(ch, oh)):
+                continue
+            gap_x = max(0, max(ox - x2, cx - (ox + ow)))
+            if gap_x <= max_gap:
+                siblings += 1
+                if siblings >= 2:
+                    return True
+    return False
 
 
 def _find_small_square_qr_candidates(rgb: npt.NDArray[np.uint8]) -> list[NormBBox]:
-    """Detect small (<80px) dense square QR-like regions that OpenCV failed to decode."""
+    """Detect small (<88px) dense square QR-like regions that OpenCV failed to decode."""
     h, w = rgb.shape[:2]
     if min(h, w) < 24:
         return []
@@ -166,13 +216,22 @@ def _find_small_square_qr_candidates(rgb: npt.NDArray[np.uint8]) -> list[NormBBo
     closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
     num_labels, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
 
-    candidates: list[NormBBox] = []
+    y_buckets: dict[int, list[tuple[int, int, int, int, int]]] = {}
+    prelim_candidates: list[tuple[int, int, int, int, int, float]] = []
+    qr_like_ids: set[int] = set()
+
     for idx in range(1, num_labels):
         cx = int(stats[idx, cv2.CC_STAT_LEFT])
         cy = int(stats[idx, cv2.CC_STAT_TOP])
         cw = int(stats[idx, cv2.CC_STAT_WIDTH])
         ch = int(stats[idx, cv2.CC_STAT_HEIGHT])
         area = int(stats[idx, cv2.CC_STAT_AREA])
+        # Track text-glyph-sized components in O(1) y-buckets (excluding thin bars/wide boxes)
+        if 10 <= ch <= 110 and 8 <= cw <= 115:
+            g_aspect = float(cw) / float(max(1, ch))
+            if 0.30 <= g_aspect <= 2.20:
+                y_buckets.setdefault(cy // 32, []).append((idx, cx, cy, cw, ch))
+
         if min(cw, ch) < 16 or max(cw, ch) >= 88:
             continue
         aspect = float(cw) / float(max(1, ch))
@@ -181,8 +240,19 @@ def _find_small_square_qr_candidates(rgb: npt.NDArray[np.uint8]) -> list[NormBBo
         if float(area) / float(cw * ch) < 0.45:
             continue
         patch = np.asarray(gray[cy : cy + ch, cx : cx + cw], dtype=np.uint8)
-        if not _is_qr_candidate_patch(
+        score = _qr_candidate_transition_score(
             patch, gx[cy : cy + ch, cx : cx + cw], gy[cy : cy + ch, cx : cx + cw]
+        )
+        if score > 0.0:
+            prelim_candidates.append((idx, cx, cy, cw, ch, score))
+            qr_like_ids.add(idx)
+
+    candidates: list[NormBBox] = []
+    for idx, cx, cy, cw, ch, score in prelim_candidates:
+        # Never suppress high-frequency QR patches (score >= 8.5) via text-row siblings,
+        # and exclude other QR candidates so side-by-side QR codes cannot cancel each other.
+        if score < 8.5 and _has_horizontal_glyph_siblings(
+            idx, cx, cy, cw, ch, y_buckets, qr_like_ids
         ):
             continue
         bbox = NormBBox.from_raw(

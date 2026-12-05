@@ -551,6 +551,11 @@ def sanitize_frame_to_z1(
             if isinstance(enhance_mode, EnhanceMode)
             else EnhanceMode(str(enhance_mode).strip().lower())
         )
+        parsed_wm = (
+            watermark_attenuation
+            if isinstance(watermark_attenuation, WatermarkAttenuationMode)
+            else WatermarkAttenuationMode(str(watermark_attenuation).strip().lower())
+        )
         if parsed_enhance != EnhanceMode.OFF:
             before_size = cur_img.size
             enhanced_img, enhance_res = enhance_pil_image(
@@ -559,6 +564,45 @@ def sanitize_frame_to_z1(
                 enable_deskew=enable_deskew,
                 copy_if_unchanged=False,
             )
+            ass_reasons = set(enhance_res.assessment.reasons)
+            has_non_digital_photo_cues = (
+                "dim_gray_paper" in ass_reasons
+                and bool(
+                    ass_reasons
+                    & {
+                        "uneven_illumination",
+                        "periodic_moire_peaks",
+                        "chromatic_moire",
+                        "camera_sensor_texture",
+                    }
+                )
+            )
+            is_degenerate_or_digital = bool(
+                ass_reasons
+                & {
+                    "empty_or_invalid",
+                    "too_small",
+                    "constant_image",
+                    "digital_discrete_background",
+                }
+            )
+            if (
+                parsed_wm == WatermarkAttenuationMode.ON
+                and parsed_enhance == EnhanceMode.AUTO
+                and not enhance_res.applied
+                and not enhance_res.assessment.is_dark_theme
+                and not is_degenerate_or_digital
+                and has_non_digital_photo_cues
+                and enhance_res.assessment.paper_luminance <= 232.0
+            ):
+                if enhanced_img is not cur_img:
+                    enhanced_img.close()
+                enhanced_img, enhance_res = enhance_pil_image(
+                    cur_img,
+                    mode=EnhanceMode.ON,
+                    enable_deskew=enable_deskew,
+                    copy_if_unchanged=False,
+                )
             if enhanced_img is not cur_img:
                 cur_img.close()
                 cur_img = enhanced_img
@@ -580,11 +624,6 @@ def sanitize_frame_to_z1(
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
 
-        parsed_wm = (
-            watermark_attenuation
-            if isinstance(watermark_attenuation, WatermarkAttenuationMode)
-            else WatermarkAttenuationMode(str(watermark_attenuation).strip().lower())
-        )
         if parsed_wm != WatermarkAttenuationMode.OFF:
             wm_img, _wm_res = attenuate_faint_watermarks_pil(
                 cur_img,

@@ -662,30 +662,26 @@ def _record_stripped_fields(
         )
 
 
-_MERMAID_EDGE_RE = re.compile(
-    r"(?P<src>[A-Za-z_][\w.-]*)\s*(?:\[[^\]]*\]|\([^)]*\)|\{[^}]*\})?\s*"
-    r"-->\s*(?:\|(?P<label>[^|]*)\|\s*)?"
-    r"(?P<dst>[A-Za-z_][\w.-]*)\s*(?:\[[^\]]*\]|\([^)]*\)|\{[^}]*\})?"
+_MERMAID_NODE_ID_RE = re.compile(r"^\s*(?P<id>[A-Za-z_][\w.-]*)")
+_MERMAID_DIRECTIVE_RE = re.compile(
+    r"(?P<kw>"
+    r"(?:graph|flowchart(?:-[a-z0-9]+)?|end|direction|classdef|class|style|linkstyle|click)"
+    r"(?=\s|;|$)"
+    r"|subgraph(?=\s|\[|\"|;|$)"
+    r"|acctitle(?=\s|:|$)"
+    r"|accdescr(?=\s|:|\{|$)"
+    r")",
+    re.IGNORECASE,
 )
-_MERMAID_NODE_RE = re.compile(
-    r"(?P<id>[A-Za-z_][\w.-]*)\s*"
-    r"(?:\[\s*\"?(?P<square>[^\"\]]*)\"?\s*\]"
-    r"|\(\s*\"?(?P<round>[^\")]*)\"?\s*\)"
-    r"|\{\s*\"?(?P<curly>[^\"}]*)\"?\s*\})"
-)
-_MERMAID_SKIP_PREFIXES = (
-    "%%",
-    "graph",
-    "flowchart",
-    "subgraph",
-    "end",
-    "direction",
-    "classdef",
-    "class ",
-    "style",
-    "linkstyle",
-    "click",
-)
+_MERMAID_CHAINABLE_DIRECTIVES = frozenset({"graph", "flowchart", "subgraph", "end", "direction"})
+_MERMAID_OPEN_BRACKETS = frozenset({"[", "(", "{"})
+_MERMAID_CLOSE_TO_OPEN: dict[str, str] = {"]": "[", ")": "(", "}": "{"}
+_MERMAID_MAX_EDGES_PER_HOP = 64
+_MERMAID_MAX_NODES = 256
+_MERMAID_MAX_EDGES = 512
+_MERMAID_MAX_STATEMENT_LINES = 16
+_MERMAID_MAX_STATEMENT_CHARS = 2048
+_MERMAID_MAX_INPUT_CHARS = 65_536
 
 
 def _mapping_value(source: Any, key: str) -> Any:
@@ -694,67 +690,785 @@ def _mapping_value(source: Any, key: str) -> Any:
     return getattr(source, key, None)
 
 
+def _clean_mermaid_label(raw: str) -> str:
+    """Normalize whitespace and strip matching outer quotes without silently truncating."""
+    cleaned = re.sub(r"\s+", " ", raw).strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _scan_mermaid_arrow_or_dashes(text: str, idx: int) -> tuple[bool, int, str]:
+    """Scan a contiguous run of ``-`` at ``idx`` in O(run_len).
+
+    Returns ``(is_arrow, next_idx, edge_label)``. When ``is_arrow`` is False,
+    ``next_idx`` skips the full hyphen run so callers stay strictly O(N).
+    """
+    n = len(text)
+    j = idx
+    while j < n and text[j] == "-":
+        j += 1
+    if j - idx < 2 or j >= n or text[j] != ">":
+        return False, j, ""
+    j += 1
+    while j < n and text[j].isspace():
+        j += 1
+    label = ""
+    if j < n and text[j] == "|":
+        end_pipe = text.find("|", j + 1)
+        if end_pipe != -1:
+            candidate = text[j + 1 : end_pipe]
+            if "%%" not in candidate:
+                label = candidate
+                j = end_pipe + 1
+                while j < n and text[j].isspace():
+                    j += 1
+    return True, j, label
+
+
+def _scan_mermaid_statement_segment(
+    line: str,
+    start: int,
+    stack: list[str],
+    counts: dict[str, int],
+    in_quote: bool,
+    quote_allowed: bool,
+) -> tuple[str, int, bool, bool, bool, bool]:
+    """Scan one statement segment from ``start`` until top-level ``;``, ``%%``, or EOL in O(N).
+
+    Returns ``(piece, next_idx, end_statement, in_quote, quote_allowed, started_init_block)``.
+    """
+    n = len(line)
+    idx = start
+    while idx < n:
+        ch = line[idx]
+        if in_quote:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            idx += 1
+            continue
+        if not stack and ch == "-":
+            _, next_idx, _ = _scan_mermaid_arrow_or_dashes(line, idx)
+            idx = next_idx
+            quote_allowed = False
+            continue
+        if ch == "%" and idx + 1 < n and line[idx + 1] == "%":
+            if idx + 2 < n and line[idx + 2] == "{":
+                close_idx = line.find("}%%", idx + 3)
+                if close_idx == -1:
+                    return line[start:idx].rstrip(), n, True, in_quote, False, True
+                return line[start:idx].rstrip(), close_idx + 3, True, in_quote, False, False
+            return line[start:idx].rstrip(), n, False, in_quote, quote_allowed, False
+        if ch == ";" and not stack:
+            return line[start:idx].rstrip(), idx + 1, True, in_quote, False, False
+        if ch == '"' and quote_allowed:
+            in_quote = True
+            quote_allowed = False
+            idx += 1
+            continue
+        if ch in _MERMAID_OPEN_BRACKETS:
+            # Allow opening quote only at outer node opener or adjacent double-shape opener
+            quote_allowed = (not stack) or quote_allowed
+            stack.append(ch)
+            counts[ch] += 1
+        elif ch in _MERMAID_CLOSE_TO_OPEN:
+            opener = _MERMAID_CLOSE_TO_OPEN[ch]
+            if counts[opener] > 0:
+                while stack:
+                    popped = stack.pop()
+                    counts[popped] -= 1
+                    if popped == opener:
+                        break
+            quote_allowed = False
+        elif not ch.isspace():
+            quote_allowed = False
+        idx += 1
+    return line[start:].rstrip(), n, False, in_quote, quote_allowed, False
+
+
+def _advance_directive_skip_state(
+    text: str,
+    start: int,
+    stack: list[str],
+    counts: dict[str, int],
+    in_quote: bool,
+    *,
+    stop_on_semicolon: bool = False,
+) -> tuple[int, bool, bool]:
+    """Track open brackets/quotes across skipped directives in O(N).
+
+    Returns ``(next_idx, in_quote, started_init_block)``.
+    """
+    n = len(text)
+    idx = start
+    quote_allowed = True
+    while idx < n:
+        ch = text[idx]
+        if in_quote:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            idx += 1
+            continue
+        if ch == "%" and idx + 1 < n and text[idx + 1] == "%":
+            if idx + 2 < n and text[idx + 2] == "{":
+                close_idx = text.find("}%%", idx + 3)
+                if close_idx == -1:
+                    return n, in_quote, True
+                idx = close_idx + 3
+                continue
+            return n, in_quote, False
+        if stop_on_semicolon and ch == ";" and not stack:
+            return idx + 1, in_quote, False
+        if ch == '"' and quote_allowed:
+            in_quote = True
+            quote_allowed = False
+        elif ch in _MERMAID_OPEN_BRACKETS:
+            stack.append(ch)
+            counts[ch] += 1
+            quote_allowed = True
+        elif ch in _MERMAID_CLOSE_TO_OPEN:
+            opener = _MERMAID_CLOSE_TO_OPEN[ch]
+            if counts[opener] > 0:
+                while stack:
+                    popped = stack.pop()
+                    counts[popped] -= 1
+                    if popped == opener:
+                        break
+            quote_allowed = False
+        else:
+            quote_allowed = not (ch.isalnum() or ch == "_")
+        idx += 1
+    return n, in_quote, False
+
+
+def _join_mermaid_multiline_statements(mermaid: str) -> list[str]:
+    """Join continuation lines inside unclosed Mermaid node brackets with strict bounds."""
+    if not isinstance(mermaid, str) or not mermaid or len(mermaid) > _MERMAID_MAX_INPUT_CHARS:
+        return []
+    mermaid = mermaid.lstrip("\ufeff")
+    statements: list[str] = []
+    buf: list[str] = []
+    buf_chars = 0
+    stack: list[str] = []
+    counts = {"[": 0, "(": 0, "{": 0}
+    in_quote = False
+    quote_allowed = False
+
+    skip_stack: list[str] = []
+    skip_counts = {"[": 0, "(": 0, "{": 0}
+    skip_in_quote = False
+    in_frontmatter = False
+    in_init_block = False
+    seen_content = False
+
+    def flush_buf() -> None:
+        nonlocal buf_chars, in_quote, quote_allowed
+        if buf:
+            statements.append(" ".join(buf))
+            buf.clear()
+            buf_chars = 0
+        stack.clear()
+        counts["["] = 0
+        counts["("] = 0
+        counts["{"] = 0
+        in_quote = False
+        quote_allowed = False
+
+    # Strict CR/LF line splitting so control chars (\x0b, \x0c, \x85) never split %% comments.
+    for raw_line in mermaid.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        raw_stripped = raw_line.strip()
+        if not raw_stripped:
+            continue
+
+        # YAML frontmatter at top of Mermaid block (--- ... ---)
+        if not seen_content and raw_stripped == "---":
+            in_frontmatter = True
+            seen_content = True
+            continue
+        if in_frontmatter:
+            if raw_stripped == "---":
+                in_frontmatter = False
+            continue
+        seen_content = True
+
+        pos = 0
+        line_len = len(raw_stripped)
+
+        # Resume/close multi-line %%{ init: ... }%% block; continue scanning remainder of line!
+        if in_init_block:
+            close_idx = raw_stripped.find("}%%", pos)
+            if close_idx == -1:
+                continue
+            in_init_block = False
+            pos = close_idx + 3
+            while pos < line_len and raw_stripped[pos].isspace():
+                pos += 1
+            if pos >= line_len:
+                continue
+
+        # Full-line %% comment (when outside an active quoted label and not %%{ init block)
+        if (
+            pos == 0
+            and not in_quote
+            and raw_stripped.startswith("%%")
+            and not raw_stripped.startswith("%%{")
+        ):
+            if not (skip_stack or skip_in_quote):
+                flush_buf()
+            continue
+
+        # Continuation lines of a multi-line directive (accDescr { ... }, subgraph ..., click ...)
+        # Fail closed: remain in skip mode until brackets/quotes genuinely close (or EOF).
+        if skip_stack or skip_in_quote:
+            _, skip_in_quote, started_init = _advance_directive_skip_state(
+                raw_stripped,
+                pos,
+                skip_stack,
+                skip_counts,
+                skip_in_quote,
+                stop_on_semicolon=False,
+            )
+            if started_init:
+                in_init_block = True
+            continue
+
+        # Process top-level ';'-separated segments and inline %%{...}%% blocks in one O(N) pass.
+        while pos < line_len:
+            while pos < line_len and raw_stripped[pos].isspace():
+                pos += 1
+            if pos >= line_len:
+                break
+
+            # Handle '%%{...}%%' init blocks and '%%' comments outside an active quoted label
+            if not in_quote and raw_stripped.startswith("%%", pos):
+                if pos + 2 < line_len and raw_stripped[pos + 2] == "{":
+                    flush_buf()
+                    close_idx = raw_stripped.find("}%%", pos + 3)
+                    if close_idx == -1:
+                        in_init_block = True
+                        break
+                    pos = close_idx + 3
+                    continue
+                flush_buf()
+                break
+
+            # Match Mermaid directives when outside an active quoted label.
+            if not in_quote:
+                dir_match = _MERMAID_DIRECTIVE_RE.match(raw_stripped, pos)
+                if dir_match is not None:
+                    flush_buf()
+                    kw = dir_match.group("kw").lower()
+                    chainable = kw in _MERMAID_CHAINABLE_DIRECTIVES or kw.startswith("flowchart-")
+                    pos, skip_in_quote, started_init = _advance_directive_skip_state(
+                        raw_stripped,
+                        dir_match.end(),
+                        skip_stack,
+                        skip_counts,
+                        False,
+                        stop_on_semicolon=chainable,
+                    )
+                    if started_init:
+                        in_init_block = True
+                        break
+                    if skip_stack or skip_in_quote:
+                        break
+                    continue
+
+            # Enforce statement caps BEFORE scanning the incoming segment.
+            if buf and (
+                len(buf) >= _MERMAID_MAX_STATEMENT_LINES
+                or buf_chars + (line_len - pos) + 1 > _MERMAID_MAX_STATEMENT_CHARS
+            ):
+                flush_buf()
+                # Re-evaluate %% / directives now that buf is freshly flushed.
+                if raw_stripped.startswith("%%", pos):
+                    if pos + 2 < line_len and raw_stripped[pos + 2] == "{":
+                        close_idx = raw_stripped.find("}%%", pos + 3)
+                        if close_idx == -1:
+                            in_init_block = True
+                            break
+                        pos = close_idx + 3
+                        continue
+                    break
+                dir_match = _MERMAID_DIRECTIVE_RE.match(raw_stripped, pos)
+                if dir_match is not None:
+                    kw = dir_match.group("kw").lower()
+                    chainable = kw in _MERMAID_CHAINABLE_DIRECTIVES or kw.startswith("flowchart-")
+                    pos, skip_in_quote, started_init = _advance_directive_skip_state(
+                        raw_stripped,
+                        dir_match.end(),
+                        skip_stack,
+                        skip_counts,
+                        False,
+                        stop_on_semicolon=chainable,
+                    )
+                    if started_init:
+                        in_init_block = True
+                        break
+                    if skip_stack or skip_in_quote:
+                        break
+                    continue
+
+            piece, next_pos, end_stmt, in_quote, quote_allowed, started_init = (
+                _scan_mermaid_statement_segment(
+                    raw_stripped, pos, stack, counts, in_quote, quote_allowed
+                )
+            )
+            pos = next_pos
+            piece = piece.strip()
+            if piece:
+                buf.append(piece)
+                buf_chars += len(piece) + (1 if len(buf) > 1 else 0)
+            if end_stmt or (not stack and not in_quote):
+                flush_buf()
+            elif (
+                len(buf) >= _MERMAID_MAX_STATEMENT_LINES
+                or buf_chars >= _MERMAID_MAX_STATEMENT_CHARS
+            ):
+                flush_buf()
+            if started_init:
+                in_init_block = True
+                break
+
+    if buf:
+        flush_buf()
+
+    return [stmt for stmt in statements if stmt and _MERMAID_DIRECTIVE_RE.match(stmt, 0) is None]
+
+
+def _split_mermaid_top_level_arrows(line: str) -> tuple[list[str], list[str]]:
+    """Split a Mermaid statement on top-level ``-->`` (and optional ``|label|``) in O(N)."""
+    segments: list[str] = []
+    edge_labels: list[str] = []
+    stack: list[str] = []
+    counts = {"[": 0, "(": 0, "{": 0}
+    in_quote = False
+    quote_allowed = False
+    start = 0
+    idx = 0
+    n = len(line)
+    while idx < n:
+        ch = line[idx]
+        if in_quote:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            idx += 1
+            continue
+        if not stack and ch == "-":
+            is_arrow, next_idx, label = _scan_mermaid_arrow_or_dashes(line, idx)
+            if is_arrow:
+                segments.append(line[start:idx].strip())
+                edge_labels.append(_clean_mermaid_label(label))
+                idx = next_idx
+                start = idx
+                quote_allowed = False
+                continue
+            idx = next_idx
+            quote_allowed = False
+            continue
+        if ch == '"' and quote_allowed:
+            in_quote = True
+            quote_allowed = False
+            idx += 1
+            continue
+        if ch in _MERMAID_OPEN_BRACKETS:
+            quote_allowed = (not stack) or quote_allowed
+            stack.append(ch)
+            counts[ch] += 1
+        elif ch in _MERMAID_CLOSE_TO_OPEN:
+            opener = _MERMAID_CLOSE_TO_OPEN[ch]
+            if counts[opener] > 0:
+                while stack:
+                    popped = stack.pop()
+                    counts[popped] -= 1
+                    if popped == opener:
+                        break
+            quote_allowed = False
+        elif not ch.isspace():
+            quote_allowed = False
+        idx += 1
+    if not edge_labels:
+        return [line.strip()], []
+    segments.append(line[start:].strip())
+    return segments, edge_labels
+
+
+def _split_mermaid_amp_group(segment: str) -> list[str]:
+    """Split a Mermaid node group on top-level ``&`` outside brackets and quotes in O(N)."""
+    parts: list[str] = []
+    stack: list[str] = []
+    counts = {"[": 0, "(": 0, "{": 0}
+    in_quote = False
+    quote_allowed = False
+    start = 0
+    idx = 0
+    n = len(segment)
+    while idx < n:
+        ch = segment[idx]
+        if in_quote:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            idx += 1
+            continue
+        if ch == '"' and quote_allowed:
+            in_quote = True
+            quote_allowed = False
+            idx += 1
+            continue
+        if ch in _MERMAID_OPEN_BRACKETS:
+            quote_allowed = (not stack) or quote_allowed
+            stack.append(ch)
+            counts[ch] += 1
+        elif ch in _MERMAID_CLOSE_TO_OPEN:
+            opener = _MERMAID_CLOSE_TO_OPEN[ch]
+            if counts[opener] > 0:
+                while stack:
+                    popped = stack.pop()
+                    counts[popped] -= 1
+                    if popped == opener:
+                        break
+            quote_allowed = False
+        elif ch == "&" and not stack:
+            chunk = segment[start:idx].strip()
+            if chunk:
+                parts.append(chunk)
+            start = idx + 1
+            quote_allowed = False
+        elif not ch.isspace():
+            quote_allowed = False
+        idx += 1
+    tail = segment[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _is_full_span_bracket_pair(text: str) -> bool:
+    """Return True iff ``text[0]`` matches ``text[-1]`` across the entire span."""
+    n = len(text)
+    if n < 2 or text[0] not in _MERMAID_OPEN_BRACKETS:
+        return False
+    if _MERMAID_CLOSE_TO_OPEN.get(text[-1]) != text[0]:
+        return False
+    stack: list[str] = [text[0]]
+    counts = {"[": 0, "(": 0, "{": 0}
+    counts[text[0]] = 1
+    in_quote = False
+    quote_allowed = True
+    idx = 1
+    while idx < n:
+        ch = text[idx]
+        if in_quote:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            idx += 1
+            continue
+        if ch == '"' and quote_allowed:
+            in_quote = True
+            quote_allowed = False
+            idx += 1
+            continue
+        if ch in _MERMAID_OPEN_BRACKETS:
+            quote_allowed = (not stack) or quote_allowed
+            stack.append(ch)
+            counts[ch] += 1
+        elif ch in _MERMAID_CLOSE_TO_OPEN:
+            opener = _MERMAID_CLOSE_TO_OPEN[ch]
+            if counts[opener] > 0:
+                while stack:
+                    popped = stack.pop()
+                    counts[popped] -= 1
+                    if popped == opener:
+                        break
+                if not stack:
+                    return idx == n - 1
+            quote_allowed = False
+        elif not ch.isspace():
+            quote_allowed = False
+        idx += 1
+    return False
+
+
+def _parse_mermaid_node_token(part: str) -> tuple[str, str | None] | None:
+    """Parse one Mermaid node token ``ID`` or ``ID[label]`` linearly without backtracking."""
+    match = _MERMAID_NODE_ID_RE.match(part)
+    if match is None:
+        return None
+    node_id = match.group("id")
+    idx = match.end()
+    n = len(part)
+    while idx < n and part[idx].isspace():
+        idx += 1
+    if idx >= n or part[idx] not in _MERMAID_OPEN_BRACKETS:
+        return node_id, None
+
+    outer_opener = part[idx]
+    stack: list[str] = [outer_opener]
+    counts = {"[": 0, "(": 0, "{": 0}
+    counts[outer_opener] = 1
+    in_quote = False
+    quote_allowed = True
+    pos = idx + 1
+    close_idx = -1
+    while pos < n:
+        ch = part[pos]
+        if in_quote:
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            pos += 1
+            continue
+        if ch == '"' and quote_allowed:
+            in_quote = True
+            quote_allowed = False
+            pos += 1
+            continue
+        if ch in _MERMAID_OPEN_BRACKETS:
+            quote_allowed = (not stack) or quote_allowed
+            stack.append(ch)
+            counts[ch] += 1
+        elif ch in _MERMAID_CLOSE_TO_OPEN:
+            opener = _MERMAID_CLOSE_TO_OPEN[ch]
+            if counts[opener] > 0:
+                while stack:
+                    popped = stack.pop()
+                    counts[popped] -= 1
+                    if popped == opener:
+                        break
+                if not stack:
+                    close_idx = pos
+                    break
+            quote_allowed = False
+        elif not ch.isspace():
+            quote_allowed = False
+        pos += 1
+
+    if close_idx == -1:
+        return node_id, None
+
+    inner = part[idx + 1 : close_idx]
+    if _is_full_span_bracket_pair(inner):
+        inner = inner[1:-1]
+    cleaned = _clean_mermaid_label(inner)
+    return node_id, (cleaned or None)
+
+
 def _parse_mermaid_chart(
     mermaid: str,
 ) -> tuple[tuple[str, ...], tuple[tuple[str, str, str], ...]]:
-    """Best-effort deterministic flowchart node/edge extraction (labels only)."""
+    """Best-effort deterministic O(N) flowchart node/edge extraction (labels only)."""
+    if not isinstance(mermaid, str) or not mermaid or len(mermaid) > _MERMAID_MAX_INPUT_CHARS:
+        return (), ()
     labels: dict[str, str] = {}
     order: list[str] = []
-    edges: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    raw_edges: list[tuple[str, str, str]] = []
 
-    def register(node_id: str, label: str | None = None) -> str:
-        if node_id not in order:
+    def register(node_id: str, label: str | None = None) -> str | None:
+        if node_id not in seen:
+            if len(order) >= _MERMAID_MAX_NODES:
+                return None
+            seen.add(node_id)
             order.append(node_id)
         if label:
-            cleaned = label.strip().strip('"').strip()
-            if cleaned:
-                labels[node_id] = cleaned
+            labels[node_id] = label
         return node_id
 
-    for raw_line in str(mermaid or "").splitlines():
-        line = raw_line.strip()
-        if not line or line.lower().startswith(_MERMAID_SKIP_PREFIXES):
+    for line in _join_mermaid_multiline_statements(mermaid):
+        segments, edge_labels = _split_mermaid_top_level_arrows(line)
+        if not edge_labels:
+            for part in _split_mermaid_amp_group(segments[0]):
+                parsed = _parse_mermaid_node_token(part)
+                if parsed is not None:
+                    register(parsed[0], parsed[1])
             continue
-        for match in _MERMAID_NODE_RE.finditer(line):
-            label = (
-                match.group("square")
-                or match.group("round")
-                or match.group("curly")
-                or ""
-            )
-            register(match.group("id"), label)
-        edge = _MERMAID_EDGE_RE.search(line)
-        if edge is not None:
-            src = register(edge.group("src"))
-            dst = register(edge.group("dst"))
-            edge_label = (edge.group("label") or "").strip().strip('"').strip()
-            edges.append((labels.get(src, src), edge_label, labels.get(dst, dst)))
+
+        segment_node_ids: list[list[str]] = []
+        for segment in segments:
+            ids_in_seg: list[str] = []
+            for part in _split_mermaid_amp_group(segment):
+                parsed = _parse_mermaid_node_token(part)
+                if parsed is not None:
+                    reg = register(parsed[0], parsed[1])
+                    if reg is not None:
+                        ids_in_seg.append(reg)
+            segment_node_ids.append(ids_in_seg)
+
+        for seg_idx, edge_label in enumerate(edge_labels):
+            if len(raw_edges) >= _MERMAID_MAX_EDGES:
+                break
+            emitted = 0
+            for src in segment_node_ids[seg_idx]:
+                for dst in segment_node_ids[seg_idx + 1]:
+                    if (
+                        emitted >= _MERMAID_MAX_EDGES_PER_HOP
+                        or len(raw_edges) >= _MERMAID_MAX_EDGES
+                    ):
+                        break
+                    raw_edges.append((src, edge_label, dst))
+                    emitted += 1
+                if (
+                    emitted >= _MERMAID_MAX_EDGES_PER_HOP
+                    or len(raw_edges) >= _MERMAID_MAX_EDGES
+                ):
+                    break
 
     nodes = tuple(labels.get(node_id, node_id) for node_id in order)
-    return nodes, tuple(edges)
+    edges = tuple(
+        (labels.get(src, src), edge_label, labels.get(dst, dst))
+        for src, edge_label, dst in raw_edges
+    )
+    return nodes, edges
+
+
+def _as_strict_sequence(value: Any, field_name: str) -> Sequence[Any]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Sequence):
+        raise ValueError(f"{field_name} must be a sequence, not {type(value).__name__}")
+    return value
+
+
+def _validate_chart_structure(structure: Any) -> Any:
+    if structure is None:
+        return None
+    if isinstance(structure, Mapping):
+        return structure
+    if isinstance(structure, (str, bytes, bytearray, int, float, bool, Sequence)):
+        raise ValueError(
+            f"chart structure must be a mapping or chart object, not {type(structure).__name__}"
+        )
+    if not any(
+        hasattr(structure, attr)
+        for attr in ("chart_nodes", "chart_edges", "chart_series_labels")
+    ):
+        raise ValueError("chart structure object lacks chart_* attributes")
+    return structure
+
+
+def _validate_structures_map(
+    structures: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    if structures is None:
+        return {}
+    if not isinstance(structures, Mapping):
+        raise ValueError(
+            f"chart_structures_by_block must be a mapping, not {type(structures).__name__}"
+        )
+    return structures
 
 
 def _chart_fields(
     block: DocumentBlock, structures: Mapping[str, Any] | None
 ) -> tuple[tuple[str, ...], tuple[tuple[str, str, str], ...], tuple[str, ...]]:
-    structure = (structures or {}).get(block.block_id)
+    structure = _validate_chart_structure(_validate_structures_map(structures).get(block.block_id))
     nodes: tuple[str, ...] = ()
     edges: tuple[tuple[str, str, str], ...] = ()
     series: tuple[str, ...] = ()
     if structure is not None:
-        raw_nodes = _mapping_value(structure, "chart_nodes") or ()
-        nodes = tuple(str(item) for item in raw_nodes)
-        raw_edges = _mapping_value(structure, "chart_edges") or ()
-        edges = tuple(
-            (str(edge[0]), str(edge[1]), str(edge[2]))
-            for edge in raw_edges
-            if isinstance(edge, Sequence) and len(edge) == 3
+        raw_nodes = _as_strict_sequence(_mapping_value(structure, "chart_nodes"), "chart_nodes")
+        parsed_nodes: list[str] = []
+        for item in raw_nodes:
+            if not isinstance(item, str):
+                raise ValueError("chart_nodes entries must be str")
+            parsed_nodes.append(item)
+        nodes = tuple(parsed_nodes)
+
+        raw_edges = _as_strict_sequence(_mapping_value(structure, "chart_edges"), "chart_edges")
+        parsed_edges: list[tuple[str, str, str]] = []
+        for edge in raw_edges:
+            if (
+                isinstance(edge, (str, bytes, bytearray, Mapping))
+                or not isinstance(edge, Sequence)
+                or len(edge) != 3
+                or not all(isinstance(part, str) for part in edge)
+            ):
+                raise ValueError("chart_edges entries must be 3-tuples of str")
+            parsed_edges.append((edge[0], edge[1], edge[2]))
+        edges = tuple(parsed_edges)
+
+        raw_series = _as_strict_sequence(
+            _mapping_value(structure, "chart_series_labels"), "chart_series_labels"
         )
-        raw_series = _mapping_value(structure, "chart_series_labels") or ()
-        series = tuple(str(item) for item in raw_series)
+        parsed_series: list[str] = []
+        for item in raw_series:
+            if not isinstance(item, str):
+                raise ValueError("chart_series_labels entries must be str")
+            parsed_series.append(item)
+        series = tuple(parsed_series)
     if not (nodes or edges or series) and block.mermaid_code:
+        if (
+            not isinstance(block.mermaid_code, str)
+            or len(block.mermaid_code) > _MERMAID_MAX_INPUT_CHARS
+        ):
+            raise ValueError("mermaid_code must be a bounded string")
         nodes, edges = _parse_mermaid_chart(block.mermaid_code)
     return nodes, edges, series
+
+
+def _preflight_mermaid_credentials(
+    blocks: Sequence[DocumentBlock],
+    *,
+    target_block_ids: Sequence[str] | None,
+    chart_structures_by_block: Mapping[str, Mapping[str, Any]] | None,
+    job_id: str,
+    privacy_config: PrivacyConfig | None,
+) -> H7ProjectionBundle | None:
+    """Scan bounded raw mermaid_code before parsing so caps/directives never hide credentials."""
+    structures_map = _validate_structures_map(chart_structures_by_block)
+    target_set = set(target_block_ids) if target_block_ids is not None else None
+    detector = CompositeSemanticDetector()
+    context = (
+        _semantic_context_from_config(privacy_config)
+        if privacy_config is not None
+        else SemanticDetectionContext()
+    )
+    checker = Pseudonymizer(job_id=job_id, scope="job", reversible=False)
+    for block in blocks:
+        if block.block_type != BlockType.FIGURE:
+            continue
+        if target_set is not None and block.block_id not in target_set:
+            continue
+        override = _validate_chart_structure(structures_map.get(block.block_id))
+        if not block.mermaid_code:
+            continue
+        if override is not None and any(
+            _mapping_value(override, key)
+            for key in ("chart_nodes", "chart_edges", "chart_series_labels")
+        ):
+            continue
+        if (
+            not isinstance(block.mermaid_code, str)
+            or len(block.mermaid_code) > _MERMAID_MAX_INPUT_CHARS
+        ):
+            raise ValueError("mermaid_code must be a bounded string")
+        try:
+            found = detector.detect_text_findings(
+                block.mermaid_code,
+                source=SourceRef(job_id=job_id, source_id=block.block_id),
+                context=context,
+            )
+            checker.pseudonymize_text(block.mermaid_code, found, preserve_syntax=True)
+        except PrivacyPolicyError as exc:
+            return _h7_failure(exc.decision or PrivacyDecision.BLOCK, exc.reason_codes)
+    return None
 
 
 def _sanitize_projected_blocks(
@@ -1070,15 +1784,33 @@ def build_h7_task_projection(
     if failure is not None:
         return failure
     effective_budget = budget or TaskRequestBudget()
-    projected, digests, permitted, excluded, included_neighbors = _select_h7_blocks(
-        blocks,
-        task_kind=task_kind,
-        budget=effective_budget,
-        target_block_ids=target_block_ids,
-        context_neighbor_ids=context_neighbor_ids,
-        symbol_definitions_by_block=symbol_definitions_by_block,
-        chart_structures_by_block=chart_structures_by_block,
-    )
+    try:
+        if task_kind == TaskKind.CHART_REBUILD and (
+            privacy_config is not None or pseudonymizer is not None
+        ):
+            raw_mermaid_failure = _preflight_mermaid_credentials(
+                blocks,
+                target_block_ids=target_block_ids,
+                chart_structures_by_block=chart_structures_by_block,
+                job_id=job_id,
+                privacy_config=privacy_config,
+            )
+            if raw_mermaid_failure is not None:
+                return raw_mermaid_failure
+        projected, digests, permitted, excluded, included_neighbors = _select_h7_blocks(
+            blocks,
+            task_kind=task_kind,
+            budget=effective_budget,
+            target_block_ids=target_block_ids,
+            context_neighbor_ids=context_neighbor_ids,
+            symbol_definitions_by_block=symbol_definitions_by_block,
+            chart_structures_by_block=chart_structures_by_block,
+        )
+    except (ValueError, TypeError, AttributeError):
+        return _h7_failure(
+            PrivacyDecision.BLOCK,
+            (ReasonCode.PAYLOAD_MISMATCH,),
+        )
     if not projected:
         if task_kind == TaskKind.CHART_REBUILD and any(
             record.reason_code == ReasonCode.UNSUPPORTED_FORMAT for record in excluded

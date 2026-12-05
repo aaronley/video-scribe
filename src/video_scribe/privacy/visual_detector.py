@@ -602,6 +602,88 @@ def _is_non_watermark_edge_cluster(
     )
 
 
+def _is_diagram_box_cluster(
+    cluster: Sequence[tuple[float, NormBBox]],
+    gray_work: npt.NDArray[np.float32],
+    bg_gray_work: npt.NDArray[np.float32],
+    chroma_work: npt.NDArray[np.float32],
+    protected_ocr_boxes: Sequence[NormBBox] = (),
+) -> bool:
+    """Reject achromatic bordered flowchart/diagram nodes with distinct internal labels.
+
+    Unlike repeated grayscale boxed stamps/watermarks (whose native-resolution
+    interior dark ink matches at NCC >= 0.80 across copies), flowchart nodes
+    combine straight achromatic border lines with mutually dissimilar interior
+    text ink (NCC < 0.60). Clusters overlapping ``protected_ocr_boxes`` are
+    never suppressed.
+    """
+    if len(cluster) < 2:
+        return False
+    h, w = gray_work.shape[:2]
+    chromas: list[float] = []
+    row_lines: list[float] = []
+    col_lines: list[float] = []
+    dark_fracs: list[float] = []
+    interior_inners: list[npt.NDArray[np.float32]] = []
+
+    for _, bbox in cluster:
+        if any(_bbox_overlap_min_frac(bbox, pbox) >= 0.05 for pbox in protected_ocr_boxes):
+            return False
+        px1, py1, px2, py2 = _patch_bounds(bbox, w, h)
+        pw, ph = px2 - px1, py2 - py1
+        if pw < 16 or ph < 16:
+            return False
+        pg = gray_work[py1:py2, px1:px2]
+        bg = bg_gray_work[py1:py2, px1:px2]
+        chromas.append(float(np.mean(chroma_work[py1:py2, px1:px2])))
+        ink = np.clip(bg - pg, 0.0, 255.0)
+        dark_fracs.append(float(np.mean(ink >= 55.0)))
+
+        edges = cv2.Canny(np.clip(pg, 0, 255).astype(np.uint8), 40, 120) > 0
+        row_lines.append(float(np.max(np.mean(edges, axis=1))))
+        col_lines.append(float(np.max(np.mean(edges, axis=0))))
+
+        # Crop inward 8% to exclude shared box perimeter and keep native-resolution text ink
+        my = max(2, int(round(0.08 * ph)))
+        mx = max(2, int(round(0.08 * pw)))
+        inner = ink[my : ph - my, mx : pw - mx]
+        if inner.size < 16:
+            return False
+        interior_inners.append(inner)
+
+    if not (
+        float(np.median(chromas)) < 14.0
+        and float(np.median(row_lines)) >= 0.68
+        and float(np.median(col_lines)) >= 0.25
+        and float(np.median(dark_fracs)) >= 0.025
+    ):
+        return False
+
+    # Compare native-resolution interior ink across copies (nearest resize only for ±1px rounding)
+    ref_h, ref_w = interior_inners[0].shape
+    interior_ink_vecs: list[npt.NDArray[np.float32]] = []
+    for inner in interior_inners[:8]:
+        aligned = (
+            inner
+            if inner.shape == (ref_h, ref_w)
+            else cv2.resize(inner, (ref_w, ref_h), interpolation=cv2.INTER_NEAREST)
+        ).astype(np.float32)
+        centered = aligned - float(np.mean(aligned))
+        norm = float(np.linalg.norm(centered))
+        if norm < 1e-3:
+            return False
+        interior_ink_vecs.append(centered.ravel() / norm)
+
+    pair_corrs: list[float] = []
+    n_vecs = len(interior_ink_vecs)
+    for i in range(n_vecs):
+        for j in range(i + 1, n_vecs):
+            pair_corrs.append(float(np.dot(interior_ink_vecs[i], interior_ink_vecs[j])))
+    if not pair_corrs:
+        return False
+    return float(np.median(pair_corrs)) < 0.60
+
+
 def detect_repeated_visual_marks(
     image: Image.Image,
     *,
@@ -661,6 +743,10 @@ def detect_repeated_visual_marks(
 
     candidates.sort(key=lambda item: (-item[0], item[2], item[1]))
 
+    protected_ocr_boxes = [
+        ob.bbox_norm for ob in ocr_boxes if _is_protected_ocr_text(ob.text, source)
+    ]
+
     matched_detections: list[tuple[float, NormBBox]] = []
     covered_seeds: list[NormBBox] = []
     tested_seeds = 0
@@ -687,6 +773,13 @@ def detect_repeated_visual_marks(
             )
             and not _is_non_watermark_edge_cluster(
                 filtered_matches, subtle, chroma_work
+            )
+            and not _is_diagram_box_cluster(
+                filtered_matches,
+                gray_work,
+                bg_gray_work,
+                chroma_work,
+                protected_ocr_boxes,
             )
         ):
             for score, mbox in filtered_matches:
@@ -715,10 +808,6 @@ def detect_repeated_visual_marks(
     deduped = _nms_detections(matched_detections, iou_threshold=0.30)
     if len(deduped) < cfg.min_repeat_tiles:
         return []
-
-    protected_ocr_boxes = [
-        ob.bbox_norm for ob in ocr_boxes if _is_protected_ocr_text(ob.text, source)
-    ]
 
     findings: list[PrivacyFinding] = []
     for idx, (score, bbox) in enumerate(deduped):

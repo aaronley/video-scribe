@@ -198,9 +198,13 @@ def _make_finding(
     )
 
 
-def _compile_dictionary_pattern(term: str) -> re.Pattern[str]:
+def _compile_dictionary_pattern(
+    term: str, *, allow_underscore_boundary: bool = False
+) -> re.Pattern[str]:
     escaped = re.escape(term)
     if term.isascii():
+        if allow_underscore_boundary and len(term) >= 4:
+            return re.compile(rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])", re.IGNORECASE)
         return re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
     return re.compile(escaped)
 
@@ -371,8 +375,11 @@ def _detect_p1_findings(
             (dictionary.custom_terms, MarkCategory.TEXT_ENTITY, "privacy.semantic.dict.custom"),
         )
         for terms, category, detector_id in dict_groups:
+            allow_underscore = detector_id == "privacy.semantic.dict.project"
             for term in terms:
-                pat = _compile_dictionary_pattern(term)
+                pat = _compile_dictionary_pattern(
+                    term, allow_underscore_boundary=allow_underscore
+                )
                 for match in pat.finditer(text):
                     if _is_inside_latex_command(text, match.start()):
                         continue
