@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -511,12 +512,18 @@ def test_cli_privacy_profile_tightens_and_rejects_invalid() -> None:
 
 def test_cli_export_and_report_close_f13_privacy_options() -> None:
     runner = CliRunner()
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
     for command in ("export", "report"):
-        result = runner.invoke(cli_app, [command, "--help"], env={"COLUMNS": "200"})
+        result = runner.invoke(
+            cli_app,
+            [command, "--help"],
+            env={"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"},
+        )
         assert result.exit_code == 0
-        assert "--privacy-mode" in result.output
-        assert "--privacy-policy" in result.output
-        assert "--processing-profile" in result.output
+        plain = ansi_re.sub("", result.output)
+        assert "--privacy-mode" in plain
+        assert "--privacy-policy" in plain
+        assert "--processing-profile" in plain
 
 
 # ---------------------------------------------------------- web entrypoints

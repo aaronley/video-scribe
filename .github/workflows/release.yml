@@ -275,8 +275,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          PRERELEASE_ARGS=()
+          if [[ "$TAG" =~ (a|b|rc|dev)[0-9]*$ ]]; then
+            PRERELEASE_ARGS=(--prerelease)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --title "Video-Scribe $TAG" --generate-notes
+            gh release create "$TAG" dist/* --title "Video-Scribe $TAG" "${PRERELEASE_ARGS[@]}" --generate-notes
           fi
