@@ -269,9 +269,9 @@ class EncryptedMappingStore:
         *,
         mapping_version: int | None = None,
     ) -> int:
-        self._require_writable()
         if self.path.is_symlink():
             raise PrivacyKeystoreError("mapping envelope must not be a symlink")
+        self._require_writable()
         lock_path = self.path.parent / f".{self.path.name}.lock"
         with _mapping_save_lock(lock_path):
             version = self._next_version(mapping_version)
