@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "video-scribe"
-version = "0.6.0rc1"
+version = "0.6.0"
 description = "High-fidelity structured document extraction from arbitrary-duration screen-recording videos"
 readme = "README.md"
 license = "Apache-2.0"

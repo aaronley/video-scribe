@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：`v0.6.0-rc1`（Phase 15.5 — Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction：**Wave 1 + Wave 2 已实现，H0–H7 全部完成**；H-T10 Docker 与 H-T11 Windows 符号链接加固如实标记为 BLOCKED）。
+> 最近更新：`v0.6.0`（Phase 15.5 — Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction：**H0–H7 全轨闭环，`H-T10` Docker `--network=none` 与 `H-T11` Windows 原生符号链接均已在 GitHub Actions Run `47520158097` 5/5 全绿闭环**）。
 
 ---
 
@@ -41,7 +41,7 @@
 
 - **Phase 15 — Privacy Shield · Milestone P4（收官与发版闭环）**：[27-privacy-shield-p4-contract.md](architecture/27-privacy-shield-p4-contract.md) / [28-privacy-shield-p4-closure-report.md](architecture/28-privacy-shield-p4-closure-report.md) — 系统级只读组织锁定策略治理与防篡改/防降级闭环（`privacy/governance.py`，Windows `SHGetFolderPathW` 防 `PROGRAMDATA` 欺骗、父目录/符号链接/重解析点/单 FD `O_NOFOLLOW` 校验、可选 SHA-256 完整性钉扎、运行期网关与 Web Studio/CLI/MCP 四入口统一执行）、SQLite v6 生命周期迁移（`EXPIRE`/`CLEANUP`）与 Z0/Z1 留存清理和安全删除执行器（`privacy/retention.py`）、授权撤销/过期闭环与无密无路径 JSON/Markdown 审计摘要导出、显式本地/企业代理信任边界配置（`PrivacyProxyTrustConfig` + `httpx.Proxy(ssl_context=ctx)` 分池路由）、CLI 与 Web Studio Privacy Center 完整中/EN 双语体验（含 `--watermark-attenuation` 透出）、`packaging/video_scribe_studio.spec` 与 `Dockerfile` 离线打包验收、以及 PR-001..PR-020 / T01..T30 全量追溯终审。
 
-- **Phase 15.5 — Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction（Wave 1 + Wave 2 已实现 · H0–H7 完成）**：[29-phase15_5-h0-audit-contract-and-adrs.md](architecture/29-phase15_5-h0-audit-contract-and-adrs.md) / [30-phase15_5-privacy-shield-intelligence-assurance-clean-room.md](architecture/30-phase15_5-privacy-shield-intelligence-assurance-clean-room.md) — H0 审计契约与 ADR（H-ADR-07/08/12、F-11）、H1/H2 内容溯源与披露预算记账、H3/H4 脱敏媒体护栏、H5 四档 `ProcessingProfile`（`sanitized_media`/`structured_only`/`task_minimal`/`local_only`）与身份信任/供应商治理披露、AES-256-GCM + HKDF-SHA256 密钥检查与原子轮换映射重加密、崩溃残留临时文件清理、无路径披露预算审计摘要与安全删除免责声明、CLI `privacy key-status`/`rotate-key`、双语 Studio 配置选择器与首次外发横幅、MCP 治理载荷，以及 H6/H7 仅结构化证据的 clean-room 重建（保留源分类与溯源、不绕过审批/校验/组织策略）。可选扩展 `[privacy-qr]` / `[privacy-provenance]` / `[privacy-asr]` 不引入任何新增强制核心依赖。**如实标记：H-T10 Docker 与 H-T11 Windows 符号链接加固仍为 BLOCKED，未宣称完成。**
+- **Phase 15.5 — Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction（已完成 · `v0.6.0` GA）**：[29-phase15_5-h0-audit-contract-and-adrs.md](architecture/29-phase15_5-h0-audit-contract-and-adrs.md) / [30-phase15_5-h1-oss-poc-and-h4a-freeze.md](architecture/30-phase15_5-h1-oss-poc-and-h4a-freeze.md) / [31-phase15_5-wave2-h4b-h5-closure-report.md](architecture/31-phase15_5-wave2-h4b-h5-closure-report.md) — H0–H7 全轨交付：独立安全复审与 DNS 钉扎网关、QR/UI Chrome/独立 Z1 复检、纯离线本地 ASR 与跨页风险融合、离线 C2PA/隐写风险/两阶段画质恢复回滚门禁、无媒体 B/C 洁净室投影与 SQLite v7 累积披露预算、四档 `ProcessingProfile`（`sanitized_media`/`structured_only`/`task_minimal`/`local_only`）全 8 入口一致落地与密钥轮换/企业治理、以及 **`H-T10` Docker `--network=none --read-only`（含 SHA-256 校验 Pandoc `3.14` `--sandbox`）与 `H-T11` Windows 原生符号链接/NTFS Junction/`SHGetFolderPathW`/`msvcrt` 5/5 CI 全绿实证**（GitHub Actions Run `47520158097`）。可选扩展 `[privacy-qr]` / `[privacy-provenance]` / `[privacy-asr]` 保持 0 新增强制核心依赖。
 
 ---
 

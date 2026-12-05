@@ -6,19 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.6.0-rc1] - Phase 15.5 Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction
+## [0.6.0] - 2026-12-05
 
-Additive Privacy Shield release introducing explicit processing profiles, identity and vendor governance disclosure, key lifecycle management, crash-residual cleanup, local assurance summaries, and H7 clean-room reconstruction while preserving strict defaults and zero new mandatory core dependencies.
+General Availability release of **Phase 15.5 — Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction** (`H0–H7`), closing `H-T10` (real Docker `--network=none --read-only` isolation) and `H-T11` (real Windows native symlinks, NTFS junctions, `SHGetFolderPathW`, and `msvcrt` cross-process locking) across the full 5-job GitHub Actions CI matrix while preserving strict defaults and zero new mandatory core dependencies.
 
 ### Added
 
 - **Phase 15.5 — Privacy Shield H0–H7**:
-  - **H0 audit contract & ADRs**: Consolidated privacy boundaries (H-ADR-07/08/12, F-11) covering processing profiles, identity trust, vendor governance, residual cleanup, and honest assurance language.
-  - **H1/H2 provenance & disclosure accounting**: Extended SQLite disclosure state and metadata-only summaries without storing plaintext or local paths.
-  - **H3/H4 sanitized-media guardrails**: Tightened media exception paths, byte validation, and deterministic projection behavior.
-  - **H5 governance, keys & assurance**: Added `ProcessingProfile` A/B/C/D (`sanitized_media` / `structured_only` / `task_minimal` / `local_only`) across CLI, Studio, MCP, and config; `LocalKeyProvider.key_id`, `derive_mapping_key_with`, `rotate_key`, and secret-free `inspect_key_security`; `EncryptedMappingStore.reencrypt_mapping_store` with monotonic version bump and wrong-key rollback protection; `resolve_identity_trust_tier` plus the local-self-attestation note; vendor-governance metadata tightening and UNKNOWN/is_verified exposure; `cleanup_crash_residual_temp_files`; disclosure-budget audit summaries and `STORAGE_ERASURE_DISCLAIMER`; `privacy key-status` / `privacy rotate-key`; bilingual Studio profile selector, egress banner, vendor warning, and H6/H7 boundary notice; MCP profile descriptions and governance payloads; optional `[privacy-qr]` / `[privacy-provenance]` / `[privacy-asr]` extras.
-  - **H6/H7 clean-room reconstruction**: Added structured-evidence-only reconstruction that preserves source classification and provenance without bypassing approval, validation, or organization policy; documented that reconstructed output is not certified anonymous and H7 never weakens privacy gates.
-  - **Honest PR-020 boundaries**: Documented no absolute anonymization, no universal implicit/steganographic/forensic watermark removal, local self-attestation ≠ enterprise IdP, and SSD/NVMe/CoW physical-erasure limitations. H-T10 Docker and H-T11 Windows symlink hardening remain honestly blocked.
+  - **H0 audit contract & ADRs**: Consolidated privacy boundaries (H-ADR-01..16, F-01..F-13) covering DNS-pinned egress, processing profiles, identity trust, vendor governance, residual cleanup, and honest assurance language.
+  - **H1/H2 layered detection & Z1 recheck**: Added shared `DetectorProtocol`/`DetectorRegistry`, expanded AST egress/AGPL static guards (`F-08`), QR/barcode & UI chrome detectors, spaced-obfuscation semantic detection, and independent Z1 pixel/OCR recheck.
+  - **H3 offline local ASR & cross-page risk**: Added air-gapped local ASR (`FasterWhisperLocalAsrBackend`, SHA-256 weight pin, `HF_HUB_OFFLINE=1`), cross-page risk fusion, and hardened PDF/DOCX/PPTX/text input adapters.
+  - **H4 offline benchmark & FR-03 disjoint evaluation**: Added deterministic `benchmark_h4` harness with 7-dimension split isolation and per-subsystem non-self-evaluation (`A/B/C/D` wire-byte/token/cost comparison).
+  - **H5 governance, keys & assurance**: Added `ProcessingProfile` A/B/C/D (`sanitized_media` / `structured_only` / `task_minimal` / `local_only`) across all 8 entry points (CLI, Studio, MCP, pipeline, revision, arbiter); `LocalKeyProvider.key_id`, `derive_mapping_key_with`, `rotate_key`, and secret-free `inspect_key_security`; `EncryptedMappingStore.reencrypt_mapping_store` with monotonic version bump and wrong-key rollback protection; `resolve_identity_trust_tier` plus the local-self-attestation note; vendor-governance metadata tightening and UNKNOWN/is_verified exposure; `cleanup_crash_residual_temp_files`; SQLite v7 disclosure-budget audit summaries and `STORAGE_ERASURE_DISCLAIMER`; `privacy key-status` / `privacy rotate-key`; bilingual Studio profile selector, egress banner, vendor warning, and H6/H7 boundary notice; MCP profile descriptions and governance payloads; optional `[privacy-qr]` / `[privacy-provenance]` / `[privacy-asr]` extras.
+  - **H6/H7 implicit signal governance & clean-room reconstruction**: Added offline C2PA/JUMBF verification, read-only stego risk evidence, 2-stage restoration gate with empirical fidelity rollback, and structured-evidence-only B/C clean-room reconstruction with SQLite v7 cumulative disclosure budgets and fail-closed cloud proposal merging.
+  - **H-T10 & H-T11 Real Platform Security Gates**:
+    - Added stdlib-only `scripts/verify_docker_offline_h_t10.py` + `tests/unit/test_docker_offline_h_t10.py` and the `docker-offline-h-t10` GitHub Actions CI job executing `docker run --rm --network=none --read-only` against the production image (5/5 checks PASS: non-root/RO rootfs/zero-AGPL, TCP/DNS isolation, privacy OFFLINE/LOCAL_ONLY/org-lock/H4-A smoke, 8/8 synthetic benchmark, and full offline export/report via Pandoc `--sandbox` + Chromium PDF).
+    - Added 19-test `tests/adversarial/test_privacy_windows_symlinks.py`, expanded `tests/adversarial/test_privacy_windows_junctions.py` to 14 tests, wired `VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1` fail-loud non-skip guards across all symlink tests, and added the dedicated Windows-only `H-T11` CI gate (`164 passed, 0 symlink skips` on `windows-latest` Python 3.11 & 3.12).
+  - **Honest PR-020 boundaries**: Documented no absolute anonymization, no universal implicit/steganographic/forensic watermark removal, local self-attestation ≠ enterprise IdP, SSD/NVMe/CoW physical-erasure limitations, and synthetic scope of in-repo H4-B holdouts (`n < 30`).
+
+### Fixed
+
+- **Windows CA Bundle Symlink/Junction Bypass & TOCTOU (`privacy/gateway.py`)**: Enforced `".."` traversal rejection, `os.path.abspath` anchoring, `F-11` ancestor `is_link_or_reparse` traversal (closing the Windows `O_NOFOLLOW == 0` CA bundle bypass), single-FD bounded read into `ssl.create_default_context(cadata=...)`, and safe handling of non-ASCII/empty PEM files.
+- **Privacy Mode `python-docx` Fallback External Resource Stripping (`export/docx.py`)**: Extended `_build_python_docx(..., privacy_mode=True)` to strip external resource URLs across titles, headings, TOC entries, paragraphs, lists, tables, callouts, footnotes, and figure captions, and preserved blocked-resource warnings on the Markdown-reuse path.
+- **Windows NTFS Junction Redirection in CLI Audit Export (`cli_privacy.py`)**: Hardened `_audit_export_target` with `os.path.abspath` and `is_link_or_reparse` across target and ancestors instead of `Path.is_symlink()` alone.
+- **Docker Pandoc `--sandbox` Support (`Dockerfile`)**: Upgraded base image to `python:3.12-slim-trixie` and installed the official SHA-256-verified Pandoc `3.14` static binary (`+embed_data_files`, `amd64`/`arm64`) so `pandoc --sandbox -t docx` executes natively inside `--network=none --read-only` containers without external data-directory I/O.
 
 ## [0.5.0] - 2026-12-04
 

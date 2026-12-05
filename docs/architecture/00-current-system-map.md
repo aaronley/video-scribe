@@ -1,6 +1,6 @@
 # 00 · Current System Map（Video-Scribe 当前架构全景与新会话首读导航）
 
-> **当前基线**：`v0.6.0-rc1`（Phase 14/14.5 + Phase 15 P0–P4 完成；**Phase 15.5 — Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction · H0–H7 全轨本地闭环，待维护者发布闸门确认**）  
+> **当前基线**：`v0.6.0`（Phase 14/14.5 + Phase 15 P0–P4 完成；**Phase 15.5 — Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction · H0–H7 全轨闭环，含 `H-T10` Docker `--network=none` 与 `H-T11` Windows 原生符号链接 5/5 CI 全绿实证**）  
 > **受众**：新接入的开发者与全新 AI Agent 会话（开始任何任务前，先读本页 + `AGENTS.md`，再按需精读对应历史 Phase 契约）  
 > **审计与重构基线**：[docs/governance/03-maintainability-audit-v0.4.0.md](../governance/03-maintainability-audit-v0.4.0.md)
 
@@ -78,7 +78,7 @@
 | 16 | [16-phase14-m2-modularization-and-typing.md](16-phase14-m2-modularization-and-typing.md) | Phase 14 · M2：模块化拆分 `web/server.py` 与 `pipeline.py`、共享 `web/http_security.py` 与核心包 `mypy` CI | 已实现（Phase 14 M2） |
 | 17 | [17-phase14-m3-sqlite-migration-and-dual-lane.md](17-phase14-m3-sqlite-migration-and-dual-lane.md) | Phase 14 · M3：SQLite `PRAGMA user_version` 迁移与 `session()` 复用、VLM 缓存指纹、Web Studio 轻/重双车道队列与同 `job_id` 互斥 | 已实现（Phase 14 M3） |
 | 18 | [18-phase14-5-ci-hardening-and-cleanup.md](18-phase14-5-ci-hardening-and-cleanup.md) | Phase 14.5：Windows CI 双并发根因根治（路径级 WAL 锁 + 8.3 短路径两遍校验）、`batch.py` 指纹与拆分、离线报告 P2-3 大文档保护、Web Studio 双车道/取消/容器感知与 `v0.4.1` 收口 | 已实现（`v0.4.1`） |
-| 19 | [19-privacy-shield-p0-contract.md](19-privacy-shield-p0-contract.md) / [video-scribe-privacy-shield-spec.md](video-scribe-privacy-shield-spec.md) | **Phase 15 — Privacy Shield（P0 审计与冻结架构总纲）**：18 处外发/泄露边界穷举、ADR-01..12、Pydantic v2 隐私契约、SQLite v3 DDL、缓存 v2 失效、强 AST 外发守卫与 P0–P4 施工白名单 | **P0 已冻结签收** |
+| 19 | [19-privacy-shield-p0-contract.md](19-privacy-shield-p0-contract.md) / [video-scribe-privacy-shield-spec.md](../requirements/privacy-shield/video-scribe-privacy-shield-spec.md) | **Phase 15 — Privacy Shield（P0 审计与冻结架构总纲）**：18 处外发/泄露边界穷举、ADR-01..12、Pydantic v2 隐私契约、SQLite v3 DDL、缓存 v2 失效、强 AST 外发守卫与 P0–P4 施工白名单 | **P0 已冻结签收** |
 | 20 | [20-privacy-shield-p1-closure-report.md](20-privacy-shield-p1-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P1 最终关闭报告**：P1 全部 9 项门禁核验、EG-01..18 非 httpx/子进程/动态证据矩阵、2 项 skipped 审计、ADR-03 防降级边界、PR-001..20 需求追溯矩阵、3+1 任务台账与 Hydrogen 最终冷上下文 `APPROVE` 记录 | **P1 已正式关闭（`CLOSED / ACCEPTED`）** |
 | 21 | [21-privacy-shield-p2-contract.md](21-privacy-shield-p2-contract.md) | **Phase 15 — Privacy Shield · Milestone P2 架构契约（Frozen Rev 2.1）**：多引擎 7 语种/OCR 深度语义检测与组织定制规则、高级图像视觉匿名化与 PR-009 全链路、SQLite v4 与防 Stale-Z1 TOCTOU、交互式 Privacy Center 预览画框与零 `httpx` 隐私基准契约 | **P2 契约已冻结签收** |
 | 22 | [22-privacy-shield-p2-closure-report.md](22-privacy-shield-p2-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P2 最终关闭报告**：P2 四大支柱与 PR-009 验收、1,184 tests / 4 矩阵 `mypy`（58 文件）/ 8 场景基准实测、3+1 任务台账与 Hydrogen R1–R3 冷上下文终审（0 P0 / 0 P1）记录 | **P2 已正式关闭（`CLOSED / ACCEPTED`）** |
@@ -90,7 +90,7 @@
 | 28 | [28-privacy-shield-p4-closure-report.md](28-privacy-shield-p4-closure-report.md) | **Phase 15 — Privacy Shield · Milestone P4 最终关闭报告**：P4 全量门禁、4 矩阵 `mypy`（74 文件）、全量 `pytest`（1,563 passed）、45 项 AST 守卫、8 场景基准、Windows PyInstaller 6.22.3 便携包冒烟、PR-001..20 & T01..30 终审追溯矩阵、3+1 任务台账与 Hydrogen 冷上下文 `APPROVE` 签收记录 | **已发布（`v0.5.0`）** |
 | 29 | [29-phase15_5-h0-audit-contract-and-adrs.md](29-phase15_5-h0-audit-contract-and-adrs.md) | **Phase 15.5 H0 审计、主契约与 `H-ADR-01..16`（Frozen Rev 1.4）**：`F-01..F-13` 安全审计与 H0 闭环、`FR-01..FR-07` 强制约束、114 行需求测试基线与 3+1 单一写责任人矩阵 | **已冻结签收** |
 | 30 | [30-phase15_5-h1-oss-poc-and-h4a-freeze.md](30-phase15_5-h1-oss-poc-and-h4a-freeze.md) | **Phase 15.5 H1 收敛、离线开源 PoC 与 H4-A 基准冻结**：共享检测器协议、`F-08` AST 守卫、Windows NTFS Junction 11/11 实测、12 候选 6 轴评分与 3 个可选 extra、纯离线 `benchmark_h4` 基准框架 | **H1/H4-A 已签收** |
-| 31 | [31-phase15_5-wave2-h4b-h5-closure-report.md](31-phase15_5-wave2-h4b-h5-closure-report.md) | **Phase 15.5 Wave 1 + Wave 2（H2/H3/H6/H7-B/H7-C/H4-B/H5）最终关闭与发布总闸报告**：FR-03 严格不相交双评估人评测、A/B/C/D 四模式对比、H5 密钥轮换与企业治理、114 行总追踪矩阵（`PR-001..20`、`T01..30`、`PH15-001..18`、`H-T01..46`）与诚实 `BLOCKED` 债务台账（`H-T10`/`H-T11`） | **本地闭环（待维护者发布闸门审批）** |
+| 31 | [31-phase15_5-wave2-h4b-h5-closure-report.md](31-phase15_5-wave2-h4b-h5-closure-report.md) | **Phase 15.5 Wave 1 + Wave 2 + GA Hardening（H0–H7 + `H-T10`/`H-T11`）最终关闭与 `v0.6.0` GA 发布总闸报告**：FR-03 严格不相交双评估人评测、A/B/C/D 四模式对比、H5 密钥轮换与企业治理、5/5 GitHub Actions CI（含 `H-T10` `--network=none --read-only` Docker 与 `H-T11` Windows 原生符号链接零跳过实证）与 114 行总追踪矩阵（`PR-001..20`、`T01..30`、`PH15-001..18`、`H-T01..46`） | **已闭环（`v0.6.0` GA 就绪）** |
 
 ---
 
