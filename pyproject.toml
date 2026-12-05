@@ -63,6 +63,15 @@ ocr = [
 privacy = [
     "cryptography>=42.0",
 ]
+privacy-qr = [
+    "zxing-cpp>=2.2.0,<3.0",
+]
+privacy-provenance = [
+    "c2pa-python>=0.39.0,<1.0",
+]
+privacy-asr = [
+    "faster-whisper>=1.1.0,<2.0",
+]
 docs = [
     "pypdf>=5.0",
     "pdfplumber>=0.11",
@@ -161,6 +170,12 @@ module = [
     "pypdf.*",
     "rapidocr_onnxruntime",
     "rapidocr_onnxruntime.*",
+    "c2pa",
+    "c2pa.*",
+    "faster_whisper",
+    "faster_whisper.*",
+    "zxingcpp",
+    "zxingcpp.*",
     "webview",
     "webview.*",
 ]

@@ -13,12 +13,13 @@ import json
 import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from typing import Any
 
 from PIL import Image
+from pydantic import ValidationError
 
 from video_scribe.config import PrivacyConfig
 from video_scribe.privacy._shared import parse_utc_timestamp as _parse_utc
@@ -36,18 +37,43 @@ from video_scribe.privacy.semantic_engines import (
     iter_multilingual_mark_matches,
     normalize_text_for_detection,
 )
-from video_scribe.schemas.document_ir import NormBBox
+from video_scribe.schemas.document_ir import BlockType, NormBBox
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
+    EvidenceCoverageStatus,
+    OpenAIStructuredWireEnvelopeAllowlist,
+    PayloadProfile,
     PrivacyDecision,
     PrivacyMode,
+    ProcessingProfile,
     ReasonCode,
     RequestPurpose,
     SourceClassification,
+    StructuredTaskContent,
+    ValidationEvidence,
     ValidationResult,
 )
 
 VALIDATOR_VERSION = "privacy-validator/1"
+
+_PROCESSING_RANK: dict[ProcessingProfile, int] = {
+    ProcessingProfile.SANITIZED_MEDIA: 1,
+    ProcessingProfile.STRUCTURED_ONLY: 2,
+    ProcessingProfile.TASK_MINIMAL: 3,
+    ProcessingProfile.LOCAL_ONLY: 4,
+}
+_PAYLOAD_RANK: dict[PayloadProfile, int] = {
+    PayloadProfile.SANITIZED_MEDIA: 1,
+    PayloadProfile.STRUCTURED_ONLY: 2,
+    PayloadProfile.TASK_MINIMAL: 3,
+    PayloadProfile.LOCAL_ONLY_NO_EGRESS: 4,
+}
+_PAYLOAD_FOR_PROCESSING: dict[ProcessingProfile, PayloadProfile] = {
+    ProcessingProfile.SANITIZED_MEDIA: PayloadProfile.SANITIZED_MEDIA,
+    ProcessingProfile.STRUCTURED_ONLY: PayloadProfile.STRUCTURED_ONLY,
+    ProcessingProfile.TASK_MINIMAL: PayloadProfile.TASK_MINIMAL,
+    ProcessingProfile.LOCAL_ONLY: PayloadProfile.LOCAL_ONLY_NO_EGRESS,
+}
 
 _DEFAULT_CANARIES = (
     "CANARY_EMAIL_9941@corp.invalid",
@@ -137,6 +163,13 @@ class PrivacyValidator:
         known_canaries: Sequence[str] = (),
         unreadable_regions: Sequence[NormBBox] = (),
         detector_unavailable: bool = False,
+        processing_profile: ProcessingProfile | None = None,
+        payload_profile: PayloadProfile | None = None,
+        validator_profile: str = VALIDATOR_VERSION,
+        model_digests: tuple[str, ...] = (),
+        coverage_status: EvidenceCoverageStatus = EvidenceCoverageStatus.COMPLETE,
+        expires_at_utc: str | None = None,
+        permitted_field_refs: Sequence[str] | None = None,
     ) -> ValidationResult:
         reasons: list[ReasonCode] = []
         decision = PrivacyDecision.ALLOW
@@ -147,6 +180,11 @@ class PrivacyValidator:
             for code in codes:
                 if code not in reasons:
                     reasons.append(code)
+
+        effective_processing = self._tightened_processing(processing_profile, require)
+        effective_payload = self._tightened_payload(
+            payload_profile, require, processing=effective_processing
+        )
 
         if self.policy_engine.is_offline:
             require(PrivacyDecision.BLOCK, ReasonCode.OFFLINE_MODE)
@@ -169,6 +207,11 @@ class PrivacyValidator:
                 require(PrivacyDecision.REVIEW, ReasonCode.PAYLOAD_MISMATCH)
             self._scan_raw_body(payload, known_canaries, require)
 
+        if effective_payload in {PayloadProfile.STRUCTURED_ONLY, PayloadProfile.TASK_MINIMAL}:
+            self._check_structured_wire(payload, known_canaries, require)
+            if permitted_field_refs is not None:
+                self._check_permitted_fields(payload, permitted_field_refs, require)
+
         self._check_destination(payload, require)
         self._check_authorization(
             payload,
@@ -186,6 +229,30 @@ class PrivacyValidator:
             require(fallback, ReasonCode.DETECTOR_UNAVAILABLE)
         if unreadable_regions:
             require(PrivacyDecision.REVIEW, ReasonCode.CONTENT_LOSS)
+        if coverage_status != EvidenceCoverageStatus.COMPLETE:
+            require(PrivacyDecision.LOCAL_ONLY, ReasonCode.UNVALIDATED_CONTEXT)
+
+        checked_at = self._clock()
+        expiry = expires_at_utc or (checked_at + timedelta(hours=24)).isoformat(
+            timespec="seconds"
+        )
+        evidence: ValidationEvidence | None
+        try:
+            evidence = ValidationEvidence(
+                request_sha256=payload.request_sha256,
+                artifact_digests=tuple(ref.sha256 for ref in payload.artifact_refs),
+                validation_profile=validator_profile,
+                validator_versions=(self.validator_version,),
+                model_digests=model_digests,
+                decision=decision,
+                coverage_status=coverage_status,
+                expires_at_utc=expiry,
+                processing_profile=effective_processing,
+                payload_profile=effective_payload,
+            )
+        except ValueError:
+            require(PrivacyDecision.BLOCK, ReasonCode.PAYLOAD_MISMATCH)
+            evidence = None
 
         return ValidationResult(
             validation_id=uuid.uuid4().hex,
@@ -194,8 +261,115 @@ class PrivacyValidator:
             request_sha256=payload.request_sha256,
             reason_codes=tuple(reasons),
             validator_version=self.validator_version,
-            checked_at_utc=self._clock().isoformat(timespec="seconds"),
+            checked_at_utc=checked_at.isoformat(timespec="seconds"),
+            evidence=evidence,
         )
+
+    def _tightened_processing(
+        self,
+        requested: ProcessingProfile | None,
+        require: Callable[..., None],
+    ) -> ProcessingProfile:
+        base = self.config.effective_processing_profile
+        if requested is None:
+            return base
+        if _PROCESSING_RANK[requested] < _PROCESSING_RANK[base]:
+            require(PrivacyDecision.BLOCK, ReasonCode.PROFILE_DOWNGRADE_FORBIDDEN)
+            return base
+        return requested
+
+    def _tightened_payload(
+        self,
+        requested: PayloadProfile | None,
+        require: Callable[..., None],
+        *,
+        processing: ProcessingProfile,
+    ) -> PayloadProfile:
+        base = self.config.effective_payload_profile
+        derived = _PAYLOAD_FOR_PROCESSING[processing]
+        minimum = (
+            derived
+            if _PAYLOAD_RANK[derived] >= _PAYLOAD_RANK[base]
+            else base
+        )
+        if requested is None:
+            return minimum
+        if _PAYLOAD_RANK[requested] < _PAYLOAD_RANK[minimum]:
+            require(PrivacyDecision.BLOCK, ReasonCode.PROFILE_DOWNGRADE_FORBIDDEN)
+            return minimum
+        return requested
+
+    def _check_permitted_fields(
+        self,
+        payload: ImmutableOutboundPayload,
+        permitted_field_refs: Sequence[str],
+        require: Callable[..., None],
+    ) -> None:
+        try:
+            envelope = OpenAIStructuredWireEnvelopeAllowlist.model_validate_json(
+                payload.body_bytes
+            )
+            user_messages = [
+                message for message in envelope.messages if message.role == "user"
+            ]
+            if len(user_messages) != 1:
+                raise ValueError("exactly one user message is required")
+            contents = tuple(
+                StructuredTaskContent.model_validate_json(message.content)
+                for message in user_messages
+            )
+        except (ValidationError, ValueError):
+            require(PrivacyDecision.BLOCK, ReasonCode.PAYLOAD_MISMATCH)
+            return
+        permitted = {str(item) for item in permitted_field_refs}
+        permitted_ids = {item.split(":", 1)[0] for item in permitted}
+        for content in contents:
+            for block in content.blocks:
+                if block.block_id not in permitted_ids:
+                    require(PrivacyDecision.BLOCK, ReasonCode.PAYLOAD_MISMATCH)
+                    continue
+                fields: set[str] = set()
+                if block.text:
+                    fields.add("text")
+                if block.heading_level is not None or block.heading_numbering:
+                    fields.add("heading")
+                if block.code_language:
+                    fields.add("code")
+                if block.table_headers or block.table_rows:
+                    fields.add("table")
+                if block.equation_display or block.block_type == BlockType.EQUATION:
+                    fields.add("equation")
+                if (
+                    block.block_type == BlockType.FIGURE
+                    or block.chart_nodes
+                    or block.chart_series_labels
+                ):
+                    fields.add("chart")
+                for field in fields:
+                    if f"{block.block_id}:{field}" not in permitted:
+                        require(PrivacyDecision.BLOCK, ReasonCode.PAYLOAD_MISMATCH)
+
+    def _check_structured_wire(
+        self,
+        payload: ImmutableOutboundPayload,
+        known_canaries: Sequence[str],
+        require: Callable[..., None],
+    ) -> None:
+        """FR-04 positive allowlist: B/C wire bodies are JSON-only, zero media."""
+        for ref in payload.artifact_refs:
+            media_type = ref.content_type.split(";", 1)[0].strip().lower()
+            if media_type.startswith(("image/", "audio/", "video/")):
+                require(PrivacyDecision.BLOCK, ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
+        content_type = payload.content_type.split(";", 1)[0].strip().lower()
+        if content_type not in {"application/json", "text/json"}:
+            require(PrivacyDecision.BLOCK, ReasonCode.UNSUPPORTED_FORMAT)
+            return
+        try:
+            OpenAIStructuredWireEnvelopeAllowlist.model_validate_json(payload.body_bytes)
+        except ValidationError:
+            require(PrivacyDecision.BLOCK, ReasonCode.PAYLOAD_MISMATCH)
+            return
+        self._scan_raw_body(payload, known_canaries, require)
 
     # ------------------------------------------------------------------ body checks
     def _check_json_body(

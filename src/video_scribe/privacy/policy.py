@@ -26,6 +26,7 @@ from video_scribe.schemas.privacy import (
     PrivacyDecision,
     PrivacyFinding,
     PrivacyMode,
+    ProcessingProfile,
     ReasonCode,
     RequestPurpose,
     SourceClassification,
@@ -118,6 +119,10 @@ class PrivacyPolicyEngine:
 
         if self.is_offline:
             require(PrivacyDecision.BLOCK, ReasonCode.OFFLINE_MODE)
+            return PolicyEvaluation(decision, tuple(reasons), self.policy_fingerprint)
+
+        if self.config.effective_processing_profile == ProcessingProfile.LOCAL_ONLY:
+            require(PrivacyDecision.LOCAL_ONLY, ReasonCode.MEDIA_FORBIDDEN_IN_PROFILE)
             return PolicyEvaluation(decision, tuple(reasons), self.policy_fingerprint)
 
         if source_classification in _RESTRICTED_SOURCES:

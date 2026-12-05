@@ -340,12 +340,24 @@ def test_h7_task_dto_and_positive_wire_envelope_allowlist_fr04() -> None:
     )
     assert res.schema_version == "h7.result.v1"
 
-    # P1-1: OpenAIStructuredWireEnvelopeAllowlist requires user message + StructuredTaskContent
-    with pytest.raises(ValidationError, match="at least one user message"):
+    # P1-1: OpenAIStructuredWireEnvelopeAllowlist requires exactly one user message
+    with pytest.raises(ValidationError, match="exactly one user message"):
         OpenAIStructuredWireEnvelopeAllowlist(
             model="gpt-4o",
             messages=(OpenAIStructuredMessageAllowlist(role="system", content="system only"),),
         )
+    with pytest.raises(ValidationError, match="exactly one user message"):
+        OpenAIStructuredWireEnvelopeAllowlist(
+            model="gpt-4o",
+            messages=(
+                OpenAIStructuredMessageAllowlist(role="user", content=dto.model_dump_json()),
+                OpenAIStructuredMessageAllowlist(role="user", content=dto.model_dump_json()),
+            ),
+        )
+    with pytest.raises(ValidationError, match="local filesystem paths"):
+        OpenAIStructuredMessageAllowlist(role="system", content="Read C:/secret/doc.pdf")
+    with pytest.raises(ValidationError, match="local filesystem paths"):
+        OpenAIStructuredMessageAllowlist(role="system", content=r"Read \\fileserver\share\a.txt")
     with pytest.raises(ValidationError):
         OpenAIStructuredWireEnvelopeAllowlist(
             model="gpt-4o",

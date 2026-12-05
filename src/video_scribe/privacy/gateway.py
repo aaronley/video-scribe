@@ -24,6 +24,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 import httpx
+from pydantic import ValidationError
 
 from video_scribe.cancellation import CancelToken, raise_if_cancelled
 from video_scribe.config import PrivacyConfig
@@ -35,19 +36,26 @@ from video_scribe.privacy.models import (
     PrivacyGatewayError,
     PrivacyPolicyError,
     PrivacyValidationError,
+    TaskRequestBudget,
     compute_outbound_request_sha256,
 )
 from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.privacy.validator import require_allow
+from video_scribe.schemas.document_ir import BlockType
 from video_scribe.schemas.privacy import (
     ApprovalDispatchState,
     ApprovedRequest,
     AuthorizationRecord,
     DestinationTrustClass,
+    EvidenceCoverageStatus,
+    OpenAIStructuredWireEnvelopeAllowlist,
+    PayloadProfile,
     PrivacyDecision,
+    ProcessingProfile,
     ReasonCode,
     RequestPurpose,
     SourceClassification,
+    StructuredTaskContent,
     ValidationResult,
 )
 from video_scribe.state.store import JobStore
@@ -644,6 +652,7 @@ class PrivacyGateway:
     ) -> ApprovedRequest:
         """Validate, sign, and atomically persist a one-shot outbound approval."""
         self._verify_org_policy()
+        self._reject_local_only_egress()
         if authorization is None:
             raise PrivacyPolicyError(
                 "authorization is required before dispatch",
@@ -651,6 +660,7 @@ class PrivacyGateway:
                 decision=PrivacyDecision.LOCAL_ONLY,
             )
         require_allow(validation)
+        self._verify_validation_evidence(validation, payload.request_sha256)
         if validation.request_sha256 != payload.request_sha256:
             raise PrivacyValidationError(
                 "validation is bound to a different payload digest",
@@ -743,6 +753,150 @@ class PrivacyGateway:
             )
         return approval
 
+    # ------------------------------------------------------------- evidence gates
+    def _reject_local_only_egress(self) -> None:
+        """Fail closed for every egress path when the profile is LOCAL_ONLY."""
+        if self.config.effective_processing_profile == ProcessingProfile.LOCAL_ONLY:
+            raise PrivacyPolicyError(
+                "local-only processing profile forbids all outbound requests",
+                reason_codes=(ReasonCode.MEDIA_FORBIDDEN_IN_PROFILE,),
+                decision=PrivacyDecision.LOCAL_ONLY,
+            )
+
+    def _structured_profile(self) -> bool:
+        return self.config.effective_payload_profile in {
+            PayloadProfile.STRUCTURED_ONLY,
+            PayloadProfile.TASK_MINIMAL,
+        }
+
+    def _verify_validation_evidence(
+        self,
+        validation: ValidationResult | None,
+        request_sha256: str,
+    ) -> None:
+        """Require complete, live, payload-bound evidence (P0-1)."""
+        structured = self._structured_profile()
+        evidence_required = structured or self.config.require_independent_validation
+        if validation is None:
+            raise _gateway_error(
+                "validation is required before dispatch",
+                ReasonCode.UNVALIDATED_CONTEXT,
+            )
+        if validation.decision != PrivacyDecision.ALLOW:
+            raise _gateway_error(
+                "validation did not authorize egress",
+                ReasonCode.UNVALIDATED_CONTEXT,
+            )
+        if evidence_required and validation.evidence is None:
+            raise _gateway_error(
+                "this profile requires validation evidence",
+                ReasonCode.UNVALIDATED_CONTEXT,
+            )
+        evidence = validation.evidence
+        if evidence is None:
+            return
+        expected_payload = self.config.effective_payload_profile
+        if evidence.payload_profile != expected_payload:
+            raise _gateway_error(
+                "validation evidence was issued for a different payload profile",
+                ReasonCode.PAYLOAD_MISMATCH,
+            )
+        expires = _parse_utc(evidence.expires_at_utc)
+        if expires is None or expires <= self._clock():
+            raise _gateway_error(
+                "validation evidence has expired",
+                ReasonCode.APPROVAL_EXPIRED,
+            )
+        if evidence.coverage_status != EvidenceCoverageStatus.COMPLETE:
+            raise _gateway_error(
+                "validation evidence coverage is incomplete",
+                ReasonCode.UNVALIDATED_CONTEXT,
+            )
+        if evidence.decision != PrivacyDecision.ALLOW:
+            raise _gateway_error(
+                "validation evidence did not authorize egress",
+                ReasonCode.UNVALIDATED_CONTEXT,
+            )
+        if evidence.request_sha256 != request_sha256:
+            raise _gateway_error(
+                "validation evidence is bound to a different request",
+                ReasonCode.PAYLOAD_MISMATCH,
+            )
+
+    @staticmethod
+    def _structured_content(wire_bytes: bytes) -> StructuredTaskContent:
+        try:
+            envelope = OpenAIStructuredWireEnvelopeAllowlist.model_validate_json(wire_bytes)
+        except ValidationError:
+            raise _gateway_error(
+                "structured wire body violates the positive allowlist",
+                ReasonCode.PAYLOAD_MISMATCH,
+            ) from None
+        user_messages = [
+            message for message in envelope.messages if message.role == "user"
+        ]
+        if len(user_messages) != 1:
+            raise _gateway_error(
+                "structured wire body must carry exactly one user message",
+                ReasonCode.PAYLOAD_MISMATCH,
+            )
+        try:
+            return StructuredTaskContent.model_validate_json(user_messages[0].content)
+        except ValidationError:
+            raise _gateway_error(
+                "structured wire body violates the positive allowlist",
+                ReasonCode.PAYLOAD_MISMATCH,
+            ) from None
+
+    @staticmethod
+    def _enforce_permitted_fields(
+        content: StructuredTaskContent,
+        permitted_field_refs: Sequence[str],
+    ) -> None:
+        permitted = {str(item) for item in permitted_field_refs}
+        permitted_ids = {item.split(":", 1)[0] for item in permitted}
+        for block in content.blocks:
+            if block.block_id not in permitted_ids:
+                raise _gateway_error(
+                    f"block {block.block_id!r} was not authorized for egress",
+                    ReasonCode.PAYLOAD_MISMATCH,
+                )
+            fields: set[str] = set()
+            if block.text:
+                fields.add("text")
+            if block.heading_level is not None or block.heading_numbering:
+                fields.add("heading")
+            if block.code_language:
+                fields.add("code")
+            if block.table_headers or block.table_rows:
+                fields.add("table")
+            if block.equation_display or block.block_type == BlockType.EQUATION:
+                fields.add("equation")
+            if (
+                block.block_type == BlockType.FIGURE
+                or block.chart_nodes
+                or block.chart_series_labels
+            ):
+                fields.add("chart")
+            for field in fields:
+                if f"{block.block_id}:{field}" not in permitted:
+                    raise _gateway_error(
+                        f"field {block.block_id}:{field} was not authorized for egress",
+                        ReasonCode.PAYLOAD_MISMATCH,
+                    )
+
+    @staticmethod
+    def _content_char_count(content: StructuredTaskContent) -> int:
+        total = 0
+        for block in content.blocks:
+            total += len(block.text or "")
+            total += len(block.heading_numbering or "")
+            total += len(block.code_language or "")
+            total += sum(len(cell) for cell in block.table_headers)
+            total += sum(len(cell) for row in block.table_rows for cell in row)
+            total += sum(len(label) for label in block.chart_series_labels)
+        return total
+
     def _ensure_job(self, job_id: str, classification: SourceClassification) -> None:
         if self.store.load_privacy_job(job_id) is not None:
             return
@@ -764,6 +918,8 @@ class PrivacyGateway:
         cancel_token: CancelToken | None = None,
         timeout: float | None = None,
         headers: Mapping[str, str] | None = None,
+        task_budget: TaskRequestBudget | None = None,
+        permitted_field_refs: Sequence[str] | None = None,
     ) -> httpx.Response:
         """Send a frozen payload through the guarded transport with bounded retries."""
         token = cancel_token or self.cancel_token
@@ -773,7 +929,15 @@ class PrivacyGateway:
             raise_if_cancelled(token)
             client = self.create_sync_client(timeout=timeout)
             try:
-                request = self._build_request(client, payload, current, headers, timeout)
+                request = self._build_request(
+                    client,
+                    payload,
+                    current,
+                    headers,
+                    timeout,
+                    task_budget=task_budget,
+                    permitted_field_refs=permitted_field_refs,
+                )
                 response = client.send(request)
             finally:
                 client.close()
@@ -797,6 +961,8 @@ class PrivacyGateway:
         cancel_token: CancelToken | None = None,
         timeout: float | None = None,
         headers: Mapping[str, str] | None = None,
+        task_budget: TaskRequestBudget | None = None,
+        permitted_field_refs: Sequence[str] | None = None,
     ) -> httpx.Response:
         """Async twin of :meth:`dispatch_sync`; SQLite work never spans an ``await``."""
         token = cancel_token or self.cancel_token
@@ -806,7 +972,15 @@ class PrivacyGateway:
             raise_if_cancelled(token)
             client = self.create_async_client(timeout=timeout)
             try:
-                request = self._build_request(client, payload, current, headers, timeout)
+                request = self._build_request(
+                    client,
+                    payload,
+                    current,
+                    headers,
+                    timeout,
+                    task_budget=task_budget,
+                    permitted_field_refs=permitted_field_refs,
+                )
                 response = await client.send(request)
             finally:
                 await client.aclose()
@@ -829,6 +1003,9 @@ class PrivacyGateway:
         approval: ApprovedRequest,
         headers: Mapping[str, str] | None,
         timeout: float | None = None,
+        *,
+        task_budget: TaskRequestBudget | None = None,
+        permitted_field_refs: Sequence[str] | None = None,
     ) -> httpx.Request:
         request_headers = dict(headers or {})
         request_headers["Content-Type"] = payload.content_type
@@ -839,10 +1016,15 @@ class PrivacyGateway:
             headers=request_headers,
             timeout=timeout,
         )
-        request.extensions[_EXTENSION_KEY] = {
+        extension: dict[str, Any] = {
             "approval_id": approval.approval_id,
             "dispatch_nonce": secrets.token_hex(16),
         }
+        if task_budget is not None:
+            extension["task_budget"] = task_budget
+        if permitted_field_refs is not None:
+            extension["permitted_field_refs"] = tuple(permitted_field_refs)
+        request.extensions[_EXTENSION_KEY] = extension
         return request
 
     def _reissue_for_retry(
@@ -913,7 +1095,12 @@ class PrivacyGateway:
 
     # ------------------------------------------------------------------ authorization
     def authorize_request(
-        self, request: httpx.Request, *, wire_bytes: bytes | None = None
+        self,
+        request: httpx.Request,
+        *,
+        wire_bytes: bytes | None = None,
+        task_budget: TaskRequestBudget | None = None,
+        permitted_field_refs: Sequence[str] | None = None,
     ) -> ApprovedRequest:
         """Run the ten pre-dispatch checks and CAS the approval to ``DISPATCHING``."""
         self._verify_org_policy()
@@ -930,11 +1117,20 @@ class PrivacyGateway:
                 "approval extension is incomplete",
                 ReasonCode.AUTHORIZATION_MISSING,
             )
+        raw_budget = extension.get("task_budget")
+        if task_budget is None and isinstance(raw_budget, TaskRequestBudget):
+            task_budget = raw_budget
+        raw_refs = extension.get("permitted_field_refs")
+        if permitted_field_refs is None and isinstance(raw_refs, Sequence) and not isinstance(
+            raw_refs, (str, bytes)
+        ):
+            permitted_field_refs = tuple(str(item) for item in raw_refs)
         self._check_cancel()
         if self.policy_engine.is_offline:
             raise _gateway_error(
                 "offline mode forbids all egress", ReasonCode.OFFLINE_MODE
             )
+        self._reject_local_only_egress()
         approval = self.store.load_privacy_approval(approval_id)
         if approval is None:
             raise _gateway_error(
@@ -954,13 +1150,15 @@ class PrivacyGateway:
         route = self._build_pinned_route(destination, proxy_spec)
         self._evict_stale_transports(self.policy_engine.policy_fingerprint, route)
         request.extensions[_ROUTE_EXTENSION_KEY] = route
+        self._apply_credentials(request, destination)
         self._consume_approval(
             approval,
             request,
             canonical_url,
             wire_bytes if wire_bytes is not None else request.content,
+            task_budget=task_budget,
+            permitted_field_refs=permitted_field_refs,
         )
-        self._apply_credentials(request, destination)
         return approval
 
     def _consume_approval(
@@ -969,10 +1167,13 @@ class PrivacyGateway:
         request: httpx.Request,
         canonical_url: str,
         wire_bytes: bytes,
+        *,
+        task_budget: TaskRequestBudget | None = None,
+        permitted_field_refs: Sequence[str] | None = None,
     ) -> None:
-        """All SQLite checks + CAS run in one short, non-async transaction."""
+        """All SQLite checks + budget reservation + CAS run in one write transaction."""
         expired_error: PrivacyGatewayError | None = None
-        with self.store.session():
+        with self.store.session(immediate=True):
             current = self.store.load_privacy_approval(approval.approval_id)
             if current is None or current.dispatch_state != ApprovalDispatchState.ISSUED:
                 raise _gateway_error(
@@ -1045,6 +1246,46 @@ class PrivacyGateway:
                         "wire payload does not match the approved digest",
                         ReasonCode.PAYLOAD_MISMATCH,
                     )
+                self._enforce_structured_dispatch(
+                    current,
+                    wire_bytes,
+                    permitted_field_refs=permitted_field_refs,
+                )
+                content = (
+                    self._structured_content(wire_bytes)
+                    if self._structured_profile()
+                    else None
+                )
+                if content is not None:
+                    budget = task_budget or TaskRequestBudget()
+                    block_ids = tuple(block.block_id for block in content.blocks)
+                    chars_delta = self._content_char_count(content)
+                    tokens_delta = max(1, (chars_delta + 3) // 4)
+                    reserved, reason, _ = self.store.reserve_privacy_disclosure_budget(
+                        job_id=current.job_id,
+                        task_id=content.task_id,
+                        processing_profile=self.config.effective_processing_profile.value,
+                        payload_profile=self.config.effective_payload_profile.value,
+                        policy_fingerprint=self.policy_engine.policy_fingerprint,
+                        block_ids=block_ids,
+                        chars_delta=chars_delta,
+                        tokens_est_delta=tokens_delta,
+                        budget=budget,
+                    )
+                    if not reserved:
+                        raise PrivacyPolicyError(
+                            f"disclosure budget exceeded: {reason}",
+                            reason_codes=(ReasonCode.DISCLOSURE_BUDGET_EXCEEDED,),
+                            decision=PrivacyDecision.BLOCK,
+                        )
+                    self.store.save_privacy_dispatch_reservation(
+                        current.approval_id,
+                        job_id=current.job_id,
+                        task_id=content.task_id,
+                        block_ids=block_ids,
+                        chars_delta=chars_delta,
+                        tokens_est_delta=tokens_delta,
+                    )
                 if not self.store.transition_approval_state(
                     current.approval_id, "ISSUED", "DISPATCHING"
                 ):
@@ -1054,6 +1295,29 @@ class PrivacyGateway:
                     )
         if expired_error is not None:
             raise expired_error
+
+    def _enforce_structured_dispatch(
+        self,
+        approval: ApprovedRequest,
+        wire_bytes: bytes,
+        *,
+        permitted_field_refs: Sequence[str] | None = None,
+    ) -> None:
+        """Defense-in-depth FR-01/FR-04 gate immediately before egress."""
+        self._reject_local_only_egress()
+        validation = self.store.load_privacy_validation(approval.validation_id)
+        evidence = validation.evidence if validation is not None else None
+        structured = self._structured_profile()
+        if evidence is not None and evidence.payload_profile in {
+            PayloadProfile.STRUCTURED_ONLY,
+            PayloadProfile.TASK_MINIMAL,
+        }:
+            structured = True
+        self._verify_validation_evidence(validation, approval.request_sha256)
+        if structured:
+            content = self._structured_content(wire_bytes)
+            if permitted_field_refs is not None:
+                self._enforce_permitted_fields(content, permitted_field_refs)
 
     def _check_cancel(self) -> None:
         token = self.cancel_token
@@ -1152,10 +1416,12 @@ class PrivacyGateway:
             if state == ApprovalDispatchState.DENIED
             else PrivacyDecision.ALLOW
         )
-        with self.store.session():
-            self.store.transition_approval_state(
+        with self.store.session(immediate=True):
+            moved = self.store.transition_approval_state(
                 approval_id, "DISPATCHING", state.value
             )
+            if moved:
+                self._settle_dispatch_reservation(approval_id, consumed=True)
             self.audit.record(
                 job_id=approval.job_id,
                 event_type=event,
@@ -1167,26 +1433,77 @@ class PrivacyGateway:
                 approval_id=approval_id,
             )
 
+    def _settle_dispatch_reservation(self, approval_id: str, *, consumed: bool) -> None:
+        """Move an in-flight reservation to committed or release a proven pre-wire fail."""
+        reservation = self.store.load_privacy_dispatch_reservation(approval_id)
+        if reservation is None:
+            return
+        if consumed:
+            self.store.consume_privacy_disclosure_budget(
+                reservation["job_id"],
+                reservation["task_id"],
+                block_ids=reservation["block_ids"],
+                chars_delta=reservation["chars_delta"],
+                tokens_est_delta=reservation["tokens_est_delta"],
+            )
+        else:
+            self.store.release_privacy_disclosure_budget(
+                reservation["job_id"],
+                reservation["task_id"],
+                block_ids=reservation["block_ids"],
+                chars_delta=reservation["chars_delta"],
+                tokens_est_delta=reservation["tokens_est_delta"],
+                approval_id=approval_id,
+            )
+        self.store.delete_privacy_dispatch_reservation(approval_id)
+
+    def record_prewire_failure(self, approval_id: str) -> None:
+        """Release budget only when the request provably never reached the wire."""
+        approval = self.store.load_privacy_approval(approval_id)
+        if approval is None:
+            return
+        with self.store.session(immediate=True):
+            moved = self.store.transition_approval_state(
+                approval_id, "DISPATCHING", ApprovalDispatchState.DENIED.value
+            )
+            if moved:
+                self._settle_dispatch_reservation(approval_id, consumed=False)
+            self.audit.record(
+                job_id=approval.job_id,
+                event_type="DENY",
+                policy_fingerprint=approval.policy_fingerprint,
+                decision=PrivacyDecision.BLOCK,
+                purpose=approval.purpose,
+                destination_id=approval.destination_id,
+                request_sha256=approval.request_sha256,
+                approval_id=approval_id,
+                reason_codes=(ReasonCode.NETWORK_POLICY_VIOLATION,),
+            )
+
     def record_unknown_outcome(self, approval_id: str) -> None:
         approval = self.store.load_privacy_approval(approval_id)
         if approval is None:
             return
-        self.store.transition_approval_state(
-            approval_id,
-            "DISPATCHING",
-            ApprovalDispatchState.UNKNOWN_REQUEST_OUTCOME.value,
-        )
-        self.audit.record(
-            job_id=approval.job_id,
-            event_type="UNKNOWN_REQUEST_OUTCOME",
-            policy_fingerprint=approval.policy_fingerprint,
-            decision=PrivacyDecision.BLOCK,
-            purpose=approval.purpose,
-            destination_id=approval.destination_id,
-            request_sha256=approval.request_sha256,
-            approval_id=approval_id,
-            reason_codes=(ReasonCode.UNKNOWN_REQUEST_OUTCOME,),
-        )
+        with self.store.session(immediate=True):
+            moved = self.store.transition_approval_state(
+                approval_id,
+                "DISPATCHING",
+                ApprovalDispatchState.UNKNOWN_REQUEST_OUTCOME.value,
+            )
+            if moved:
+                # Ambiguous dispatch: conservatively commit, never release.
+                self._settle_dispatch_reservation(approval_id, consumed=True)
+            self.audit.record(
+                job_id=approval.job_id,
+                event_type="UNKNOWN_REQUEST_OUTCOME",
+                policy_fingerprint=approval.policy_fingerprint,
+                decision=PrivacyDecision.BLOCK,
+                purpose=approval.purpose,
+                destination_id=approval.destination_id,
+                request_sha256=approval.request_sha256,
+                approval_id=approval_id,
+                reason_codes=(ReasonCode.UNKNOWN_REQUEST_OUTCOME,),
+            )
 
     # ------------------------------------------------------------------ probe
     def probe(
@@ -1206,6 +1523,7 @@ class PrivacyGateway:
             raise _gateway_error(
                 "offline mode forbids endpoint probes", ReasonCode.OFFLINE_MODE
             )
+        self._reject_local_only_egress()
         normalized, destination = self.policy_engine.normalize_and_check_destination(
             url,
             model_id=model_id,
@@ -1338,9 +1656,13 @@ class PrivacyGuardedTransport(httpx.BaseTransport):
         approval = self.gateway.authorize_request(request, wire_bytes=wire_bytes)
         route = request.extensions.pop(_ROUTE_EXTENSION_KEY, None)
         pinned = route if isinstance(route, _PinnedRoute) else None
-        inner = self._injected or self.gateway._transport_for_spec(
-            pinned.proxy_spec if pinned is not None else None
-        )
+        try:
+            inner = self._injected or self.gateway._transport_for_spec(
+                pinned.proxy_spec if pinned is not None else None
+            )
+        except BaseException:
+            self.gateway.record_prewire_failure(approval.approval_id)
+            raise
         token = _ACTIVE_PINNED_ROUTE.set(pinned)
         try:
             try:
@@ -1384,9 +1706,13 @@ class PrivacyGuardedAsyncTransport(httpx.AsyncBaseTransport):
         approval = self.gateway.authorize_request(request, wire_bytes=wire_bytes)
         route = request.extensions.pop(_ROUTE_EXTENSION_KEY, None)
         pinned = route if isinstance(route, _PinnedRoute) else None
-        inner = self._injected or self.gateway._async_transport_for_spec(
-            pinned.proxy_spec if pinned is not None else None
-        )
+        try:
+            inner = self._injected or self.gateway._async_transport_for_spec(
+                pinned.proxy_spec if pinned is not None else None
+            )
+        except BaseException:
+            self.gateway.record_prewire_failure(approval.approval_id)
+            raise
         token = _ACTIVE_PINNED_ROUTE.set(pinned)
         try:
             try:

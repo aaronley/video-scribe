@@ -15,9 +15,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from video_scribe.privacy.models import TaskRequestBudget
 
 from video_scribe.schemas.document_ir import BatchRecognitionResult, MergedDocument, NormBBox
 from video_scribe.schemas.pipeline import JobManifest, JobStatus, StageName
@@ -34,11 +37,12 @@ from video_scribe.schemas.privacy import (
     SanitizedArtifactRef,
     SourceClassification,
     SourceRef,
+    ValidationEvidence,
     ValidationResult,
 )
 from video_scribe.schemas.video import DetectorCheckpoint, KeyframeRecord, MotionMode
 
-SCHEMA_VERSION: int = 6
+SCHEMA_VERSION: int = 7
 
 _BASELINE_DDL: tuple[str, ...] = (
     """
@@ -395,6 +399,80 @@ def _apply_privacy_p4_audit_lifecycle_events(connection: sqlite3.Connection) -> 
         raise StateStoreError("privacy_audit_events rebuild violated a foreign key")
 
 
+def _apply_privacy_h7_disclosure_state(connection: sqlite3.Connection) -> None:
+    """v7: cumulative disclosure ledger for FR-05 and persisted validation evidence."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS privacy_disclosure_state (
+            job_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            processing_profile TEXT NOT NULL,
+            payload_profile TEXT NOT NULL,
+            policy_fingerprint TEXT NOT NULL,
+            requests_sent INTEGER NOT NULL DEFAULT 0,
+            blocks_sent INTEGER NOT NULL DEFAULT 0,
+            chars_sent INTEGER NOT NULL DEFAULT 0,
+            tokens_est_sent INTEGER NOT NULL DEFAULT 0,
+            disclosed_block_ids_json TEXT NOT NULL DEFAULT '[]',
+            reserved_requests INTEGER NOT NULL DEFAULT 0,
+            reserved_blocks INTEGER NOT NULL DEFAULT 0,
+            reserved_chars INTEGER NOT NULL DEFAULT 0,
+            reserved_tokens_est INTEGER NOT NULL DEFAULT 0,
+            reserved_block_ids_json TEXT NOT NULL DEFAULT '[]',
+            updated_at_utc TEXT NOT NULL,
+            PRIMARY KEY (job_id, task_id)
+        )
+        """
+    )
+    _ensure_privacy_h7_columns(connection)
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS privacy_dispatch_reservations (
+            approval_id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            block_ids_json TEXT NOT NULL DEFAULT '[]',
+            chars_delta INTEGER NOT NULL DEFAULT 0,
+            tokens_est_delta INTEGER NOT NULL DEFAULT 0,
+            created_at_utc TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_privacy_reservations_job "
+        "ON privacy_dispatch_reservations (job_id)"
+    )
+
+
+def _ensure_privacy_h7_columns(connection: sqlite3.Connection) -> None:
+    """Idempotently add v7 columns for databases migrated before they existed."""
+    disclosure_columns = {
+        str(row["name"])
+        for row in connection.execute(
+            "PRAGMA table_info(privacy_disclosure_state)"
+        ).fetchall()
+    }
+    for column, ddl in (
+        ("reserved_requests", "INTEGER NOT NULL DEFAULT 0"),
+        ("reserved_blocks", "INTEGER NOT NULL DEFAULT 0"),
+        ("reserved_chars", "INTEGER NOT NULL DEFAULT 0"),
+        ("reserved_tokens_est", "INTEGER NOT NULL DEFAULT 0"),
+        ("reserved_block_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ):
+        if column not in disclosure_columns:
+            connection.execute(
+                f"ALTER TABLE privacy_disclosure_state ADD COLUMN {column} {ddl}"
+            )
+    columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(privacy_validations)").fetchall()
+    }
+    if "evidence_json" not in columns:
+        connection.execute(
+            "ALTER TABLE privacy_validations ADD COLUMN evidence_json TEXT"
+        )
+
+
 MIGRATIONS: tuple[SchemaMigration, ...] = (
     SchemaMigration(
         version=1,
@@ -425,6 +503,11 @@ MIGRATIONS: tuple[SchemaMigration, ...] = (
         version=6,
         name="privacy_p4_audit_lifecycle_events",
         apply=_apply_privacy_p4_audit_lifecycle_events,
+    ),
+    SchemaMigration(
+        version=7,
+        name="privacy_h7_disclosure_state",
+        apply=_apply_privacy_h7_disclosure_state,
     ),
 )
 
@@ -517,6 +600,7 @@ class _SessionState:
     depth: int = 0
     savepoint_seq: int = 0
     in_tx: bool = False
+    immediate_tx: bool = False
     post_commit: list[Callable[[], None]] = field(default_factory=list)
     enter_stack: list[Any] = field(default_factory=list)
 
@@ -626,6 +710,7 @@ class JobStore:
         current = self._read_user_version(connection)
         self._validate_version(current)
         if current == SCHEMA_VERSION:
+            _apply_privacy_h7_disclosure_state(connection)
             return
         self._acquire_migration_lock(connection)
         try:
@@ -659,8 +744,14 @@ class JobStore:
             return self._read_user_version(connection)
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        """Yield a connection, reusing this thread's session or a fresh one."""
+    def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """Yield a connection, reusing this thread's session or a fresh one.
+
+        ``immediate=True`` requests a real ``BEGIN IMMEDIATE`` write lock for a
+        fresh connection. Reusing an existing transaction cannot upgrade a
+        deferred read transaction safely, so callers that need an immediate
+        boundary must either already hold one or open a dedicated connection.
+        """
         state = self._thread_state()
         if state.conn is not None:
             savepoint = f"vs_sp_{state.savepoint_seq}"
@@ -687,9 +778,13 @@ class JobStore:
         state.depth = 1
         state.savepoint_seq = 0
         state.in_tx = True
+        state.immediate_tx = bool(immediate)
         state.post_commit = []
         try:
-            connection.execute("BEGIN")
+            if immediate:
+                self._begin_immediate(connection)
+            else:
+                connection.execute("BEGIN")
             yield connection
         except BaseException:
             state.post_commit = []
@@ -716,13 +811,49 @@ class JobStore:
                 state.depth = 0
                 state.savepoint_seq = 0
                 state.in_tx = False
+                state.immediate_tx = False
                 state.post_commit = []
 
     @contextmanager
-    def session(self) -> Iterator[sqlite3.Connection]:
+    def session(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         """Open a reentrant transaction scope for compound read/write work."""
-        with self._connect() as connection:
+        with self._connect(immediate=immediate) as connection:
             yield connection
+
+    def _begin_immediate(self, connection: sqlite3.Connection) -> None:
+        for attempt in range(_LOCK_RETRY_ATTEMPTS):
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError as exc:
+                if (
+                    not _is_lock_contention(exc)
+                    or attempt == _LOCK_RETRY_ATTEMPTS - 1
+                ):
+                    raise
+                time.sleep(_lock_retry_delay(attempt))
+
+    @contextmanager
+    def _immediate_scope(self) -> Iterator[sqlite3.Connection]:
+        """Reuse this thread's immediate write transaction or open a dedicated one."""
+        state = self._thread_state()
+        if state.conn is not None and state.immediate_tx:
+            with self._connect() as connection:
+                yield connection
+            return
+        connection = self._open_connection()
+        try:
+            self._begin_immediate(connection)
+            yield connection
+            connection.execute("COMMIT")
+        except BaseException:
+            try:
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:  # pragma: no cover - rollback is best effort
+                pass
+            raise
+        finally:
+            connection.close()
 
     def _defer_post_commit(self, callback: Callable[[], None]) -> None:
         state = self._thread_state()
@@ -1741,13 +1872,19 @@ class JobStore:
         self, validation: ValidationResult, *, job_id: str
     ) -> None:
         reasons = json.dumps([code.value for code in validation.reason_codes])
+        evidence_json = (
+            validation.evidence.model_dump_json()
+            if validation.evidence is not None
+            else None
+        )
         with self._lock, self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO privacy_validations
                     (validation_id, job_id, decision, policy_fingerprint,
-                     request_sha256, reason_codes_json, validator_version, checked_at_utc)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     request_sha256, reason_codes_json, validator_version,
+                     checked_at_utc, evidence_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(validation_id) DO UPDATE SET
                     job_id = excluded.job_id,
                     decision = excluded.decision,
@@ -1755,7 +1892,8 @@ class JobStore:
                     request_sha256 = excluded.request_sha256,
                     reason_codes_json = excluded.reason_codes_json,
                     validator_version = excluded.validator_version,
-                    checked_at_utc = excluded.checked_at_utc
+                    checked_at_utc = excluded.checked_at_utc,
+                    evidence_json = excluded.evidence_json
                 """,
                 (
                     validation.validation_id,
@@ -1766,6 +1904,7 @@ class JobStore:
                     reasons,
                     validation.validator_version,
                     validation.checked_at_utc,
+                    evidence_json,
                 ),
             )
 
@@ -1783,6 +1922,15 @@ class JobStore:
             )
         except (TypeError, ValueError):
             reason_codes = ()
+        evidence: ValidationEvidence | None = None
+        raw_evidence = row["evidence_json"] if "evidence_json" in row.keys() else None
+        if raw_evidence:
+            try:
+                evidence = ValidationEvidence.model_validate_json(str(raw_evidence))
+            except Exception as exc:
+                raise StateStoreError(
+                    f"Corrupt validation evidence for {validation_id!r}: {exc}"
+                ) from exc
         return ValidationResult(
             validation_id=str(row["validation_id"]),
             decision=PrivacyDecision(str(row["decision"])),
@@ -1791,6 +1939,7 @@ class JobStore:
             reason_codes=reason_codes,
             validator_version=str(row["validator_version"]),
             checked_at_utc=str(row["checked_at_utc"]),
+            evidence=evidence,
         )
 
     def save_privacy_approval(self, approval: ApprovedRequest) -> None:
@@ -1901,6 +2050,74 @@ class JobStore:
                 (str(state), job_id),
             )
             return int(cursor.rowcount)
+
+    def recover_stale_dispatching_privacy_approvals(
+        self,
+        *,
+        job_id: str | None = None,
+        now_utc: datetime | None = None,
+        stale_after_seconds: int = 300,
+    ) -> int:
+        """Fail closed on approvals stranded in ``DISPATCHING`` (crash recovery).
+
+        A crashed or ambiguous dispatch may or may not have reached the wire, so
+        its reserved disclosure budget is conservatively committed rather than
+        released back to ``reserved = 0``.
+        """
+        now = now_utc or datetime.now(UTC)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        now = now.astimezone(UTC)
+        query = (
+            "SELECT approval_id, job_id, issued_at_utc, expires_at_utc, "
+            "consumed_at_utc FROM privacy_approvals "
+            "WHERE dispatch_state = 'DISPATCHING'"
+        )
+        params: list[Any] = []
+        if job_id is not None:
+            query += " AND job_id = ?"
+            params.append(job_id)
+        recovered = 0
+        with self._lock, self.session(immediate=True) as connection:
+            rows = connection.execute(query, tuple(params)).fetchall()
+            for row in rows:
+                reference = _parse_utc(
+                    str(row["consumed_at_utc"] or row["issued_at_utc"] or "")
+                )
+                expires = _parse_utc(str(row["expires_at_utc"] or ""))
+                expired = expires is not None and expires <= now
+                stale = reference is None or (
+                    now - reference
+                ).total_seconds() >= stale_after_seconds
+                if not (expired or stale):
+                    continue
+                approval_id = str(row["approval_id"])
+                cursor = connection.execute(
+                    "UPDATE privacy_approvals SET dispatch_state = ? "
+                    "WHERE approval_id = ? AND dispatch_state = 'DISPATCHING'",
+                    (
+                        ApprovalDispatchState.UNKNOWN_REQUEST_OUTCOME.value,
+                        approval_id,
+                    ),
+                )
+                if int(cursor.rowcount) != 1:
+                    continue
+                recovered += 1
+                reservation = self.load_privacy_dispatch_reservation(approval_id)
+                if reservation is None:
+                    continue
+                self.consume_privacy_disclosure_budget(
+                    reservation["job_id"],
+                    reservation["task_id"],
+                    block_ids=reservation["block_ids"],
+                    chars_delta=reservation["chars_delta"],
+                    tokens_est_delta=reservation["tokens_est_delta"],
+                )
+                connection.execute(
+                    "DELETE FROM privacy_dispatch_reservations WHERE approval_id = ?",
+                    (approval_id,),
+                )
+        return recovered
 
     def revoke_privacy_authorizations_and_approvals(
         self,
@@ -2096,6 +2313,464 @@ class JobStore:
         return events
 
     # ------------------------------------------------------------------ helpers
+    def load_privacy_disclosure_state(
+        self, job_id: str, task_id: str | None = None
+    ) -> dict[str, Any]:
+        """Return aggregated job-level (or task-level) cumulative disclosure state."""
+        with self._connect() as connection:
+            if task_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM privacy_disclosure_state WHERE job_id = ? "
+                    "ORDER BY task_id",
+                    (job_id,),
+                ).fetchall()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM privacy_disclosure_state "
+                    "WHERE job_id = ? AND task_id = ?",
+                    (job_id, task_id),
+                ).fetchone()
+                rows = [] if row is None else [row]
+        return self._summarize_disclosure_rows(job_id, task_id, rows)
+
+    @staticmethod
+    def _decode_disclosed_block_ids(raw: Any) -> set[str]:
+        if not raw:
+            return set()
+        try:
+            parsed = json.loads(str(raw))
+        except (TypeError, ValueError):
+            return set()
+        if not isinstance(parsed, list):
+            return set()
+        return {str(item) for item in parsed if isinstance(item, str) and item}
+
+    @staticmethod
+    def _summarize_disclosure_rows(
+        job_id: str,
+        task_id: str | None,
+        rows: Sequence[Any],
+    ) -> dict[str, Any]:
+        disclosed: set[str] = set()
+        reserved_ids: set[str] = set()
+        requests_sent = 0
+        chars_sent = 0
+        tokens_est_sent = 0
+        reserved_requests = 0
+        reserved_chars = 0
+        reserved_tokens_est = 0
+        processing_profiles: set[str] = set()
+        payload_profiles: set[str] = set()
+        fingerprints: set[str] = set()
+        updated_at = ""
+        for row in rows:
+            disclosed |= JobStore._decode_disclosed_block_ids(
+                row["disclosed_block_ids_json"]
+            )
+            reserved_ids |= JobStore._decode_disclosed_block_ids(
+                row["reserved_block_ids_json"]
+            )
+            requests_sent += int(row["requests_sent"] or 0)
+            chars_sent += int(row["chars_sent"] or 0)
+            tokens_est_sent += int(row["tokens_est_sent"] or 0)
+            reserved_requests += int(row["reserved_requests"] or 0)
+            reserved_chars += int(row["reserved_chars"] or 0)
+            reserved_tokens_est += int(row["reserved_tokens_est"] or 0)
+            processing_profiles.add(str(row["processing_profile"]))
+            payload_profiles.add(str(row["payload_profile"]))
+            fingerprints.add(str(row["policy_fingerprint"]))
+            updated_at = max(updated_at, str(row["updated_at_utc"] or ""))
+        total_ids = disclosed | reserved_ids
+        return {
+            "job_id": job_id,
+            "task_id": task_id,
+            "processing_profile": (
+                next(iter(processing_profiles)) if len(processing_profiles) == 1 else ""
+            ),
+            "payload_profile": (
+                next(iter(payload_profiles)) if len(payload_profiles) == 1 else ""
+            ),
+            "policy_fingerprint": (
+                next(iter(fingerprints)) if len(fingerprints) == 1 else ""
+            ),
+            "requests_sent": requests_sent,
+            "blocks_sent": len(disclosed),
+            "chars_sent": chars_sent,
+            "tokens_est_sent": tokens_est_sent,
+            "disclosed_block_ids": sorted(disclosed),
+            "reserved_requests": reserved_requests,
+            "reserved_blocks": len(reserved_ids),
+            "reserved_chars": reserved_chars,
+            "reserved_tokens_est": reserved_tokens_est,
+            "reserved_block_ids": sorted(reserved_ids),
+            "total_requests": requests_sent + reserved_requests,
+            "total_blocks": len(total_ids),
+            "total_chars": chars_sent + reserved_chars,
+            "total_tokens_est": tokens_est_sent + reserved_tokens_est,
+            "total_block_ids": sorted(total_ids),
+            "updated_at_utc": updated_at,
+        }
+
+    def reserve_privacy_disclosure_budget(
+        self,
+        *,
+        job_id: str,
+        task_id: str,
+        processing_profile: str,
+        payload_profile: str,
+        policy_fingerprint: str,
+        block_ids: Sequence[str],
+        chars_delta: int,
+        tokens_est_delta: int,
+        budget: TaskRequestBudget,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        """Atomically reserve one request against the whole-job cumulative budget (FR-05)."""
+        requested_ids = tuple(dict.fromkeys(str(item) for item in block_ids if str(item)))
+        if len(requested_ids) > budget.max_blocks_per_request:
+            return (
+                False,
+                "max_blocks_per_request",
+                self.load_privacy_disclosure_state(job_id),
+            )
+        if chars_delta < 0 or tokens_est_delta < 0:
+            raise ValueError("disclosure deltas must be non-negative")
+        with self._lock:
+            state = self._thread_state()
+            if state.conn is not None and state.immediate_tx:
+                with self._connect() as connection:
+                    return self._reserve_disclosure_locked(
+                        connection,
+                        job_id=job_id,
+                        task_id=task_id,
+                        processing_profile=processing_profile,
+                        payload_profile=payload_profile,
+                        policy_fingerprint=policy_fingerprint,
+                        requested_ids=requested_ids,
+                        chars_delta=int(chars_delta),
+                        tokens_est_delta=int(tokens_est_delta),
+                        budget=budget,
+                    )
+            with self._immediate_scope() as connection:
+                return self._reserve_disclosure_locked(
+                    connection,
+                    job_id=job_id,
+                    task_id=task_id,
+                    processing_profile=processing_profile,
+                    payload_profile=payload_profile,
+                    policy_fingerprint=policy_fingerprint,
+                    requested_ids=requested_ids,
+                    chars_delta=int(chars_delta),
+                    tokens_est_delta=int(tokens_est_delta),
+                    budget=budget,
+                )
+
+    def _reserve_disclosure_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        job_id: str,
+        task_id: str,
+        processing_profile: str,
+        payload_profile: str,
+        policy_fingerprint: str,
+        requested_ids: tuple[str, ...],
+        chars_delta: int,
+        tokens_est_delta: int,
+        budget: TaskRequestBudget,
+    ) -> tuple[bool, str, dict[str, Any]]:
+        rows = connection.execute(
+            "SELECT * FROM privacy_disclosure_state WHERE job_id = ?", (job_id,)
+        ).fetchall()
+        current = self._summarize_disclosure_rows(job_id, None, rows)
+        union_ids = set(current["total_block_ids"]) | set(requested_ids)
+        reason = ""
+        if current["total_requests"] + 1 > budget.max_requests:
+            reason = "max_requests"
+        elif len(union_ids) > budget.max_total_blocks:
+            reason = "max_total_blocks"
+        elif current["total_chars"] + chars_delta > budget.max_total_chars:
+            reason = "max_total_chars"
+        elif (
+            current["total_tokens_est"] + tokens_est_delta
+            > budget.max_total_tokens_est
+        ):
+            reason = "max_total_tokens_est"
+        if reason:
+            return False, reason, current
+
+        task_row = next(
+            (row for row in rows if str(row["task_id"]) == task_id), None
+        )
+        task_ids = (
+            self._decode_disclosed_block_ids(task_row["reserved_block_ids_json"])
+            if task_row is not None
+            else set()
+        )
+        task_ids |= set(requested_ids)
+        now = utc_now_iso()
+        if task_row is None:
+            connection.execute(
+                """
+                INSERT INTO privacy_disclosure_state
+                    (job_id, task_id, processing_profile, payload_profile,
+                     policy_fingerprint, requests_sent, blocks_sent, chars_sent,
+                     tokens_est_sent, disclosed_block_ids_json, reserved_requests,
+                     reserved_blocks, reserved_chars, reserved_tokens_est,
+                     reserved_block_ids_json, updated_at_utc)
+                VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, '[]', 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    task_id,
+                    processing_profile,
+                    payload_profile,
+                    policy_fingerprint,
+                    len(task_ids),
+                    chars_delta,
+                    tokens_est_delta,
+                    json.dumps(sorted(task_ids), separators=(",", ":")),
+                    now,
+                ),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE privacy_disclosure_state SET
+                    processing_profile = ?,
+                    payload_profile = ?,
+                    policy_fingerprint = ?,
+                    reserved_requests = reserved_requests + 1,
+                    reserved_blocks = ?,
+                    reserved_chars = reserved_chars + ?,
+                    reserved_tokens_est = reserved_tokens_est + ?,
+                    reserved_block_ids_json = ?,
+                    updated_at_utc = ?
+                WHERE job_id = ? AND task_id = ?
+                """,
+                (
+                    processing_profile,
+                    payload_profile,
+                    policy_fingerprint,
+                    len(task_ids),
+                    chars_delta,
+                    tokens_est_delta,
+                    json.dumps(sorted(task_ids), separators=(",", ":")),
+                    now,
+                    job_id,
+                    task_id,
+                ),
+            )
+        updated_rows = connection.execute(
+            "SELECT * FROM privacy_disclosure_state WHERE job_id = ?", (job_id,)
+        ).fetchall()
+        return (
+            True,
+            "OK",
+            self._summarize_disclosure_rows(job_id, None, updated_rows),
+        )
+
+    def consume_privacy_disclosure_budget(
+        self,
+        job_id: str,
+        task_id: str,
+        *,
+        block_ids: Sequence[str],
+        chars_delta: int,
+        tokens_est_delta: int,
+    ) -> dict[str, Any]:
+        """Move a reserved dispatch into the committed disclosure ledger (FR-05)."""
+        requested_ids = tuple(dict.fromkeys(str(item) for item in block_ids if str(item)))
+        if chars_delta < 0 or tokens_est_delta < 0:
+            raise ValueError("disclosure deltas must be non-negative")
+        with self._lock, self._immediate_scope() as connection:
+            row = connection.execute(
+                "SELECT * FROM privacy_disclosure_state "
+                "WHERE job_id = ? AND task_id = ?",
+                (job_id, task_id),
+            ).fetchone()
+            if row is None:
+                return self._summarize_disclosure_rows(job_id, None, ())
+            reserved_ids = self._decode_disclosed_block_ids(
+                row["reserved_block_ids_json"]
+            )
+            remaining_ids = reserved_ids - set(requested_ids)
+            disclosed_ids = self._decode_disclosed_block_ids(
+                row["disclosed_block_ids_json"]
+            ) | set(requested_ids)
+            connection.execute(
+                """
+                UPDATE privacy_disclosure_state SET
+                    requests_sent = requests_sent + 1,
+                    blocks_sent = ?,
+                    chars_sent = chars_sent + ?,
+                    tokens_est_sent = tokens_est_sent + ?,
+                    disclosed_block_ids_json = ?,
+                    reserved_requests = MAX(reserved_requests - 1, 0),
+                    reserved_blocks = ?,
+                    reserved_chars = MAX(reserved_chars - ?, 0),
+                    reserved_tokens_est = MAX(reserved_tokens_est - ?, 0),
+                    reserved_block_ids_json = ?,
+                    updated_at_utc = ?
+                WHERE job_id = ? AND task_id = ?
+                """,
+                (
+                    len(disclosed_ids),
+                    int(chars_delta),
+                    int(tokens_est_delta),
+                    json.dumps(sorted(disclosed_ids), separators=(",", ":")),
+                    len(remaining_ids),
+                    int(chars_delta),
+                    int(tokens_est_delta),
+                    json.dumps(sorted(remaining_ids), separators=(",", ":")),
+                    utc_now_iso(),
+                    job_id,
+                    task_id,
+                ),
+            )
+            updated_rows = connection.execute(
+                "SELECT * FROM privacy_disclosure_state WHERE job_id = ?", (job_id,)
+            ).fetchall()
+            return self._summarize_disclosure_rows(job_id, None, updated_rows)
+
+    def release_privacy_disclosure_budget(
+        self,
+        job_id: str,
+        task_id: str,
+        *,
+        block_ids: Sequence[str],
+        chars_delta: int,
+        tokens_est_delta: int,
+        approval_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Release reserved budget only for a provably pre-wire failure.
+
+        When ``approval_id`` is supplied, the remaining reserved block ids are
+        re-derived from the other active reservations for the same task, so a
+        concurrent reservation that overlaps the released one is preserved.
+        """
+        requested_ids = tuple(dict.fromkeys(str(item) for item in block_ids if str(item)))
+        if chars_delta < 0 or tokens_est_delta < 0:
+            raise ValueError("disclosure deltas must be non-negative")
+        with self._lock, self._immediate_scope() as connection:
+            remaining_ids: set[str] | None = None
+            if approval_id is not None:
+                connection.execute(
+                    "DELETE FROM privacy_dispatch_reservations WHERE approval_id = ?",
+                    (approval_id,),
+                )
+                remaining_ids = set()
+                sibling_rows = connection.execute(
+                    "SELECT block_ids_json FROM privacy_dispatch_reservations "
+                    "WHERE job_id = ? AND task_id = ?",
+                    (job_id, task_id),
+                ).fetchall()
+                for sibling in sibling_rows:
+                    remaining_ids |= self._decode_disclosed_block_ids(
+                        sibling["block_ids_json"]
+                    )
+            row = connection.execute(
+                "SELECT * FROM privacy_disclosure_state "
+                "WHERE job_id = ? AND task_id = ?",
+                (job_id, task_id),
+            ).fetchone()
+            if row is None:
+                return self._summarize_disclosure_rows(job_id, None, ())
+            reserved_ids = self._decode_disclosed_block_ids(
+                row["reserved_block_ids_json"]
+            )
+            if remaining_ids is None:
+                remaining_ids = reserved_ids - set(requested_ids)
+            connection.execute(
+                """
+                UPDATE privacy_disclosure_state SET
+                    reserved_requests = MAX(reserved_requests - 1, 0),
+                    reserved_blocks = ?,
+                    reserved_chars = MAX(reserved_chars - ?, 0),
+                    reserved_tokens_est = MAX(reserved_tokens_est - ?, 0),
+                    reserved_block_ids_json = ?,
+                    updated_at_utc = ?
+                WHERE job_id = ? AND task_id = ?
+                """,
+                (
+                    len(remaining_ids),
+                    int(chars_delta),
+                    int(tokens_est_delta),
+                    json.dumps(sorted(remaining_ids), separators=(",", ":")),
+                    utc_now_iso(),
+                    job_id,
+                    task_id,
+                ),
+            )
+            updated_rows = connection.execute(
+                "SELECT * FROM privacy_disclosure_state WHERE job_id = ?", (job_id,)
+            ).fetchall()
+            return self._summarize_disclosure_rows(job_id, None, updated_rows)
+
+    def save_privacy_dispatch_reservation(
+        self,
+        approval_id: str,
+        *,
+        job_id: str,
+        task_id: str,
+        block_ids: Sequence[str],
+        chars_delta: int,
+        tokens_est_delta: int,
+    ) -> None:
+        """Persist which reservation a DISPATCHING approval owns (crash recovery)."""
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO privacy_dispatch_reservations
+                    (approval_id, job_id, task_id, block_ids_json, chars_delta,
+                     tokens_est_delta, created_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(approval_id) DO UPDATE SET
+                    job_id = excluded.job_id,
+                    task_id = excluded.task_id,
+                    block_ids_json = excluded.block_ids_json,
+                    chars_delta = excluded.chars_delta,
+                    tokens_est_delta = excluded.tokens_est_delta,
+                    created_at_utc = excluded.created_at_utc
+                """,
+                (
+                    approval_id,
+                    job_id,
+                    task_id,
+                    json.dumps(list(block_ids), separators=(",", ":")),
+                    int(chars_delta),
+                    int(tokens_est_delta),
+                    utc_now_iso(),
+                ),
+            )
+
+    def load_privacy_dispatch_reservation(
+        self, approval_id: str
+    ) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM privacy_dispatch_reservations WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "approval_id": str(row["approval_id"]),
+            "job_id": str(row["job_id"]),
+            "task_id": str(row["task_id"]),
+            "block_ids": sorted(
+                self._decode_disclosed_block_ids(row["block_ids_json"])
+            ),
+            "chars_delta": int(row["chars_delta"] or 0),
+            "tokens_est_delta": int(row["tokens_est_delta"] or 0),
+        }
+
+    def delete_privacy_dispatch_reservation(self, approval_id: str) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "DELETE FROM privacy_dispatch_reservations WHERE approval_id = ?",
+                (approval_id,),
+            )
+
     def summary(self) -> dict[str, int | float | str]:
         manifest = self.load_manifest()
         with self._connect() as connection:

@@ -16,11 +16,14 @@ from video_scribe.config import PrivacyConfig
 from video_scribe.privacy._shared import tighten_decision as _tighten
 from video_scribe.privacy.models import (
     AuthorizedFigureCrop,
+    ExcludedFieldRecord,
     ImmutableOutboundPayload,
+    LocalTaskProjectionPlan,
     PolicyEvaluation,
     PreparedFrameArtifact,
     PrivacyPolicyError,
     StructuredProjectionResult,
+    TaskRequestBudget,
 )
 from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.privacy.pseudonymizer import Pseudonymizer
@@ -30,15 +33,22 @@ from video_scribe.privacy.semantic_engines import (
 )
 from video_scribe.privacy.visual_detector import inspect_cropped_figure_z1
 from video_scribe.recognition.prompts import build_structured_projection_prompt
-from video_scribe.schemas.document_ir import DocumentBlock, NormBBox
+from video_scribe.schemas.document_ir import BlockType, DocumentBlock, NormBBox
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
+    OpenAIStructuredMessageAllowlist,
+    OpenAIStructuredResponseFormatAllowlist,
+    OpenAIStructuredWireEnvelopeAllowlist,
     PrivacyDecision,
     PrivacyFinding,
+    ProcessingProfile,
+    ProjectedTaskBlock,
     ReasonCode,
     RequestPurpose,
     SourceClassification,
     SourceRef,
+    StructuredTaskContent,
+    TaskKind,
 )
 
 _MAX_SINGLE_CROP_AREA = 0.85
@@ -453,8 +463,426 @@ def build_structured_outbound_payload(
     )
 
 
+DEFAULT_H7_SYSTEM_PROMPT = (
+    "You are a document structure assistant. Return one JSON object matching "
+    "schema h7.result.v1. Preserve every number, sign, unit, placeholder, and "
+    "code token exactly as provided. Never invent content."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class H7ProjectionBundle:
+    """Clean-room B/C projection: zero-media wire envelope plus local-only plan."""
+
+    decision: PrivacyDecision
+    reason_codes: tuple[ReasonCode, ...]
+    plan: LocalTaskProjectionPlan | None = None
+    content: StructuredTaskContent | None = None
+    wire_envelope: OpenAIStructuredWireEnvelopeAllowlist | None = None
+    wire_body_bytes: bytes = b""
+    excluded_refs_and_reasons: tuple[ExcludedFieldRecord, ...] = ()
+
+
+def compute_baseline_block_digest(block: DocumentBlock) -> str:
+    """Deterministic SHA-256 over the baseline text/table/heading/code fields."""
+    canonical = {
+        "block_id": block.block_id,
+        "block_type": block.block_type.value,
+        "text": block.text,
+        "heading_level": block.heading_level,
+        "heading_numbering": block.heading_numbering,
+        "code_language": block.code_language,
+        "table_headers": list(block.table_headers),
+        "table_rows": [list(row) for row in block.table_rows],
+        "equation_display": block.equation_display,
+        "mermaid_code": block.mermaid_code or "",
+    }
+    encoded = json.dumps(
+        canonical, sort_keys=True, ensure_ascii=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _h7_failure(
+    decision: PrivacyDecision,
+    codes: Sequence[ReasonCode],
+    *,
+    plan: LocalTaskProjectionPlan | None = None,
+    excluded: Sequence[ExcludedFieldRecord] = (),
+) -> H7ProjectionBundle:
+    return H7ProjectionBundle(
+        decision=decision,
+        reason_codes=tuple(dict.fromkeys(codes)),
+        plan=plan,
+        excluded_refs_and_reasons=tuple(excluded),
+    )
+
+
+def _h7_primary_allowed(task_kind: TaskKind, block_type: BlockType) -> bool:
+    if block_type == BlockType.FIGURE:
+        return task_kind == TaskKind.CHART_REBUILD
+    if task_kind == TaskKind.TABLE_REBUILD:
+        return block_type == BlockType.TABLE
+    if task_kind == TaskKind.EQUATION_EXPLAIN:
+        return block_type == BlockType.EQUATION
+    if task_kind == TaskKind.OCR_REPAIR:
+        return block_type in {
+            BlockType.HEADING,
+            BlockType.PARAGRAPH,
+            BlockType.LIST,
+            BlockType.CODE,
+            BlockType.EQUATION,
+        }
+    return True
+
+
+def _project_task_block(
+    block: DocumentBlock,
+    *,
+    is_context_neighbor: bool,
+) -> ProjectedTaskBlock:
+    if is_context_neighbor:
+        return ProjectedTaskBlock(
+            block_id=block.block_id or "block",
+            block_type=block.block_type,
+            text=block.text,
+            heading_level=None,
+            heading_numbering=None,
+            code_language=None,
+            table_headers=(),
+            table_rows=(),
+            equation_display=None,
+            ocr_confidence=block.confidence,
+            is_context_neighbor=True,
+            redaction_uncertain=block.redaction_uncertain,
+        )
+    return ProjectedTaskBlock(
+        block_id=block.block_id or "block",
+        block_type=block.block_type,
+        text=block.text,
+        heading_level=block.heading_level,
+        heading_numbering=block.heading_numbering,
+        code_language=block.code_language,
+        table_headers=tuple(block.table_headers),
+        table_rows=tuple(tuple(row) for row in block.table_rows),
+        equation_display=block.equation_display,
+        ocr_confidence=block.confidence,
+        is_context_neighbor=is_context_neighbor,
+        redaction_uncertain=block.redaction_uncertain,
+    )
+
+
+def _permitted_refs_for(block: ProjectedTaskBlock) -> tuple[str, ...]:
+    """Emit only the minimal block-type-specific fields actually populated."""
+    refs: list[str] = []
+    if block.text or block.block_type in {
+        BlockType.PARAGRAPH,
+        BlockType.HEADING,
+        BlockType.LIST,
+        BlockType.CODE,
+    }:
+        refs.append(f"{block.block_id}:text")
+    if block.heading_level is not None or block.heading_numbering:
+        refs.append(f"{block.block_id}:heading")
+    if block.code_language:
+        refs.append(f"{block.block_id}:code")
+    if block.table_headers or block.table_rows:
+        refs.append(f"{block.block_id}:table")
+    if block.equation_display or block.block_type == BlockType.EQUATION:
+        refs.append(f"{block.block_id}:equation")
+    if block.block_type == BlockType.FIGURE:
+        refs.append(f"{block.block_id}:chart")
+    return tuple(refs)
+
+
+def _projected_char_count(blocks: Sequence[ProjectedTaskBlock]) -> int:
+    total = 0
+    for block in blocks:
+        total += len(block.text) + len(block.heading_numbering or "")
+        total += len(block.code_language or "")
+        total += sum(len(cell) for cell in block.table_headers)
+        total += sum(len(cell) for row in block.table_rows for cell in row)
+    return total
+
+
+def _record_stripped_fields(
+    block: DocumentBlock, excluded: list[ExcludedFieldRecord]
+) -> None:
+    for field_name in ("figure_asset_path", "figure_frame_id", "figure_bbox"):
+        if getattr(block, field_name, None) is not None:
+            excluded.append(
+                ExcludedFieldRecord(
+                    block.block_id,
+                    field_name,
+                    ReasonCode.MEDIA_FORBIDDEN_IN_PROFILE,
+                )
+            )
+    if block.provenance is not None:
+        excluded.append(
+            ExcludedFieldRecord(
+                block.block_id,
+                "provenance",
+                ReasonCode.RESIDUAL_SENSITIVE_CONTENT,
+            )
+        )
+
+
+def _h7_gate_failure(
+    processing_profile: ProcessingProfile,
+    source_classification: SourceClassification,
+    h6_decision_floor: PrivacyDecision,
+) -> H7ProjectionBundle | None:
+    if processing_profile not in {
+        ProcessingProfile.STRUCTURED_ONLY,
+        ProcessingProfile.TASK_MINIMAL,
+    }:
+        return _h7_failure(
+            PrivacyDecision.BLOCK,
+            (
+                ReasonCode.MEDIA_FORBIDDEN_IN_PROFILE,
+                ReasonCode.PROFILE_DOWNGRADE_FORBIDDEN,
+            ),
+        )
+    restricted = {
+        SourceClassification.PROTECTED_THIRD_PARTY,
+        SourceClassification.SECRET_BODY,
+        SourceClassification.UNKNOWN,
+    }
+    if h6_decision_floor == PrivacyDecision.ALLOW and source_classification not in restricted:
+        return None
+    codes: list[ReasonCode] = []
+    if h6_decision_floor == PrivacyDecision.BLOCK:
+        codes.append(ReasonCode.PROTECTED_MARK)
+    if source_classification == SourceClassification.SECRET_BODY:
+        codes.append(ReasonCode.SECRET_BODY)
+    elif source_classification == SourceClassification.PROTECTED_THIRD_PARTY:
+        codes.append(ReasonCode.PROTECTED_MARK)
+    elif source_classification == SourceClassification.UNKNOWN:
+        codes.append(ReasonCode.SOURCE_CLASSIFICATION_UNKNOWN)
+    if not codes:
+        codes.append(ReasonCode.PROTECTED_MARK)
+    decision = (
+        PrivacyDecision.BLOCK
+        if source_classification
+        in {SourceClassification.SECRET_BODY, SourceClassification.PROTECTED_THIRD_PARTY}
+        or h6_decision_floor == PrivacyDecision.BLOCK
+        else PrivacyDecision.LOCAL_ONLY
+    )
+    return _h7_failure(decision, codes)
+
+
+def _select_h7_blocks(
+    blocks: Sequence[DocumentBlock],
+    *,
+    task_kind: TaskKind,
+    budget: TaskRequestBudget,
+    target_block_ids: Sequence[str] | None,
+    context_neighbor_ids: Sequence[str] | None,
+) -> tuple[
+    list[ProjectedTaskBlock],
+    dict[str, str],
+    tuple[str, ...],
+    list[ExcludedFieldRecord],
+    list[str],
+]:
+    by_id = {block.block_id: block for block in blocks if block.block_id}
+    neighbor_set = set(context_neighbor_ids or ())
+    if target_block_ids is None:
+        primary_ids = [bid for bid in by_id if bid not in neighbor_set]
+    else:
+        primary_ids = [str(bid) for bid in target_block_ids]
+    ordered_neighbors = [str(bid) for bid in (context_neighbor_ids or ())]
+    excluded: list[ExcludedFieldRecord] = []
+    projected: list[ProjectedTaskBlock] = []
+    digests: dict[str, str] = {}
+    permitted: list[str] = []
+    included_neighbors: list[str] = []
+
+    for block_id in primary_ids:
+        if block_id in digests:
+            continue
+        block = by_id.get(block_id)
+        if block is None:
+            excluded.append(
+                ExcludedFieldRecord(block_id, "block", ReasonCode.PAYLOAD_MISMATCH)
+            )
+            continue
+        if not _h7_primary_allowed(task_kind, block.block_type):
+            _record_stripped_fields(block, excluded)
+            excluded.append(
+                ExcludedFieldRecord(
+                    block.block_id,
+                    "block",
+                    ReasonCode.MEDIA_FORBIDDEN_IN_PROFILE
+                    if block.block_type == BlockType.FIGURE
+                    else ReasonCode.PAYLOAD_MISMATCH,
+                )
+            )
+            continue
+        _record_stripped_fields(block, excluded)
+        projected_block = _project_task_block(block, is_context_neighbor=False)
+        projected.append(projected_block)
+        digests[block.block_id] = compute_baseline_block_digest(block)
+        permitted.extend(_permitted_refs_for(projected_block))
+
+    for block_id in ordered_neighbors:
+        if block_id in digests:
+            # Primary target wins; never emit the same block twice.
+            continue
+        block = by_id.get(block_id)
+        if block is None:
+            excluded.append(
+                ExcludedFieldRecord(block_id, "block", ReasonCode.PAYLOAD_MISMATCH)
+            )
+            continue
+        if len(included_neighbors) >= budget.max_context_neighbor_blocks:
+            excluded.append(
+                ExcludedFieldRecord(block_id, "block", ReasonCode.CONTENT_LOSS)
+            )
+            continue
+        if block.block_type not in {
+            BlockType.HEADING,
+            BlockType.PARAGRAPH,
+            BlockType.LIST,
+            BlockType.CODE,
+        } or block.table_headers or block.table_rows:
+            excluded.append(
+                ExcludedFieldRecord(block_id, "block", ReasonCode.PAYLOAD_MISMATCH)
+            )
+            continue
+        _record_stripped_fields(block, excluded)
+        projected_block = _project_task_block(block, is_context_neighbor=True)
+        projected.append(projected_block)
+        included_neighbors.append(block_id)
+        permitted.extend(_permitted_refs_for(projected_block))
+
+    return (
+        projected,
+        digests,
+        tuple(dict.fromkeys(permitted)),
+        excluded,
+        included_neighbors,
+    )
+
+
+def build_h7_task_projection(
+    blocks: Sequence[DocumentBlock],
+    *,
+    processing_profile: ProcessingProfile,
+    task_kind: TaskKind,
+    job_id: str,
+    task_id: str,
+    model_id: str,
+    destination_id: str,
+    source_authorization_ref: str,
+    source_classification: SourceClassification,
+    h6_decision_floor: PrivacyDecision,
+    policy_fingerprint: str,
+    validator_profile: str,
+    expiry_utc: str,
+    budget: TaskRequestBudget | None = None,
+    system_prompt: str = DEFAULT_H7_SYSTEM_PROMPT,
+    target_block_ids: Sequence[str] | None = None,
+    context_neighbor_ids: Sequence[str] | None = None,
+    purpose: RequestPurpose = RequestPurpose.RECOGNIZE_BATCH,
+    target_language: str | None = None,
+) -> H7ProjectionBundle:
+    """Build a zero-media H7 B/C task projection and positive-allowlist wire envelope."""
+    failure = _h7_gate_failure(
+        processing_profile, source_classification, h6_decision_floor
+    )
+    if failure is not None:
+        return failure
+    effective_budget = budget or TaskRequestBudget()
+    projected, digests, permitted, excluded, included_neighbors = _select_h7_blocks(
+        blocks,
+        task_kind=task_kind,
+        budget=effective_budget,
+        target_block_ids=target_block_ids,
+        context_neighbor_ids=context_neighbor_ids,
+    )
+    if not projected:
+        return _h7_failure(
+            PrivacyDecision.BLOCK, (ReasonCode.CONTENT_LOSS,), excluded=excluded
+        )
+    if len(projected) > effective_budget.max_blocks_per_request:
+        return _h7_failure(
+            PrivacyDecision.BLOCK,
+            (ReasonCode.DISCLOSURE_BUDGET_EXCEEDED,),
+            excluded=excluded,
+        )
+    char_count = _projected_char_count(projected)
+    tokens_est = (char_count + 3) // 4
+    if (
+        char_count > effective_budget.max_total_chars
+        or tokens_est > effective_budget.max_total_tokens_est
+    ):
+        return _h7_failure(
+            PrivacyDecision.BLOCK,
+            (ReasonCode.DISCLOSURE_BUDGET_EXCEEDED,),
+            excluded=excluded,
+        )
+    try:
+        content = StructuredTaskContent(
+            task_id=task_id,
+            task_kind=task_kind,
+            target_language=target_language,
+            blocks=tuple(projected),
+        )
+        envelope = OpenAIStructuredWireEnvelopeAllowlist(
+            model=model_id,
+            messages=(
+                OpenAIStructuredMessageAllowlist(role="system", content=system_prompt),
+                OpenAIStructuredMessageAllowlist(
+                    role="user", content=content.model_dump_json()
+                ),
+            ),
+            temperature=0.0,
+            response_format=OpenAIStructuredResponseFormatAllowlist(type="json_object"),
+        )
+    except ValueError:
+        return _h7_failure(
+            PrivacyDecision.BLOCK,
+            (ReasonCode.PAYLOAD_MISMATCH,),
+            excluded=excluded,
+        )
+    plan = LocalTaskProjectionPlan(
+        plan_id=task_id,
+        job_id=job_id,
+        source_authorization_ref=source_authorization_ref,
+        source_classification=source_classification,
+        h6_decision_floor=h6_decision_floor,
+        policy_fingerprint=policy_fingerprint,
+        processing_profile=processing_profile,
+        purpose=purpose,
+        task_kind=task_kind,
+        destination_id=destination_id,
+        model_id=model_id,
+        permitted_field_refs=tuple(dict.fromkeys(permitted)),
+        baseline_block_digests=digests,
+        request_budget=effective_budget,
+        cumulative_disclosure_ref=f"{job_id}:{task_id}",
+        validator_profile=validator_profile,
+        expiry_utc=expiry_utc,
+        excluded_refs_and_reasons=tuple(excluded),
+        approved_context_block_ids=tuple(included_neighbors),
+    )
+    return H7ProjectionBundle(
+        decision=PrivacyDecision.ALLOW,
+        reason_codes=(),
+        plan=plan,
+        content=content,
+        wire_envelope=envelope,
+        wire_body_bytes=envelope.model_dump_json().encode("utf-8"),
+        excluded_refs_and_reasons=tuple(excluded),
+    )
+
+
 __all__ = [
     "FigureCropCandidate",
+    "H7ProjectionBundle",
+    "build_h7_task_projection",
     "build_structured_outbound_payload",
     "build_structured_projection",
+    "compute_baseline_block_digest",
 ]

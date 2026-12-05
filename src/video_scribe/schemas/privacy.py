@@ -902,6 +902,24 @@ class StructuredTaskContent(BaseModel):
         return self
 
 
+_SYSTEM_FORBIDDEN_MARKERS: tuple[str, ...] = (
+    "data:image/",
+    "image_url",
+    "file://",
+    "permitted_field_refs",
+    "baseline_block_digests",
+    "cumulative_disclosure_ref",
+    "source_authorization_ref",
+    "excluded_refs_and_reasons",
+)
+_BASE64_IMAGE_MAGIC_RE = re.compile(
+    r"(?:iVBORw0KGgo|/9j/4AAQ|R0lGOD(?:lh|dh)|UklGR[A-Za-z0-9+/]{4,})"
+)
+_LOCAL_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\|/(?:Users|home|var|tmp|etc|mnt|proc)/)"
+)
+
+
 class OpenAIStructuredMessageAllowlist(BaseModel):
     """Strict positive allowlist for one message in a B/C OpenAI wire envelope (FR-04)."""
 
@@ -914,9 +932,30 @@ class OpenAIStructuredMessageAllowlist(BaseModel):
     @classmethod
     def _reject_data_uri_or_blank(cls, value: str) -> str:
         _validate_non_whitespace(value, "content")
-        if "data:image/" in value.lower():
+        lowered = value.lower()
+        if "data:image/" in lowered:
             raise ValueError("B/C structured wire message must not contain data:image/ URIs")
+        if _BASE64_IMAGE_MAGIC_RE.search(value):
+            raise ValueError("B/C structured wire message must not contain raw base64 image data")
         return value
+
+    @model_validator(mode="after")
+    def _enforce_system_message_hygiene(self) -> OpenAIStructuredMessageAllowlist:
+        if self.role == "system":
+            if len(self.content) > 8_192:
+                raise ValueError("B/C structured system message exceeds 8192 char limit")
+            lowered = self.content.lower()
+            for marker in _SYSTEM_FORBIDDEN_MARKERS:
+                if marker in lowered:
+                    raise ValueError(
+                        "B/C structured system message contains forbidden marker "
+                        f"{marker!r} (FR-04)"
+                    )
+            if _LOCAL_PATH_RE.search(self.content):
+                raise ValueError(
+                    "B/C structured system message must not contain local filesystem paths (FR-04)"
+                )
+        return self
 
 
 class OpenAIStructuredResponseFormatAllowlist(BaseModel):
@@ -943,12 +982,11 @@ class OpenAIStructuredWireEnvelopeAllowlist(BaseModel):
         self,
     ) -> OpenAIStructuredWireEnvelopeAllowlist:
         user_messages = [msg for msg in self.messages if msg.role == "user"]
-        if not user_messages:
+        if len(user_messages) != 1:
             raise ValueError(
-                "B/C OpenAIStructuredWireEnvelopeAllowlist requires at least one user message"
+                "B/C OpenAIStructuredWireEnvelopeAllowlist requires exactly one user message"
             )
-        for msg in user_messages:
-            StructuredTaskContent.model_validate_json(msg.content)
+        StructuredTaskContent.model_validate_json(user_messages[0].content)
         return self
 
 

@@ -7,24 +7,28 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from video_scribe.privacy.models import compute_outbound_request_sha256
+from video_scribe.privacy.models import TaskRequestBudget, compute_outbound_request_sha256
 from video_scribe.schemas.document_ir import MergedDocument, NormBBox, PrivacyViewMetadata
 from video_scribe.schemas.privacy import (
     ApprovalDispatchState,
     ApprovedRequest,
     AuthorizationRecord,
+    EvidenceCoverageStatus,
     MarkCategory,
+    PayloadProfile,
     PrivacyDecision,
     PrivacyFinding,
     PrivacyMode,
+    ProcessingProfile,
     ReasonCode,
     RequestPurpose,
     SanitizedArtifactRef,
     SourceClassification,
     SourceRef,
+    ValidationEvidence,
     ValidationResult,
 )
-from video_scribe.state.store import _PRIVACY_INDEXES, JobStore
+from video_scribe.state.store import _PRIVACY_INDEXES, JobStore, StateStoreError
 
 NOW = datetime.now(UTC)
 FINGERPRINT = "a" * 64
@@ -97,7 +101,7 @@ def _approval(**overrides):
 
 def test_schema_v3_creates_all_privacy_tables_and_indexes(tmp_path):
     store = _store(tmp_path)
-    assert store.schema_version() == 6
+    assert store.schema_version() == 7
     connection = sqlite3.connect(store.state_db_path)
     try:
         tables = {
@@ -114,6 +118,7 @@ def test_schema_v3_creates_all_privacy_tables_and_indexes(tmp_path):
             "privacy_validations",
             "privacy_approvals",
             "privacy_audit_events",
+            "privacy_disclosure_state",
         }
         assert expected <= tables
         indexes = {
@@ -132,6 +137,7 @@ def test_schema_v3_creates_all_privacy_tables_and_indexes(tmp_path):
         assert (3, "privacy_shield_tables") in migration_pairs
         assert (4, "privacy_p2_regions_and_boxes") in migration_pairs
         assert (5, "privacy_p3_mapping_version") in migration_pairs
+        assert (7, "privacy_h7_disclosure_state") in migration_pairs
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 0
     finally:
         connection.close()
@@ -397,3 +403,247 @@ def test_schema_v5_mapping_version_monotonic_anti_rollback(tmp_path):
         with pytest.raises(ValueError, match="rollback|>= 1"):
             store.advance_privacy_mapping_version("job_v5", bad)
     assert store.get_privacy_mapping_version("job_v5") == 3
+
+
+def _reserve(
+    store: JobStore,
+    task_id: str,
+    block_ids: list[str],
+    *,
+    chars_delta: int = 0,
+    tokens_est_delta: int = 0,
+    budget: TaskRequestBudget,
+):
+    return store.reserve_privacy_disclosure_budget(
+        job_id="job1",
+        task_id=task_id,
+        processing_profile="structured_only",
+        payload_profile="structured_only",
+        policy_fingerprint=FINGERPRINT,
+        block_ids=block_ids,
+        chars_delta=chars_delta,
+        tokens_est_delta=tokens_est_delta,
+        budget=budget,
+    )
+
+
+def test_schema_v6_to_v7_migration_preserves_existing_rows(tmp_path):
+    path = tmp_path / "job"
+    store = JobStore(path)
+    _job(store)
+    store.close()
+    connection = sqlite3.connect(path / "state.db")
+    try:
+        connection.execute("DROP TABLE privacy_disclosure_state")
+        connection.execute("DELETE FROM schema_migrations WHERE version = 7")
+        connection.execute("PRAGMA user_version = 6")
+        connection.commit()
+    finally:
+        connection.close()
+
+    upgraded = JobStore(path)
+    assert upgraded.schema_version() == 7
+    assert upgraded.load_privacy_job("job1") is not None
+    assert upgraded.load_privacy_disclosure_state("job1")["requests_sent"] == 0
+    connection = sqlite3.connect(path / "state.db")
+    try:
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert "privacy_disclosure_state" in tables
+    finally:
+        connection.close()
+
+
+def test_reserve_disclosure_budget_aggregates_across_task_split(tmp_path):
+    store = _store(tmp_path)
+    budget = TaskRequestBudget(
+        max_requests=2,
+        max_blocks_per_request=2,
+        max_total_blocks=4,
+        max_total_chars=64,
+        max_total_tokens_est=64,
+    )
+    ok, reason, totals = _reserve(store, "t1", ["b1"], budget=budget)
+    assert ok is True and reason == "OK"
+    assert totals["reserved_requests"] == 1
+    ok, reason, totals = _reserve(store, "t2", ["b2"], budget=budget)
+    assert ok is True and totals["reserved_requests"] == 2
+    ok, reason, totals = _reserve(store, "t3", ["b3"], budget=budget)
+    assert ok is False and reason == "max_requests"
+    assert totals["reserved_requests"] == 2
+    store.consume_privacy_disclosure_budget(
+        "job1", "t1", block_ids=["b1"], chars_delta=0, tokens_est_delta=0
+    )
+    state = store.load_privacy_disclosure_state("job1")
+    assert state["task_id"] is None
+    assert state["requests_sent"] == 1
+    assert state["reserved_requests"] == 1
+    assert state["disclosed_block_ids"] == ["b1"]
+
+    block_budget = TaskRequestBudget(
+        max_requests=10,
+        max_blocks_per_request=2,
+        max_total_blocks=3,
+        max_total_chars=64,
+        max_total_tokens_est=64,
+    )
+    ok, _, _ = _reserve(store, "t4", ["b1", "b2"], budget=block_budget)
+    assert ok is True
+    ok, _, _ = _reserve(store, "t5", ["b2", "b3"], budget=block_budget)
+    assert ok is True
+    ok, reason, totals = _reserve(store, "t6", ["b4"], budget=block_budget)
+    assert ok is False and reason == "max_total_blocks"
+    assert totals["total_blocks"] == 3
+
+
+def test_reserve_disclosure_budget_chars_tokens_and_per_request(tmp_path):
+    store = _store(tmp_path)
+    budget = TaskRequestBudget(
+        max_requests=10,
+        max_blocks_per_request=2,
+        max_total_blocks=16,
+        max_total_chars=10,
+        max_total_tokens_est=4,
+    )
+    ok, _, _ = _reserve(store, "t1", ["b1"], chars_delta=6, tokens_est_delta=2, budget=budget)
+    assert ok is True
+    ok, reason, _ = _reserve(store, "t2", ["b2"], chars_delta=6, tokens_est_delta=0, budget=budget)
+    assert ok is False and reason == "max_total_chars"
+    ok, reason, _ = _reserve(store, "t3", ["b3"], chars_delta=0, tokens_est_delta=3, budget=budget)
+    assert ok is False and reason == "max_total_tokens_est"
+    ok, reason, _ = _reserve(store, "t4", ["b4", "b5", "b6"], budget=budget)
+    assert ok is False and reason == "max_blocks_per_request"
+
+    task_state = store.load_privacy_disclosure_state("job1", "t1")
+    assert task_state["task_id"] == "t1"
+    assert task_state["reserved_chars"] == 6
+    assert task_state["reserved_block_ids"] == ["b1"]
+    store.consume_privacy_disclosure_budget(
+        "job1", "t1", block_ids=["b1"], chars_delta=6, tokens_est_delta=2
+    )
+    task_state = store.load_privacy_disclosure_state("job1", "t1")
+    assert task_state["chars_sent"] == 6
+    assert task_state["reserved_chars"] == 0
+    assert task_state["disclosed_block_ids"] == ["b1"]
+
+
+def test_corrupt_persisted_validation_evidence_fails_closed(tmp_path):
+    store = _store(tmp_path)
+    _job(store)
+    evidence = ValidationEvidence(
+        request_sha256=SHA,
+        validation_profile="privacy-validator/v1",
+        validator_versions=("test",),
+        decision=PrivacyDecision.ALLOW,
+        coverage_status=EvidenceCoverageStatus.COMPLETE,
+        expires_at_utc=(NOW + timedelta(hours=1)).isoformat(timespec="seconds"),
+        processing_profile=ProcessingProfile.STRUCTURED_ONLY,
+        payload_profile=PayloadProfile.STRUCTURED_ONLY,
+    )
+    store.save_privacy_validation(_validation(evidence=evidence), job_id="job1")
+    connection = sqlite3.connect(store.state_db_path)
+    try:
+        connection.execute(
+            "UPDATE privacy_validations SET evidence_json = ? WHERE validation_id = ?",
+            ("{not-json", "val1"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    with pytest.raises(StateStoreError):
+        store.load_privacy_validation("val1")
+
+
+def test_release_disclosure_budget_only_returns_reserved_capacity(tmp_path):
+    store = _store(tmp_path)
+    budget = TaskRequestBudget(max_requests=4, max_total_chars=64, max_total_tokens_est=64)
+    ok, _, _ = _reserve(store, "t1", ["b1"], chars_delta=8, tokens_est_delta=2, budget=budget)
+    assert ok is True
+    released = store.release_privacy_disclosure_budget(
+        "job1", "t1", block_ids=["b1"], chars_delta=8, tokens_est_delta=2
+    )
+    assert released["reserved_requests"] == 0
+    assert released["reserved_chars"] == 0
+    assert released["requests_sent"] == 0
+    assert released["disclosed_block_ids"] == []
+
+
+def test_release_preserves_concurrent_overlapping_reservation(tmp_path):
+    store = _store(tmp_path)
+    budget = TaskRequestBudget(
+        max_requests=4,
+        max_blocks_per_request=2,
+        max_total_blocks=8,
+        max_total_chars=64,
+        max_total_tokens_est=64,
+    )
+    ok, _, _ = _reserve(store, "t1", ["b1", "b2"], chars_delta=4, budget=budget)
+    assert ok is True
+    store.save_privacy_dispatch_reservation(
+        "app1",
+        job_id="job1",
+        task_id="t1",
+        block_ids=["b1", "b2"],
+        chars_delta=4,
+        tokens_est_delta=0,
+    )
+    ok, _, _ = _reserve(store, "t1", ["b2", "b3"], chars_delta=4, budget=budget)
+    assert ok is True
+    store.save_privacy_dispatch_reservation(
+        "app2",
+        job_id="job1",
+        task_id="t1",
+        block_ids=["b2", "b3"],
+        chars_delta=4,
+        tokens_est_delta=0,
+    )
+    released = store.release_privacy_disclosure_budget(
+        "job1",
+        "t1",
+        block_ids=["b1", "b2"],
+        chars_delta=4,
+        tokens_est_delta=0,
+        approval_id="app1",
+    )
+    assert released["reserved_requests"] == 1
+    assert released["reserved_blocks"] == 2
+    assert released["reserved_block_ids"] == ["b2", "b3"]
+
+
+def test_stale_dispatching_recovery_commits_reserved_budget(tmp_path):
+    store = _store(tmp_path)
+    _job(store)
+    store.save_privacy_authorization(_auth())
+    store.save_privacy_validation(_validation(), job_id="job1")
+    store.save_privacy_approval(_approval())
+    assert store.transition_approval_state("app1", "ISSUED", "DISPATCHING") is True
+    budget = TaskRequestBudget(
+        max_requests=4, max_total_chars=64, max_total_tokens_est=64
+    )
+    ok, _, _ = _reserve(store, "t1", ["b1"], chars_delta=5, budget=budget)
+    assert ok is True
+    store.save_privacy_dispatch_reservation(
+        "app1",
+        job_id="job1",
+        task_id="t1",
+        block_ids=["b1"],
+        chars_delta=5,
+        tokens_est_delta=0,
+    )
+    recovered = store.recover_stale_dispatching_privacy_approvals(
+        job_id="job1", now_utc=NOW + timedelta(hours=1)
+    )
+    assert recovered == 1
+    approval = store.load_privacy_approval("app1")
+    assert approval is not None
+    assert approval.dispatch_state == ApprovalDispatchState.UNKNOWN_REQUEST_OUTCOME
+    state = store.load_privacy_disclosure_state("job1")
+    assert state["requests_sent"] == 1
+    assert state["disclosed_block_ids"] == ["b1"]
+    assert state["reserved_requests"] == 0
+    assert state["reserved_block_ids"] == []
+
