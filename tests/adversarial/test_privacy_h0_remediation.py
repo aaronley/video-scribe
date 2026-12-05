@@ -740,7 +740,7 @@ def test_z1_ref_pointing_into_z0_directories_is_refused(tmp_path: Path) -> None:
 
 def _key(tmp_path: Path) -> LocalKeyProvider:
     return LocalKeyProvider(
-        key_file_path=tmp_path / "master.key",
+        key_file_path=tmp_path / "keys" / "master.key",
         prefer_keyring=False,
         allow_memory_fallback=False,
     )
@@ -793,7 +793,7 @@ def test_disk_version_floor_prevents_reuse_after_crash(tmp_path: Path) -> None:
 
 def test_mapping_save_rejects_symlinked_lock_file(tmp_path: Path) -> None:
     store = EncryptedMappingStore(
-        tmp_path / "store" / "mappings.enc", job_id="job1", key_provider=_key(tmp_path)
+        tmp_path / "store" / "deep" / "mappings.enc", job_id="job1", key_provider=_key(tmp_path)
     )
     store.path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = store.path.parent / f".{store.path.name}.lock"
@@ -809,7 +809,7 @@ def test_mapping_save_rejects_symlinked_lock_file(tmp_path: Path) -> None:
 
 def test_mapping_save_rejects_symlinked_envelope_path(tmp_path: Path) -> None:
     store = EncryptedMappingStore(
-        tmp_path / "store" / "mappings.enc", job_id="job1", key_provider=_key(tmp_path)
+        tmp_path / "store" / "deep" / "mappings.enc", job_id="job1", key_provider=_key(tmp_path)
     )
     store.path.parent.mkdir(parents=True, exist_ok=True)
     target = tmp_path / "attacker-envelope-target"
