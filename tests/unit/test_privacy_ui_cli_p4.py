@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -210,7 +212,15 @@ def test_privacy_audit_export_rejects_symlink(tmp_path: Path) -> None:
     link = tmp_path / "link.json"
     try:
         link.symlink_to(target)
-    except (OSError, NotImplementedError):
+    except (OSError, NotImplementedError) as exc:
+        if (
+            sys.platform == "win32"
+            and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+        ):
+            pytest.fail(
+                "H-T11 requires Windows symlink privilege when "
+                f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+            )
         pytest.skip("symlinks unavailable on this platform")
     result = CliRunner().invoke(
         app,

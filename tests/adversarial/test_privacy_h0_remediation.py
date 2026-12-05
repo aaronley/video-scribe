@@ -7,6 +7,8 @@ import base64
 import hashlib
 import io
 import json
+import os
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -801,7 +803,15 @@ def test_mapping_save_rejects_symlinked_lock_file(tmp_path: Path) -> None:
     target.write_bytes(b"\0")
     try:
         lock_path.symlink_to(target)
-    except (OSError, NotImplementedError):
+    except (OSError, NotImplementedError) as exc:
+        if (
+            sys.platform == "win32"
+            and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+        ):
+            pytest.fail(
+                "H-T11 requires Windows symlink privilege when "
+                f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+            )
         pytest.skip("symlink creation is unavailable in this environment")
     with pytest.raises(PrivacyKeystoreError, match="symlink"):
         store.save({})
@@ -816,7 +826,15 @@ def test_mapping_save_rejects_symlinked_envelope_path(tmp_path: Path) -> None:
     target.write_bytes(b"{}")
     try:
         store.path.symlink_to(target)
-    except (OSError, NotImplementedError):
+    except (OSError, NotImplementedError) as exc:
+        if (
+            sys.platform == "win32"
+            and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+        ):
+            pytest.fail(
+                "H-T11 requires Windows symlink privilege when "
+                f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+            )
         pytest.skip("symlink creation is unavailable in this environment")
     with pytest.raises(PrivacyKeystoreError, match="symlink"):
         store.save({})

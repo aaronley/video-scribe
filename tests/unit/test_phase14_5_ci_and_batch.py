@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import sys
 import threading
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -226,7 +228,15 @@ def test_resolve_job_dirs_rejects_symlinked_child(tmp_path: Path) -> None:
     link = work_root / "job_link"
     try:
         link.symlink_to(outside, target_is_directory=True)
-    except (OSError, NotImplementedError):  # pragma: no cover - Windows without privilege
+    except (OSError, NotImplementedError) as exc:  # pragma: no cover - Windows without privilege
+        if (
+            sys.platform == "win32"
+            and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+        ):
+            pytest.fail(
+                "H-T11 requires Windows symlink privilege when "
+                f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+            )
         pytest.skip("symlink creation is not permitted on this host")
 
     with pytest.raises(PipelineError, match="escapes work_root"):

@@ -28,6 +28,7 @@ from pydantic import ValidationError
 
 from video_scribe.cancellation import CancelToken, raise_if_cancelled
 from video_scribe.config import PrivacyConfig
+from video_scribe.privacy._shared import is_link_or_reparse
 from video_scribe.privacy._shared import parse_utc_timestamp as _parse_utc
 from video_scribe.privacy.audit import PrivacyAuditLogger
 from video_scribe.privacy.keystore import LocalKeyProvider
@@ -427,7 +428,39 @@ class PrivacyGateway:
                 validated_ips.append(canonical)
         ssl_context: ssl.SSLContext | None = None
         if proxy.ca_bundle_path:
-            ca_path = Path(proxy.ca_bundle_path).expanduser()
+            raw_ca_path = Path(proxy.ca_bundle_path).expanduser()
+            if ".." in raw_ca_path.parts:
+                raise _gateway_error(
+                    "corporate proxy CA bundle path must not contain parent traversal",
+                    ReasonCode.NETWORK_POLICY_VIOLATION,
+                )
+            ca_path = Path(os.path.abspath(str(raw_ca_path)))
+            if is_link_or_reparse(ca_path) or is_link_or_reparse(ca_path.parent):
+                raise _gateway_error(
+                    "corporate proxy CA bundle path must not be a symlink or reparse point",
+                    ReasonCode.NETWORK_POLICY_VIOLATION,
+                )
+            posix_mount_allowlist = (
+                "/",
+                "/var",
+                "/tmp",
+                "/etc",
+                "/private",
+                "/private/var",
+                "/private/tmp",
+                "/private/etc",
+            )
+            ancestor = ca_path.parent.parent
+            while ancestor != ancestor.parent:
+                if os.name == "posix" and str(ancestor) in posix_mount_allowlist:
+                    break
+                if is_link_or_reparse(ancestor):
+                    raise _gateway_error(
+                        "corporate proxy CA bundle ancestor must not be a symlink or reparse point",
+                        ReasonCode.NETWORK_POLICY_VIOLATION,
+                    )
+                ancestor = ancestor.parent
+            max_ca_bytes = 4 * 1024 * 1024
             try:
                 descriptor = os.open(
                     str(ca_path),
@@ -441,16 +474,48 @@ class PrivacyGateway:
                     ReasonCode.NETWORK_POLICY_VIOLATION,
                 ) from exc
             try:
-                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                ca_stat = os.fstat(descriptor)
+                if not stat.S_ISREG(ca_stat.st_mode):
                     raise _gateway_error(
                         "corporate proxy CA bundle is not a regular file",
                         ReasonCode.NETWORK_POLICY_VIOLATION,
                     )
+                if ca_stat.st_size > max_ca_bytes:
+                    raise _gateway_error(
+                        "corporate proxy CA bundle exceeds maximum allowed size",
+                        ReasonCode.NETWORK_POLICY_VIOLATION,
+                    )
+                raw_ca = os.read(descriptor, max_ca_bytes + 1)
+                if len(raw_ca) > max_ca_bytes:
+                    raise _gateway_error(
+                        "corporate proxy CA bundle exceeds maximum allowed size",
+                        ReasonCode.NETWORK_POLICY_VIOLATION,
+                    )
+                while len(raw_ca) < ca_stat.st_size:
+                    chunk = os.read(descriptor, ca_stat.st_size - len(raw_ca))
+                    if not chunk:
+                        break
+                    raw_ca += chunk
             finally:
                 os.close(descriptor)
             try:
-                ssl_context = ssl.create_default_context(cafile=str(ca_path))
-            except (OSError, ssl.SSLError) as exc:
+                ca_text = raw_ca.decode("utf-8")
+                if not ca_text.strip():
+                    raise _gateway_error(
+                        "corporate proxy CA bundle is empty",
+                        ReasonCode.NETWORK_POLICY_VIOLATION,
+                    )
+                ssl_context = ssl.create_default_context(cadata=ca_text)
+            except PrivacyGatewayError:
+                raise
+            except (
+                UnicodeDecodeError,
+                UnicodeEncodeError,
+                TypeError,
+                ValueError,
+                OSError,
+                ssl.SSLError,
+            ) as exc:
                 raise _gateway_error(
                     "corporate proxy CA bundle could not be loaded",
                     ReasonCode.NETWORK_POLICY_VIOLATION,

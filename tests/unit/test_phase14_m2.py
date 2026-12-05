@@ -214,7 +214,15 @@ def test_http_security_json_headers_static_and_atomic_write(tmp_path: Path) -> N
     ):
         try:
             link_path.symlink_to(target)
-        except (OSError, NotImplementedError):
+        except (OSError, NotImplementedError) as exc:
+            if (
+                sys.platform == "win32"
+                and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+            ):
+                pytest.fail(
+                    "H-T11 requires Windows symlink privilege when "
+                    f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+                )
             break
         else:
             req_path = f"/{link_path.relative_to(serve_root).as_posix()}"

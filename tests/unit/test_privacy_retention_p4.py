@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -126,7 +127,15 @@ def test_secure_delete_file_unlinks_symlink_only(tmp_path: Path) -> None:
     link = root / "link.bin"
     try:
         os.symlink(original, link)
-    except OSError:
+    except (OSError, NotImplementedError) as exc:
+        if (
+            sys.platform == "win32"
+            and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+        ):
+            pytest.fail(
+                "H-T11 requires Windows symlink privilege when "
+                f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+            )
         pytest.skip("symlink creation not permitted")
     assert secure_delete_file(link, root=root) == 0
     assert not link.exists()
@@ -143,7 +152,15 @@ def test_secure_delete_file_rejects_symlinked_parent(tmp_path: Path) -> None:
     link = root / "linked"
     try:
         os.symlink(real, link, target_is_directory=True)
-    except OSError:
+    except (OSError, NotImplementedError) as exc:
+        if (
+            sys.platform == "win32"
+            and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+        ):
+            pytest.fail(
+                "H-T11 requires Windows symlink privilege when "
+                f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+            )
         pytest.skip("symlink creation not permitted")
     with pytest.raises(ValueError):
         secure_delete_file(link / "payload.bin", root=root)

@@ -310,3 +310,111 @@ def test_mapping_save_still_works_without_a_junction(tmp_path: Path) -> None:
     entries, version = store.load()
     assert version == 1
     assert entries["[NAME]"]["plaintext"] == "Alice"
+
+
+# ---------------------------------------------------------------------------
+# gateway.py (CA bundle junction parent rejection on Windows)
+# ---------------------------------------------------------------------------
+
+
+def test_gateway_rejects_ca_bundle_behind_junction_parent(
+    tmp_path: Path, make_junction: object
+) -> None:
+    from types import SimpleNamespace
+
+    from video_scribe.config import PrivacyConfig, PrivacyProxyTrustConfig
+    from video_scribe.privacy.gateway import PrivacyGateway
+    from video_scribe.privacy.models import PrivacyGatewayError
+    from video_scribe.schemas.privacy import DestinationTrustClass, PrivacyMode
+    from video_scribe.state.store import JobStore
+
+    real_dir = tmp_path / "real_certs"
+    real_dir.mkdir()
+    real_ca = real_dir / "ca.pem"
+    real_ca.write_text("dummy", encoding="utf-8")
+    link_dir = make_junction(tmp_path / "linked_certs", real_dir)  # type: ignore[operator]
+
+    work_dir = tmp_path / "work" / "job_proxy"
+    store = JobStore(work_dir)
+    gateway = PrivacyGateway(
+        store=store,
+        config=PrivacyConfig(
+            enabled=True,
+            mode=PrivacyMode.STRICT,
+            proxy=PrivacyProxyTrustConfig(
+                mode="corporate_explicit",
+                proxy_url="https://proxy.corp.example:8443",
+                allowed_proxy_hosts=["proxy.corp.example"],
+                ca_bundle_path=str(link_dir / "ca.pem"),
+            ),
+        ),
+        dns_resolver=lambda _host, _port: ["93.184.216.34"],
+    )
+    with pytest.raises(PrivacyGatewayError, match="symlink or reparse point"):
+        gateway._resolve_proxy_spec(
+            SimpleNamespace(trust_class=DestinationTrustClass.APPROVED_CLOUD)  # type: ignore[arg-type]
+        )
+
+
+def test_gateway_rejects_ca_bundle_behind_grandparent_junction(
+    tmp_path: Path, make_junction: object
+) -> None:
+    from types import SimpleNamespace
+
+    from video_scribe.config import PrivacyConfig, PrivacyProxyTrustConfig
+    from video_scribe.privacy.gateway import PrivacyGateway
+    from video_scribe.privacy.models import PrivacyGatewayError
+    from video_scribe.schemas.privacy import DestinationTrustClass, PrivacyMode
+    from video_scribe.state.store import JobStore
+
+    real_root = tmp_path / "real_root"
+    (real_root / "vendor").mkdir(parents=True)
+    (real_root / "vendor" / "ca.pem").write_text("dummy", encoding="utf-8")
+    link_root = make_junction(tmp_path / "linked_root", real_root)  # type: ignore[operator]
+
+    store = JobStore(tmp_path / "work" / "job_proxy_gp")
+    gateway = PrivacyGateway(
+        store=store,
+        config=PrivacyConfig(
+            enabled=True,
+            mode=PrivacyMode.STRICT,
+            proxy=PrivacyProxyTrustConfig(
+                mode="corporate_explicit",
+                proxy_url="https://proxy.corp.example:8443",
+                allowed_proxy_hosts=["proxy.corp.example"],
+                ca_bundle_path=str(link_root / "vendor" / "ca.pem"),
+            ),
+        ),
+        dns_resolver=lambda _host, _port: ["93.184.216.34"],
+    )
+    with pytest.raises(PrivacyGatewayError, match="symlink or reparse point"):
+        gateway._resolve_proxy_spec(
+            SimpleNamespace(trust_class=DestinationTrustClass.APPROVED_CLOUD)  # type: ignore[arg-type]
+        )
+
+
+# ---------------------------------------------------------------------------
+# cli_privacy.py (audit-export junction parent rejection on Windows)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_audit_export_rejects_junction_parent_and_spares_victim(
+    tmp_path: Path, make_junction: object
+) -> None:
+    from video_scribe.cli_privacy import _audit_export_target
+
+    work_root = tmp_path / "work"
+    (work_root / "job_audit").mkdir(parents=True)
+    victim_dir = tmp_path / "outside_victim"
+    victim_dir.mkdir()
+    victim_file = victim_dir / "audit.json"
+    victim_file.write_bytes(b'{"victim":true}')
+    link_dir = make_junction(tmp_path / "linked_out", victim_dir)  # type: ignore[operator]
+
+    with pytest.raises(ValueError, match="symlink or reparse point"):
+        _audit_export_target(
+            link_dir / "audit.json",
+            work_root=work_root,
+            job_id="job_audit",
+        )
+    assert victim_file.read_bytes() == b'{"victim":true}'

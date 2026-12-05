@@ -81,7 +81,22 @@ jobs:
         run: uv run mypy
 
       - name: Test
-        run: uv run pytest tests/unit tests/adversarial tests/integration
+        run: uv run pytest tests/unit tests/adversarial tests/integration -rs
+
+      - name: H-T11 Windows native symlink & NTFS junction gate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          uv run python -c "import os, pathlib, tempfile; d = pathlib.Path(tempfile.mkdtemp()); t = d / 'target.txt'; t.write_text('ok'); l = d / 'link.txt'; os.symlink(t, l); assert l.is_file(), 'symlink unreadable'; print('os.symlink OK')"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error 'H-T11: native Windows symlink creation failed; symlink coverage cannot be proven.'
+            exit 1
+          }
+          $env:VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS = '1'
+          $env:VIDEO_SCRIBE_NO_STUDIO_FALLBACK = '1'
+          uv run pytest tests/adversarial/test_privacy_windows_junctions.py tests/adversarial/test_privacy_windows_symlinks.py tests/adversarial/test_privacy_h0_remediation.py tests/unit/test_privacy_governance_p4.py tests/unit/test_privacy_proxy_p4.py tests/unit/test_privacy_retention_p4.py tests/unit/test_privacy_ui_cli_p4.py tests/unit/test_phase14_5_ci_and_batch.py -v -rs
+          exit $LASTEXITCODE
 
       - name: Synthetic benchmark smoke
         run: uv run video-scribe benchmark --work-dir "${{ runner.temp }}/ci-bench" --json
@@ -91,3 +106,41 @@ jobs:
           uv run python -c "import shutil; shutil.rmtree('dist', ignore_errors=True)"
           uv build --wheel
           uv run python -c "import glob, shutil, sys, zipfile; wheels = glob.glob('dist/*.whl'); assert len(wheels) == 1, wheels; zf = zipfile.ZipFile(wheels[0]); names = zf.namelist(); zf.close(); reqs = ['video_scribe/export/templates/inspection_report.html', 'video_scribe/export/templates/vendor/mermaid.min.js', 'video_scribe/export/templates/vendor/LICENSE-mermaid.txt', 'video_scribe/web/templates/studio.html', 'LICENSE']; hits = {r: [n for n in names if n == r or n.endswith('/' + r)] for r in reqs}; [print(f'{r}: {f}') for r, f in hits.items()]; shutil.rmtree('dist', ignore_errors=True); sys.exit(0 if all(hits.values()) else 1)"
+
+  docker-offline-h-t10:
+    name: H-T10 Docker offline isolation (--network=none)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Build production image
+        run: docker build -t video-scribe:h-t10 .
+
+      - name: Run offline verification (--network=none, read-only rootfs)
+        shell: bash
+        run: |
+          set -o pipefail
+          docker run --rm \
+            --network=none \
+            --read-only \
+            --shm-size=256m \
+            --tmpfs /tmp:rw,size=256m \
+            --tmpfs /home/scribe:rw,uid=10001,gid=10001,mode=0755,size=128m \
+            --tmpfs /data/work:rw,uid=10001,gid=10001,mode=0755,size=512m \
+            --tmpfs /data/output:rw,uid=10001,gid=10001,mode=0755,size=512m \
+            -v "${{ github.workspace }}/scripts/verify_docker_offline_h_t10.py:/opt/h_t10_verify.py:ro" \
+            -v "${{ github.workspace }}/benchmarks:/opt/benchmarks:ro" \
+            -e VIDEO_SCRIBE_H4A_DATA=/opt/benchmarks/h4a \
+            video-scribe:h-t10 \
+            python /opt/h_t10_verify.py --work-dir /data/work/h_t10 --output-dir /data/output/h_t10 \
+            | tee h_t10_report.json
+
+      - name: Upload H-T10 report
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: h-t10-docker-offline-report
+          path: h_t10_report.json

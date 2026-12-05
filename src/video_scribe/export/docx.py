@@ -1090,12 +1090,27 @@ def _add_code(document: _DocxDocumentType, block: DocumentBlock) -> None:
         run.add_text(line)
 
 
-def _add_table(document: _DocxDocumentType, block: DocumentBlock) -> None:
+def _add_table(
+    document: _DocxDocumentType,
+    block: DocumentBlock,
+    *,
+    privacy_mode: bool = False,
+) -> int:
+    blocked_total = 0
+
+    def _clean(value: str) -> str:
+        nonlocal blocked_total
+        if not privacy_mode or not value:
+            return value
+        cleaned, blocked = _strip_external_resources(value)
+        blocked_total += blocked
+        return cleaned
+
     rows = [list(row) for row in block.table_rows]
     width = max([len(block.table_headers), *(len(row) for row in rows)], default=0)
     if width == 0:
-        document.add_paragraph(block.text)
-        return
+        document.add_paragraph(_clean(block.text))
+        return blocked_total
     headers = list(block.table_headers) + [""] * (width - len(block.table_headers))
     table = document.add_table(rows=1, cols=width)
     try:
@@ -1104,14 +1119,15 @@ def _add_table(document: _DocxDocumentType, block: DocumentBlock) -> None:
         pass
     for column, header in enumerate(headers):
         cell = table.rows[0].cells[column]
-        cell.text = header
+        cell.text = _clean(header)
         if cell.paragraphs and cell.paragraphs[0].runs:
             cell.paragraphs[0].runs[0].font.bold = True
     for row in rows:
         padded = row + [""] * (width - len(row))
         cells = table.add_row().cells
         for column, value in enumerate(padded[:width]):
-            cells[column].text = value
+            cells[column].text = _clean(value)
+    return blocked_total
 
 
 def _add_figure(
@@ -1124,10 +1140,14 @@ def _add_figure(
     *,
     mermaid_png: str | None = None,
     render_mermaid: bool = False,
-) -> None:
+    privacy_mode: bool = False,
+) -> int:
+    blocked_caption = 0
     image_path = _resolve_figure_path(block, output, source_assets_dir)
     valid_mermaid = _is_valid_mermaid(block.mermaid_code)
     caption = " ".join(block.text.split())
+    if privacy_mode and caption:
+        caption, blocked_caption = _strip_external_resources(caption)
     label = block.block_id or "(unnamed)"
     mode = options.diagram_mode
     rendered_path = (
@@ -1221,6 +1241,7 @@ def _add_figure(
         for run in paragraph.runs:
             run.italic = True
             run.font.size = Pt(9)
+    return blocked_caption
 
 
 def _add_small_note(document: _DocxDocumentType, text: str) -> None:
@@ -1236,6 +1257,7 @@ def _add_python_docx_toc(
     document_ir: MergedDocument,
     *,
     skip_opening_h1_index: int | None,
+    privacy_mode: bool = False,
 ) -> None:
     entries: list[tuple[int, str]] = []
     for idx, block in enumerate(document_ir.blocks):
@@ -1247,6 +1269,8 @@ def _add_python_docx_toc(
         if level > 4:
             continue
         label = format_heading_text(block).strip()
+        if privacy_mode and label:
+            label, _ = _strip_external_resources(label)
         if label:
             entries.append((level, label))
     if not entries:
@@ -1274,11 +1298,22 @@ def _build_python_docx(
     mermaid_png_map: Mapping[int, str] | None = None,
     render_mermaid: bool = False,
     include_toc: bool = False,
+    privacy_mode: bool = False,
 ) -> None:
+    blocked_resources = 0
+
+    def _sanitize_text(value: str) -> str:
+        nonlocal blocked_resources
+        if not privacy_mode or not value:
+            return value
+        cleaned, blocked = _strip_external_resources(value)
+        blocked_resources += blocked
+        return cleaned
+
     document = DocxDocument()
     _configure_styles(document)
 
-    title = " ".join(document_ir.title.split())
+    title = _sanitize_text(" ".join(document_ir.title.split()))
     prepended_title = should_prepend_title(document_ir)
     if prepended_title:
         document.add_heading(title, level=1)
@@ -1305,7 +1340,12 @@ def _build_python_docx(
 
     toc_inserted = False
     if include_toc and (prepended_title or opening_h1_index is None):
-        _add_python_docx_toc(document, document_ir, skip_opening_h1_index=opening_h1_index)
+        _add_python_docx_toc(
+            document,
+            document_ir,
+            skip_opening_h1_index=opening_h1_index,
+            privacy_mode=privacy_mode,
+        )
         toc_inserted = True
 
     png_map = mermaid_png_map or {}
@@ -1313,16 +1353,19 @@ def _build_python_docx(
     for block_index, block in enumerate(document_ir.blocks):
         if block.block_type == BlockType.HEADING:
             level = max(1, min(6, block.heading_level or 2))
-            heading_line = format_heading_text(block)
+            heading_line = _sanitize_text(format_heading_text(block))
             if heading_line:
                 document.add_heading(heading_line, level=level)
             if include_toc and not toc_inserted and block_index == opening_h1_index:
                 _add_python_docx_toc(
-                    document, document_ir, skip_opening_h1_index=opening_h1_index
+                    document,
+                    document_ir,
+                    skip_opening_h1_index=opening_h1_index,
+                    privacy_mode=privacy_mode,
                 )
                 toc_inserted = True
         elif block.block_type == BlockType.PARAGRAPH:
-            document.add_paragraph(block.text.strip())
+            document.add_paragraph(_sanitize_text(block.text.strip()))
         elif block.block_type == BlockType.LIST:
             for line in _render_list(block.text).splitlines():
                 body = line.strip()
@@ -1335,10 +1378,13 @@ def _build_python_docx(
                 if not body:
                     continue
                 document.add_paragraph(
-                    body, style="List Number" if numeric else "List Bullet"
+                    _sanitize_text(body),
+                    style="List Number" if numeric else "List Bullet",
                 )
         elif block.block_type == BlockType.TABLE:
-            _add_table(document, block)
+            blocked_resources += _add_table(
+                document, block, privacy_mode=privacy_mode
+            )
         elif block.block_type == BlockType.CODE:
             _add_code(document, block)
         elif block.block_type == BlockType.EQUATION:
@@ -1354,7 +1400,7 @@ def _build_python_docx(
             run.font.name = "Cambria Math"
             run.italic = True
         elif block.block_type == BlockType.FIGURE:
-            _add_figure(
+            blocked_resources += _add_figure(
                 document,
                 block,
                 options,
@@ -1363,16 +1409,17 @@ def _build_python_docx(
                 warnings,
                 mermaid_png=png_map.get(block_index),
                 render_mermaid=render_mermaid,
+                privacy_mode=privacy_mode,
             )
         elif block.block_type == BlockType.CALLOUT:
             paragraph = document.add_paragraph()
             _apply_callout_properties(paragraph._p.get_or_add_pPr())
-            run = paragraph.add_run(f"Note: {block.text.strip()}")
+            run = paragraph.add_run(f"Note: {_sanitize_text(block.text.strip())}")
             run.italic = True
         elif block.block_type == BlockType.FOOTNOTE:
             footnote_index += 1
             paragraph = document.add_paragraph()
-            run = paragraph.add_run(f"{footnote_index}. {block.text.strip()}")
+            run = paragraph.add_run(f"{footnote_index}. {_sanitize_text(block.text.strip())}")
             run.font.size = Pt(8)
 
         if block.redaction_uncertain:
@@ -1388,6 +1435,10 @@ def _build_python_docx(
                 f"frames={','.join(block.provenance.frame_ids[:3])}",
             )
 
+    if blocked_resources:
+        warnings.append(
+            f"Privacy Shield blocked {blocked_resources} external resource reference(s)"
+        )
     document.save(str(target))
 
 
@@ -1462,7 +1513,11 @@ def export_docx(
             ):
                 raw_markdown = Path(markdown_path).read_text(encoding="utf-8")
                 if effective_privacy_mode:
-                    raw_markdown, _blocked = _strip_external_resources(raw_markdown)
+                    raw_markdown, blocked_count = _strip_external_resources(raw_markdown)
+                    if blocked_count:
+                        warnings.append(
+                            f"Privacy Shield blocked {blocked_count} external resource reference(s)"
+                        )
                 banner = privacy_view_banner_text(doc)
                 if banner and banner not in raw_markdown:
                     raw_markdown = _inject_privacy_banner(raw_markdown, banner)
@@ -1538,6 +1593,7 @@ def export_docx(
         mermaid_png_map=png_map,
         render_mermaid=effective_render_mermaid,
         include_toc=include_toc,
+        privacy_mode=effective_privacy_mode,
     )
     return ExportArtifact(
         format=ExportFormat.DOCX,

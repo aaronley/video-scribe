@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -112,7 +113,15 @@ def test_dangling_system_symlink_locks_and_never_falls_back(
     system_path = tmp_path / "org_policy.yaml"
     try:
         system_path.symlink_to(tmp_path / "missing_target.yaml")
-    except (OSError, NotImplementedError):
+    except (OSError, NotImplementedError) as exc:
+        if (
+            sys.platform == "win32"
+            and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+        ):
+            pytest.fail(
+                "H-T11 requires Windows symlink privilege when "
+                f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+            )
         pytest.skip("symlink creation is not permitted on this platform")
     env_path = _write_policy(tmp_path, "privacy:\n  mode: strict\n", name="env.yaml")
     monkeypatch.setattr(config_module, "org_policy_readonly_path", lambda: system_path)
@@ -242,7 +251,15 @@ def test_target_symlink_is_rejected(tmp_path: Path) -> None:
     link = tmp_path / "link.yaml"
     try:
         link.symlink_to(real)
-    except (OSError, NotImplementedError):
+    except (OSError, NotImplementedError) as exc:
+        if (
+            sys.platform == "win32"
+            and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+        ):
+            pytest.fail(
+                "H-T11 requires Windows symlink privilege when "
+                f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+            )
         pytest.skip("symlink creation is not permitted on this platform")
 
     _, status = load_active_org_policy_with_status(link)

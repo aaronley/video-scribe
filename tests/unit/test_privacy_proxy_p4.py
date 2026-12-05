@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -376,6 +377,33 @@ def test_invalid_ca_bundle_blocks_egress(tmp_path: Path) -> None:
         _resolve(gateway)
 
 
+def test_valid_pem_ca_bundle_loads_via_cadata(tmp_path: Path) -> None:
+    import certifi
+
+    src_pem = Path(certifi.where()).read_text(encoding="utf-8")
+    ca_file = tmp_path / "valid_ca.pem"
+    ca_file.write_text(src_pem, encoding="utf-8")
+    gateway = _gateway(
+        tmp_path,
+        config=PrivacyConfig(proxy=_corporate(ca_bundle_path=str(ca_file))),
+    )
+    spec = _resolve(gateway, ["8.8.8.8"])
+    assert spec is not None
+    assert spec.ssl_context is not None
+    assert spec.ssl_context.cert_store_stats()["x509_ca"] >= 1
+
+
+def test_non_ascii_utf8_ca_bundle_raises_gateway_error(tmp_path: Path) -> None:
+    ca_file = tmp_path / "non_ascii_ca.pem"
+    ca_file.write_text("证书不是有效的PEM", encoding="utf-8")
+    gateway = _gateway(
+        tmp_path,
+        config=PrivacyConfig(proxy=_corporate(ca_bundle_path=str(ca_file))),
+    )
+    with pytest.raises(PrivacyGatewayError):
+        _resolve(gateway)
+
+
 def test_missing_ca_bundle_blocks_egress(tmp_path: Path) -> None:
     gateway = _gateway(
         tmp_path,
@@ -394,7 +422,15 @@ def test_symlinked_ca_bundle_blocks_egress(tmp_path: Path) -> None:
     link = tmp_path / "ca.pem"
     try:
         os.symlink(real, link)
-    except OSError:
+    except (OSError, NotImplementedError) as exc:
+        if (
+            sys.platform == "win32"
+            and os.environ.get("VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS") == "1"
+        ):
+            pytest.fail(
+                "H-T11 requires Windows symlink privilege when "
+                f"VIDEO_SCRIBE_REQUIRE_WINDOWS_SYMLINKS=1: {exc}"
+            )
         pytest.skip("symlink creation not permitted")
     gateway = _gateway(
         tmp_path,

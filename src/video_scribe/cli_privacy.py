@@ -659,13 +659,28 @@ def cleanup(
 def _audit_export_target(
     output: Path, *, work_root: Path, job_id: str
 ) -> Path:
-    target = Path(output).expanduser()
-    if target.is_symlink():
-        raise ValueError("refusing to write audit export through a symlink")
+    raw_target = Path(output).expanduser()
+    target = Path(os.path.abspath(str(raw_target)))
+    if is_link_or_reparse(target):
+        raise ValueError("refusing to write audit export through a symlink or reparse point")
+    posix_mount_allowlist = (
+        "/",
+        "/var",
+        "/tmp",
+        "/etc",
+        "/private",
+        "/private/var",
+        "/private/tmp",
+        "/private/etc",
+    )
     current = target.parent
     while True:
-        if current.is_symlink():
-            raise ValueError("refusing to write audit export through a symlink")
+        if os.name == "posix" and str(current) in posix_mount_allowlist:
+            break
+        if is_link_or_reparse(current):
+            raise ValueError(
+                "refusing to write audit export through a symlink or reparse point"
+            )
         if current.parent == current:
             break
         current = current.parent
