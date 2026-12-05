@@ -53,6 +53,9 @@ _NUMERIC_RE = re.compile(
 )
 _PLACEHOLDER_RE = re.compile(r"\[([A-Z][A-Z0-9_]*_\d{3,})\]")
 _SYMBOL_RE = re.compile(r"\\[A-Za-z]+|==|!=|<=|>=|=>|->|<-|[+\-*/=<>^]")
+_MODEL_DERIVED_KINDS = frozenset(
+    {"equation_explanation", "summary_or_translation", "chart_description"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,6 +326,18 @@ def merge_structured_task_result(
             change.expected_baseline_sha256
         ) or compute_baseline_block_digest(baseline) != change.expected_baseline_sha256:
             rejected.append(_decision(change, status="rejected", reason="stale_baseline"))
+            continue
+        if (
+            change.change_kind in _MODEL_DERIVED_KINDS
+            and not change.is_model_derived
+        ):
+            rejected.append(
+                _decision(
+                    change,
+                    status="rejected",
+                    reason="model_derived_required",
+                )
+            )
             continue
         if _has_injection(change.rationale):
             rejected.append(

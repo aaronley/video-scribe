@@ -439,7 +439,7 @@ def parse_common_job_options(
     watermark = str(payload.get("watermark_attenuation") or "").strip().lower() or None
     if watermark is not None and watermark not in {"off", "auto", "on"}:
         raise ValueError(f"Invalid watermark attenuation {watermark!r}")
-    return {
+    options = {
         "formats": parsed_formats,
         "lang": lang_raw,
         "enhance": enhance,
@@ -449,6 +449,9 @@ def parse_common_job_options(
         "api_key": api_key,
         "watermark_attenuation": watermark,
     }
+    for _key in ("privacy_mode", "privacy_policy", "processing_profile"):
+        options[_key] = payload.get(_key)
+    return options
 
 
 def _resolve_batch_collection_source(

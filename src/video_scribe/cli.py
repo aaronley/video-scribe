@@ -92,6 +92,7 @@ def _pipeline(
     privacy_policy: Path | None = None,
     privacy_auth: Path | None = None,
     watermark_attenuation: str | None = None,
+    processing_profile: str | None = None,
     local_ocr: str = "auto",
 ) -> VideoScribePipeline:
     """Build a pipeline whose progress lines stay off stdout when JSON is requested."""
@@ -99,7 +100,13 @@ def _pipeline(
     base = _load_config(config_path, recognition_overrides=recognition_overrides)
     privacy_overrides: dict[str, object] | None = None
     privacy_authorization = None
-    if privacy_mode or privacy_policy or privacy_auth or watermark_attenuation is not None:
+    if (
+        privacy_mode
+        or privacy_policy
+        or privacy_auth
+        or watermark_attenuation is not None
+        or processing_profile is not None
+    ):
         try:
             effective = resolve_cli_privacy_config(
                 base,
@@ -107,6 +114,7 @@ def _pipeline(
                 privacy_policy=privacy_policy,
                 privacy_auth=privacy_auth,
                 watermark_attenuation=watermark_attenuation,
+                processing_profile=processing_profile,
             )
         except ValueError as exc:
             stderr_console.print(f"[bold red]Config error:[/bold red] {exc}")
@@ -326,6 +334,13 @@ def extract(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="Privacy processing profile (A/B/C/D).",
+        ),
+    ] = None,
     local_ocr: Annotated[
         str,
         typer.Option("--local-ocr", help="Local offline OCR: off, auto, on"),
@@ -355,6 +370,7 @@ def extract(
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
+        processing_profile=processing_profile,
         local_ocr=local_ocr,
     )
     _apply_export_formats(pipeline, parsed_formats)
@@ -514,6 +530,13 @@ def extract_images(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="Privacy processing profile (A/B/C/D).",
+        ),
+    ] = None,
     local_ocr: Annotated[
         str,
         typer.Option("--local-ocr", help="Local offline OCR: off, auto, on"),
@@ -545,6 +568,7 @@ def extract_images(
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
+        processing_profile=processing_profile,
         local_ocr=local_ocr,
     )
     _apply_export_formats(pipeline, parsed_formats)
@@ -705,6 +729,13 @@ def resume(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="Privacy processing profile (A/B/C/D).",
+        ),
+    ] = None,
     local_ocr: Annotated[
         str,
         typer.Option("--local-ocr", help="Local offline OCR: off, auto, on"),
@@ -722,6 +753,7 @@ def resume(
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
+        processing_profile=processing_profile,
         local_ocr=local_ocr,
     )
     _apply_export_formats(pipeline, parsed_formats)
@@ -786,6 +818,13 @@ def import_batches_command(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="Privacy processing profile (A/B/C/D).",
+        ),
+    ] = None,
 ) -> None:
     """Import externally recognized batches and stitch/export without a VLM."""
     enhance_value = _parse_enhance(enhance)
@@ -795,6 +834,7 @@ def import_batches_command(
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
+        processing_profile=processing_profile,
     )
     try:
         import_kwargs: dict[str, object] = {
@@ -882,10 +922,30 @@ def export_command(
             ),
         ),
     ] = None,
+    privacy_mode: Annotated[
+        str | None,
+        typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
+    ] = None,
+    privacy_policy: Annotated[
+        Path | None, typer.Option("--privacy-policy", help="Privacy policy YAML")
+    ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="Privacy processing profile (A/B/C/D).",
+        ),
+    ] = None,
 ) -> None:
     """Re-export a stored merged document offline (no video or VLM calls)."""
     enhance_value = _parse_enhance(enhance)
-    app_config = _load_config(config)
+    pipeline = _pipeline(
+        config,
+        privacy_mode=privacy_mode,
+        privacy_policy=privacy_policy,
+        processing_profile=processing_profile,
+    )
+    app_config = pipeline.config
     try:
         summary = app_config.export
         if formats:
@@ -910,10 +970,6 @@ def export_command(
     except ValueError as exc:
         console.print(f"[bold red]Error:[/bold red] {exc}")
         raise typer.Exit(code=2) from None
-    pipeline = VideoScribePipeline(
-        app_config,
-        progress=lambda message: console.print(f"[dim]{message}[/dim]"),
-    )
     try:
         result = pipeline.re_export(
             job_id,
@@ -985,6 +1041,20 @@ def report_command(
             help="With --serve, do not automatically open the browser",
         ),
     ] = False,
+    privacy_mode: Annotated[
+        str | None,
+        typer.Option("--privacy-mode", help="Privacy Shield mode: standard, strict, offline"),
+    ] = None,
+    privacy_policy: Annotated[
+        Path | None, typer.Option("--privacy-policy", help="Privacy policy YAML")
+    ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="Privacy processing profile (A/B/C/D).",
+        ),
+    ] = None,
 ) -> None:
     """Render the offline interactive HTML inspection report (no video or VLM calls)."""
 
@@ -1005,7 +1075,13 @@ def report_command(
     if port < 0 or port > 65535:
         usage_error(f"Invalid --port {port}; expected an integer between 0 and 65535")
 
-    pipeline = _pipeline(config, progress_to_stderr=as_json)
+    pipeline = _pipeline(
+        config,
+        progress_to_stderr=as_json,
+        privacy_mode=privacy_mode,
+        privacy_policy=privacy_policy,
+        processing_profile=processing_profile,
+    )
     resolved_work_dir: Path | None = None
     served_job_id: str | None = None
     try:
@@ -1224,6 +1300,13 @@ def revise_command(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="Privacy processing profile (A/B/C/D).",
+        ),
+    ] = None,
     local_ocr: Annotated[
         str,
         typer.Option("--local-ocr", help="Local offline OCR: off, auto, on"),
@@ -1287,6 +1370,7 @@ def revise_command(
         or privacy_policy
         or privacy_auth
         or watermark_attenuation is not None
+        or processing_profile is not None
         or app_config.privacy.enabled
         or app_config.privacy.org_policy_locked_failure
     ):
@@ -1299,6 +1383,7 @@ def revise_command(
                 privacy_policy=privacy_policy,
                 privacy_auth=privacy_auth,
                 watermark_attenuation=watermark_attenuation,
+                processing_profile=processing_profile,
             )
         except ValueError as exc:
             stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
@@ -1509,6 +1594,13 @@ def check_vlm_command(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="Privacy processing profile (A/B/C/D).",
+        ),
+    ] = None,
 ) -> None:
     """Check that the configured VLM endpoint is reachable and serves the model."""
     provider_value = _parse_provider(provider)
@@ -1523,6 +1615,7 @@ def check_vlm_command(
         or privacy_policy
         or privacy_auth
         or watermark_attenuation is not None
+        or processing_profile is not None
         or app_config.privacy.enabled
         or app_config.privacy.org_policy_locked_failure
     ):
@@ -1535,6 +1628,7 @@ def check_vlm_command(
                 privacy_policy=privacy_policy,
                 privacy_auth=privacy_auth,
                 watermark_attenuation=watermark_attenuation,
+                processing_profile=processing_profile,
             )
         except ValueError as exc:
             stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
@@ -1559,7 +1653,11 @@ def check_vlm_command(
         if diag.get("ok"):
             raise typer.Exit(code=0)
         raise typer.Exit(
-            code=EXIT_LOCAL_ONLY if diag.get("code") == "OFFLINE_MODE" else EXIT_BLOCKED
+            code=(
+                EXIT_LOCAL_ONLY
+                if diag.get("code") in {"OFFLINE_MODE", "LOCAL_ONLY"}
+                else EXIT_BLOCKED
+            )
         )
     result = check_vlm_endpoint(app_config.recognition, timeout_sec=timeout)
     ok = result.configured and result.reachable and result.model_found is not False
@@ -1788,6 +1886,13 @@ def batch_extract_command(
             help="Watermark attenuation: off, auto, on",
         ),
     ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="Privacy processing profile (A/B/C/D).",
+        ),
+    ] = None,
 ) -> None:
     """Batch-extract a mixed directory of videos and photo folders into one unified document."""
     enhance_value = _parse_enhance(enhance)
@@ -1840,6 +1945,7 @@ def batch_extract_command(
         privacy_policy=privacy_policy,
         privacy_auth=privacy_auth,
         watermark_attenuation=watermark_attenuation,
+        processing_profile=processing_profile,
     )
     export_opts = (
         pipeline.config.export.model_copy(update={"formats": parsed_formats})

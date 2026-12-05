@@ -6,6 +6,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +15,7 @@ from PIL import Image
 
 from video_scribe.config import PrivacyConfig
 from video_scribe.privacy._shared import tighten_decision as _tighten
+from video_scribe.privacy.cross_page_risk import analyze_cross_page_risk
 from video_scribe.privacy.models import (
     AuthorizedFigureCrop,
     ExcludedFieldRecord,
@@ -31,9 +33,19 @@ from video_scribe.privacy.semantic_engines import (
     CompositeSemanticDetector,
     SemanticDetectionContext,
 )
+from video_scribe.privacy.subtitle_privacy import (
+    LocalAudioSanitizationResult,
+    SubtitleSanitizationResult,
+    sanitize_subtitle_cues,
+)
 from video_scribe.privacy.visual_detector import inspect_cropped_figure_z1
 from video_scribe.recognition.prompts import build_structured_projection_prompt
-from video_scribe.schemas.document_ir import BlockType, DocumentBlock, NormBBox
+from video_scribe.schemas.document_ir import (
+    BlockType,
+    DocumentBlock,
+    NormBBox,
+    ProvenanceRef,
+)
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     OpenAIStructuredMessageAllowlist,
@@ -41,6 +53,7 @@ from video_scribe.schemas.privacy import (
     OpenAIStructuredWireEnvelopeAllowlist,
     PrivacyDecision,
     PrivacyFinding,
+    PrivacyMode,
     ProcessingProfile,
     ProjectedTaskBlock,
     ReasonCode,
@@ -48,6 +61,7 @@ from video_scribe.schemas.privacy import (
     SourceClassification,
     SourceRef,
     StructuredTaskContent,
+    SupportStatus,
     TaskKind,
 )
 
@@ -540,6 +554,10 @@ def _project_task_block(
     block: DocumentBlock,
     *,
     is_context_neighbor: bool,
+    symbol_definitions: Mapping[str, str] | None = None,
+    chart_nodes: Sequence[str] = (),
+    chart_edges: Sequence[tuple[str, str, str]] = (),
+    chart_series_labels: Sequence[str] = (),
 ) -> ProjectedTaskBlock:
     if is_context_neighbor:
         return ProjectedTaskBlock(
@@ -566,6 +584,10 @@ def _project_task_block(
         table_headers=tuple(block.table_headers),
         table_rows=tuple(tuple(row) for row in block.table_rows),
         equation_display=block.equation_display,
+        symbol_definitions=dict(symbol_definitions or {}),
+        chart_nodes=tuple(chart_nodes),
+        chart_edges=tuple(chart_edges),
+        chart_series_labels=tuple(chart_series_labels),
         ocr_confidence=block.confidence,
         is_context_neighbor=is_context_neighbor,
         redaction_uncertain=block.redaction_uncertain,
@@ -588,9 +610,18 @@ def _permitted_refs_for(block: ProjectedTaskBlock) -> tuple[str, ...]:
         refs.append(f"{block.block_id}:code")
     if block.table_headers or block.table_rows:
         refs.append(f"{block.block_id}:table")
-    if block.equation_display or block.block_type == BlockType.EQUATION:
+    if (
+        block.equation_display
+        or block.block_type == BlockType.EQUATION
+        or block.symbol_definitions
+    ):
         refs.append(f"{block.block_id}:equation")
-    if block.block_type == BlockType.FIGURE:
+    if (
+        block.block_type == BlockType.FIGURE
+        or block.chart_nodes
+        or block.chart_edges
+        or block.chart_series_labels
+    ):
         refs.append(f"{block.block_id}:chart")
     return tuple(refs)
 
@@ -602,6 +633,10 @@ def _projected_char_count(blocks: Sequence[ProjectedTaskBlock]) -> int:
         total += len(block.code_language or "")
         total += sum(len(cell) for cell in block.table_headers)
         total += sum(len(cell) for row in block.table_rows for cell in row)
+        total += sum(len(key) + len(value) for key, value in block.symbol_definitions.items())
+        total += sum(len(item) for item in block.chart_nodes)
+        total += sum(len(item) for edge in block.chart_edges for item in edge)
+        total += sum(len(item) for item in block.chart_series_labels)
     return total
 
 
@@ -625,6 +660,204 @@ def _record_stripped_fields(
                 ReasonCode.RESIDUAL_SENSITIVE_CONTENT,
             )
         )
+
+
+_MERMAID_EDGE_RE = re.compile(
+    r"(?P<src>[A-Za-z_][\w.-]*)\s*(?:\[[^\]]*\]|\([^)]*\)|\{[^}]*\})?\s*"
+    r"-->\s*(?:\|(?P<label>[^|]*)\|\s*)?"
+    r"(?P<dst>[A-Za-z_][\w.-]*)\s*(?:\[[^\]]*\]|\([^)]*\)|\{[^}]*\})?"
+)
+_MERMAID_NODE_RE = re.compile(
+    r"(?P<id>[A-Za-z_][\w.-]*)\s*"
+    r"(?:\[\s*\"?(?P<square>[^\"\]]*)\"?\s*\]"
+    r"|\(\s*\"?(?P<round>[^\")]*)\"?\s*\)"
+    r"|\{\s*\"?(?P<curly>[^\"}]*)\"?\s*\})"
+)
+_MERMAID_SKIP_PREFIXES = (
+    "%%",
+    "graph",
+    "flowchart",
+    "subgraph",
+    "end",
+    "direction",
+    "classdef",
+    "class ",
+    "style",
+    "linkstyle",
+    "click",
+)
+
+
+def _mapping_value(source: Any, key: str) -> Any:
+    if isinstance(source, Mapping):
+        return source.get(key)
+    return getattr(source, key, None)
+
+
+def _parse_mermaid_chart(
+    mermaid: str,
+) -> tuple[tuple[str, ...], tuple[tuple[str, str, str], ...]]:
+    """Best-effort deterministic flowchart node/edge extraction (labels only)."""
+    labels: dict[str, str] = {}
+    order: list[str] = []
+    edges: list[tuple[str, str, str]] = []
+
+    def register(node_id: str, label: str | None = None) -> str:
+        if node_id not in order:
+            order.append(node_id)
+        if label:
+            cleaned = label.strip().strip('"').strip()
+            if cleaned:
+                labels[node_id] = cleaned
+        return node_id
+
+    for raw_line in str(mermaid or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith(_MERMAID_SKIP_PREFIXES):
+            continue
+        for match in _MERMAID_NODE_RE.finditer(line):
+            label = (
+                match.group("square")
+                or match.group("round")
+                or match.group("curly")
+                or ""
+            )
+            register(match.group("id"), label)
+        edge = _MERMAID_EDGE_RE.search(line)
+        if edge is not None:
+            src = register(edge.group("src"))
+            dst = register(edge.group("dst"))
+            edge_label = (edge.group("label") or "").strip().strip('"').strip()
+            edges.append((labels.get(src, src), edge_label, labels.get(dst, dst)))
+
+    nodes = tuple(labels.get(node_id, node_id) for node_id in order)
+    return nodes, tuple(edges)
+
+
+def _chart_fields(
+    block: DocumentBlock, structures: Mapping[str, Any] | None
+) -> tuple[tuple[str, ...], tuple[tuple[str, str, str], ...], tuple[str, ...]]:
+    structure = (structures or {}).get(block.block_id)
+    nodes: tuple[str, ...] = ()
+    edges: tuple[tuple[str, str, str], ...] = ()
+    series: tuple[str, ...] = ()
+    if structure is not None:
+        raw_nodes = _mapping_value(structure, "chart_nodes") or ()
+        nodes = tuple(str(item) for item in raw_nodes)
+        raw_edges = _mapping_value(structure, "chart_edges") or ()
+        edges = tuple(
+            (str(edge[0]), str(edge[1]), str(edge[2]))
+            for edge in raw_edges
+            if isinstance(edge, Sequence) and len(edge) == 3
+        )
+        raw_series = _mapping_value(structure, "chart_series_labels") or ()
+        series = tuple(str(item) for item in raw_series)
+    if not (nodes or edges or series) and block.mermaid_code:
+        nodes, edges = _parse_mermaid_chart(block.mermaid_code)
+    return nodes, edges, series
+
+
+def _sanitize_projected_blocks(
+    projected: Sequence[ProjectedTaskBlock],
+    *,
+    job_id: str,
+    privacy_config: PrivacyConfig | None,
+    pseudonymizer: Pseudonymizer | None,
+) -> tuple[list[ProjectedTaskBlock], list[PrivacyFinding]] | H7ProjectionBundle:
+    """Pseudonymize H7 text/symbol payloads and fail closed on credential bodies."""
+    detector = CompositeSemanticDetector()
+    context = (
+        _semantic_context_from_config(privacy_config)
+        if privacy_config is not None
+        else SemanticDetectionContext()
+    )
+    active = pseudonymizer
+    if active is None:
+        active = Pseudonymizer(job_id=job_id, scope="job", reversible=False)
+    findings: list[PrivacyFinding] = []
+    sanitized: list[ProjectedTaskBlock] = []
+
+    def clean(value: str, block_id: str) -> str:
+        if not value:
+            return value
+        found = detector.detect_text_findings(
+            value,
+            source=SourceRef(job_id=job_id, source_id=block_id),
+            context=context,
+        )
+        findings.extend(found)
+        return active.pseudonymize_text(value, found, preserve_syntax=True)
+
+    try:
+        for block in projected:
+            text = clean(block.text, block.block_id)
+            symbols: dict[str, str] = {}
+            for key, value in block.symbol_definitions.items():
+                symbols[clean(key, block.block_id)] = clean(value, block.block_id)
+            chart_nodes = tuple(
+                clean(node, block.block_id) for node in block.chart_nodes
+            )
+            chart_edges = tuple(
+                tuple(clean(item, block.block_id) for item in edge)
+                for edge in block.chart_edges
+            )
+            chart_series_labels = tuple(
+                clean(label, block.block_id) for label in block.chart_series_labels
+            )
+            sanitized.append(
+                block.model_copy(
+                    update={
+                        "text": text,
+                        "symbol_definitions": symbols,
+                        "chart_nodes": chart_nodes,
+                        "chart_edges": chart_edges,
+                        "chart_series_labels": chart_series_labels,
+                    }
+                )
+            )
+    except PrivacyPolicyError as exc:
+        return _h7_failure(exc.decision or PrivacyDecision.BLOCK, exc.reason_codes)
+    return sanitized, findings
+
+
+def _cross_page_floor(
+    projected: Sequence[ProjectedTaskBlock],
+    findings: Sequence[PrivacyFinding],
+    *,
+    job_id: str,
+    policy_fingerprint: str,
+) -> H7ProjectionBundle | None:
+    def combined_text(block: ProjectedTaskBlock) -> str:
+        parts = [block.text, *block.table_headers]
+        parts.extend(cell for row in block.table_rows for cell in row)
+        parts.extend(block.symbol_definitions)
+        parts.extend(block.symbol_definitions.values())
+        parts.extend(block.chart_nodes)
+        parts.extend(item for edge in block.chart_edges for item in edge)
+        parts.extend(block.chart_series_labels)
+        return "\n".join(part for part in parts if part)
+
+    blocks = [
+        DocumentBlock(
+            block_id=block.block_id,
+            block_type=block.block_type,
+            text=combined_text(block),
+        )
+        for block in projected
+    ]
+    digest = hashlib.sha256(
+        "\n".join(block.text for block in blocks).encode("utf-8")
+    ).hexdigest()
+    report = analyze_cross_page_risk(
+        blocks,
+        findings,
+        policy_fingerprint=policy_fingerprint,
+        artifact_sha256=digest,
+        job_id=job_id,
+    )
+    if report.decision == PrivacyDecision.ALLOW:
+        return None
+    return _h7_failure(report.decision, report.reason_codes)
 
 
 def _h7_gate_failure(
@@ -678,6 +911,8 @@ def _select_h7_blocks(
     budget: TaskRequestBudget,
     target_block_ids: Sequence[str] | None,
     context_neighbor_ids: Sequence[str] | None,
+    symbol_definitions_by_block: Mapping[str, Mapping[str, str]] | None = None,
+    chart_structures_by_block: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[
     list[ProjectedTaskBlock],
     dict[str, str],
@@ -707,6 +942,7 @@ def _select_h7_blocks(
                 ExcludedFieldRecord(block_id, "block", ReasonCode.PAYLOAD_MISMATCH)
             )
             continue
+        baseline = block
         if not _h7_primary_allowed(task_kind, block.block_type):
             _record_stripped_fields(block, excluded)
             excluded.append(
@@ -720,12 +956,48 @@ def _select_h7_blocks(
             )
             continue
         _record_stripped_fields(block, excluded)
-        projected_block = _project_task_block(block, is_context_neighbor=False)
+        symbols: Mapping[str, str] = {}
+        chart_nodes: tuple[str, ...] = ()
+        chart_edges: tuple[tuple[str, str, str], ...] = ()
+        chart_series: tuple[str, ...] = ()
+        if task_kind == TaskKind.EQUATION_EXPLAIN:
+            symbols = (symbol_definitions_by_block or {}).get(block.block_id, {})
+        if task_kind == TaskKind.CHART_REBUILD:
+            chart_nodes, chart_edges, chart_series = _chart_fields(
+                block, chart_structures_by_block
+            )
+            if not (chart_nodes or chart_edges or chart_series):
+                excluded.append(
+                    ExcludedFieldRecord(
+                        block.block_id, "chart", ReasonCode.UNSUPPORTED_FORMAT
+                    )
+                )
+                continue
+            if "data:image/" in block.text.lower():
+                excluded.append(
+                    ExcludedFieldRecord(
+                        block.block_id, "text", ReasonCode.MEDIA_FORBIDDEN_IN_PROFILE
+                    )
+                )
+                block = block.model_copy(update={"text": ""})
+        projected_block = _project_task_block(
+            block,
+            is_context_neighbor=False,
+            symbol_definitions=symbols,
+            chart_nodes=chart_nodes,
+            chart_edges=chart_edges,
+            chart_series_labels=chart_series,
+        )
         projected.append(projected_block)
-        digests[block.block_id] = compute_baseline_block_digest(block)
+        digests[block.block_id] = compute_baseline_block_digest(baseline)
         permitted.extend(_permitted_refs_for(projected_block))
 
     for block_id in ordered_neighbors:
+        if task_kind == TaskKind.SUMMARIZE_TRANSLATE:
+            excluded.append(
+                ExcludedFieldRecord(block_id, "block", ReasonCode.PAYLOAD_MISMATCH)
+            )
+            continue
         if block_id in digests:
             # Primary target wins; never emit the same block twice.
             continue
@@ -786,6 +1058,10 @@ def build_h7_task_projection(
     context_neighbor_ids: Sequence[str] | None = None,
     purpose: RequestPurpose = RequestPurpose.RECOGNIZE_BATCH,
     target_language: str | None = None,
+    symbol_definitions_by_block: Mapping[str, Mapping[str, str]] | None = None,
+    chart_structures_by_block: Mapping[str, Mapping[str, Any]] | None = None,
+    privacy_config: PrivacyConfig | None = None,
+    pseudonymizer: Pseudonymizer | None = None,
 ) -> H7ProjectionBundle:
     """Build a zero-media H7 B/C task projection and positive-allowlist wire envelope."""
     failure = _h7_gate_failure(
@@ -800,18 +1076,46 @@ def build_h7_task_projection(
         budget=effective_budget,
         target_block_ids=target_block_ids,
         context_neighbor_ids=context_neighbor_ids,
+        symbol_definitions_by_block=symbol_definitions_by_block,
+        chart_structures_by_block=chart_structures_by_block,
     )
     if not projected:
+        if task_kind == TaskKind.CHART_REBUILD and any(
+            record.reason_code == ReasonCode.UNSUPPORTED_FORMAT for record in excluded
+        ):
+            return _h7_failure(
+                PrivacyDecision.LOCAL_ONLY,
+                (ReasonCode.UNSUPPORTED_FORMAT, ReasonCode.CONTENT_LOSS),
+                excluded=excluded,
+            )
         return _h7_failure(
             PrivacyDecision.BLOCK, (ReasonCode.CONTENT_LOSS,), excluded=excluded
         )
+    if privacy_config is not None or pseudonymizer is not None:
+        sanitized = _sanitize_projected_blocks(
+            projected,
+            job_id=job_id,
+            privacy_config=privacy_config,
+            pseudonymizer=pseudonymizer,
+        )
+        if isinstance(sanitized, H7ProjectionBundle):
+            return sanitized
+        projected, findings = sanitized
+        floor_failure = _cross_page_floor(
+            projected,
+            findings,
+            job_id=job_id,
+            policy_fingerprint=policy_fingerprint,
+        )
+        if floor_failure is not None:
+            return floor_failure
     if len(projected) > effective_budget.max_blocks_per_request:
         return _h7_failure(
             PrivacyDecision.BLOCK,
             (ReasonCode.DISCLOSURE_BUDGET_EXCEEDED,),
             excluded=excluded,
         )
-    char_count = _projected_char_count(projected)
+    char_count = _projected_char_count(projected) + len(target_language or "")
     tokens_est = (char_count + 3) // 4
     if (
         char_count > effective_budget.max_total_chars
@@ -878,9 +1182,161 @@ def build_h7_task_projection(
     )
 
 
+def _cue_time(cue: Any, name: str) -> float:
+    value = getattr(cue, name, None)
+    if value is None and isinstance(cue, Mapping):
+        value = cue.get(name)
+    if value is None:
+        return 0.0
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _cue_text(cue: Any) -> str:
+    value = getattr(cue, "text", None)
+    if value is None and isinstance(cue, Mapping):
+        value = cue.get("text")
+    return str(value or "")
+
+
+def _asr_blocks(cues: Sequence[Any]) -> list[DocumentBlock]:
+    return [
+        DocumentBlock(
+            block_id=f"asr_{index:04d}",
+            block_type=BlockType.PARAGRAPH,
+            text=_cue_text(cue),
+            provenance=ProvenanceRef(
+                frame_ids=[],
+                timestamp_start=_cue_time(cue, "start_sec"),
+                timestamp_end=_cue_time(cue, "end_sec"),
+            ),
+        )
+        for index, cue in enumerate(cues)
+    ]
+
+
+def build_h7_asr_projection(
+    *,
+    processing_profile: ProcessingProfile,
+    task_kind: TaskKind = TaskKind.SUMMARIZE_TRANSLATE,
+    job_id: str,
+    task_id: str,
+    model_id: str,
+    destination_id: str,
+    source_authorization_ref: str,
+    source_classification: SourceClassification,
+    h6_decision_floor: PrivacyDecision,
+    policy_fingerprint: str,
+    validator_profile: str,
+    expiry_utc: str,
+    cues: Sequence[Any] | None = None,
+    audio_result: LocalAudioSanitizationResult | SubtitleSanitizationResult | None = None,
+    privacy_config: PrivacyConfig | None = None,
+    authorization: AuthorizationRecord | None = None,
+    pseudonymizer: Pseudonymizer | None = None,
+    budget: TaskRequestBudget | None = None,
+    target_language: str | None = None,
+    purpose: RequestPurpose = RequestPurpose.AUDIO_ASR,
+    system_prompt: str = DEFAULT_H7_SYSTEM_PROMPT,
+    target_block_ids: Sequence[str] | None = None,
+    context_neighbor_ids: Sequence[str] | None = None,
+) -> H7ProjectionBundle:
+    """Project local ASR/subtitle cues into a zero-audio H7 B/C task envelope.
+
+    Raw audio is never eligible for upload here: the function accepts only
+    locally-produced cues, keeps timestamps in local provenance, and returns an
+    empty wire body on every fail-closed path.
+    """
+    config = privacy_config or PrivacyConfig.strict_default()
+    if (
+        processing_profile == ProcessingProfile.LOCAL_ONLY
+        or config.effective_processing_profile == ProcessingProfile.LOCAL_ONLY
+        or config.mode == PrivacyMode.OFFLINE
+    ):
+        return _h7_failure(
+            PrivacyDecision.LOCAL_ONLY,
+            (
+                ReasonCode.OFFLINE_MODE
+                if config.mode == PrivacyMode.OFFLINE
+                else ReasonCode.MEDIA_FORBIDDEN_IN_PROFILE,
+            ),
+        )
+    if isinstance(audio_result, LocalAudioSanitizationResult):
+        if audio_result.support_status != SupportStatus.SUPPORTED:
+            return _h7_failure(
+                PrivacyDecision.LOCAL_ONLY, (ReasonCode.DETECTOR_UNAVAILABLE,)
+            )
+        sanitized = audio_result.result
+    elif isinstance(audio_result, SubtitleSanitizationResult):
+        sanitized = audio_result
+    else:
+        if cues is None:
+            return _h7_failure(
+                PrivacyDecision.LOCAL_ONLY, (ReasonCode.DETECTOR_UNAVAILABLE,)
+            )
+        sanitized = sanitize_subtitle_cues(
+            cues,
+            privacy_config=config,
+            job_id=job_id,
+            source_id=task_id,
+            source_classification=source_classification,
+            authorization=authorization,
+            pseudonymizer=pseudonymizer,
+        )
+    if sanitized.decision != PrivacyDecision.ALLOW:
+        return _h7_failure(sanitized.decision, sanitized.reason_codes)
+
+    blocks = _asr_blocks(sanitized.cues)
+    if not blocks:
+        return _h7_failure(
+            PrivacyDecision.LOCAL_ONLY, (ReasonCode.CONTENT_LOSS,)
+        )
+    floor_failure = _cross_page_floor(
+        [
+            ProjectedTaskBlock(
+                block_id=block.block_id,
+                block_type=block.block_type,
+                text=block.text,
+            )
+            for block in blocks
+        ],
+        sanitized.findings,
+        job_id=job_id,
+        policy_fingerprint=policy_fingerprint,
+    )
+    if floor_failure is not None:
+        return floor_failure
+    return build_h7_task_projection(
+        blocks,
+        processing_profile=processing_profile,
+        task_kind=task_kind,
+        job_id=job_id,
+        task_id=task_id,
+        model_id=model_id,
+        destination_id=destination_id,
+        source_authorization_ref=source_authorization_ref,
+        source_classification=source_classification,
+        h6_decision_floor=h6_decision_floor,
+        policy_fingerprint=policy_fingerprint,
+        validator_profile=validator_profile,
+        expiry_utc=expiry_utc,
+        budget=budget,
+        system_prompt=system_prompt,
+        target_block_ids=target_block_ids,
+        context_neighbor_ids=context_neighbor_ids,
+        purpose=purpose,
+        target_language=target_language,
+        privacy_config=config,
+        pseudonymizer=pseudonymizer,
+    )
+
+
 __all__ = [
     "FigureCropCandidate",
     "H7ProjectionBundle",
+    "build_h7_asr_projection",
     "build_h7_task_projection",
     "build_structured_outbound_payload",
     "build_structured_projection",

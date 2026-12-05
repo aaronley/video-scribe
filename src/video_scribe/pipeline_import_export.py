@@ -67,6 +67,17 @@ _has_croppable_figures = has_croppable_figures
 _is_contained_z1_file = is_contained_z1_file
 
 
+def _effective_export_privacy(
+    store: JobStore | None, document: MergedDocument, configured: Any
+) -> Any:
+    """Resolve persisted job privacy plus org lock so export never downgrades."""
+    if store is None:
+        return configured
+    from video_scribe.privacy.policy import resolve_effective_job_privacy_config
+
+    return resolve_effective_job_privacy_config(store, document.job_id, configured)
+
+
 def load_batches(source: Path) -> list[BatchRecognitionResult]:
     """Load and validate ``BatchRecognitionResult`` records from a file or dir."""
     if not source.exists():
@@ -437,7 +448,10 @@ def re_export(
     )
     prefer_clean_z1 = bool(getattr(export_options, "prefer_clean_z1_figures", True))
     plan = compute_export_figure_staging_plan(
-        store, document, host.config.privacy, prefer_clean_z1=prefer_clean_z1
+        store,
+        document,
+        _effective_export_privacy(store, document, host.config.privacy),
+        prefer_clean_z1=prefer_clean_z1,
     )
     verified_z1 = plan.verified_z1
     wm_mode = plan.wm_mode
@@ -725,7 +739,14 @@ def reexport_job(
         else None
     )
     plan = compute_export_figure_staging_plan(
-        job_store, document, host.config.privacy, prefer_clean_z1=prefer_clean_z1
+        job_store,
+        document,
+        _effective_export_privacy(
+            job_store or (JobStore(resolved_dir) if has_state_db else None),
+            document,
+            host.config.privacy,
+        ),
+        prefer_clean_z1=prefer_clean_z1,
     )
     verified_z1 = plan.verified_z1
     wm_mode = plan.wm_mode

@@ -17,7 +17,9 @@ from uuid import uuid4
 
 from video_scribe.config import (
     PrivacyConfig,
+    _clamp_non_media_profile_flags,
     _fail_closed_privacy_config,
+    _tightest_processing_profile,
     load_config,
     merge_privacy_configs,
     tighten_with_org_policy,
@@ -35,10 +37,13 @@ from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     MarkCategory,
     PrivacyDecision,
+    PrivacyMode,
+    ProcessingProfile,
     ReasonCode,
     RequestPurpose,
     SourceClassification,
     SourceRef,
+    derive_payload_profile,
 )
 from video_scribe.state.store import JobStore
 from video_scribe.web.job_models import _validate_studio_job_id
@@ -99,6 +104,39 @@ _RESTRICTED_SOURCES = frozenset(
 )
 
 _INVALID_JOB_ID_MESSAGE = "invalid job id"
+
+
+def _apply_processing_profile(
+    policy: PrivacyConfig, processing_profile: str | ProcessingProfile | None
+) -> PrivacyConfig:
+    """Tighten a policy to the requested profile; never allow a downgrade."""
+    if processing_profile is None or processing_profile == "":
+        return policy
+    try:
+        requested = ProcessingProfile(str(processing_profile).strip().lower())
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid processing profile: {processing_profile!r}; expected one of "
+            "sanitized_media, structured_only, task_minimal, local_only"
+        ) from exc
+    tightened = _tightest_processing_profile(
+        policy.effective_processing_profile, requested
+    )
+    updated = policy.model_copy(update={"enabled": True, "processing_profile": tightened})
+    locked = load_org_locked_policy()
+    if locked is not None:
+        updated = tighten_with_org_policy(updated, locked)
+    return _clamp_non_media_profile_flags(updated)
+
+
+def _profile_payload(policy: PrivacyConfig) -> dict[str, Any]:
+    return {
+        "processing_profile": policy.processing_profile.value,
+        "effective_processing_profile": policy.effective_processing_profile.value,
+        "effective_payload_profile": policy.effective_payload_profile.value,
+        "zero_media_required": policy.effective_processing_profile
+        != ProcessingProfile.SANITIZED_MEDIA,
+    }
 
 
 def _now() -> datetime:
@@ -278,6 +316,11 @@ def get_effective_privacy_policy_payload(config_dir: Path | str | None) -> dict[
     return {
         "enabled": bool(config.enabled),
         "mode": config.mode.value,
+        "processing_profile": config.processing_profile.value,
+        "effective_processing_profile": config.effective_processing_profile.value,
+        "effective_payload_profile": config.effective_payload_profile.value,
+        "zero_media_required": config.effective_processing_profile
+        != ProcessingProfile.SANITIZED_MEDIA,
         "default_decision": config.default_decision.value,
         "fail_closed": bool(config.fail_closed),
         "require_authorization": bool(config.require_authorization),
@@ -325,6 +368,21 @@ def get_job_privacy_payload(work_root: Path | str, job_id: str) -> dict[str, Any
         for row in refs
     ]
     privacy_block = record or {}
+    snapshot = privacy_block.get("policy_snapshot") or {}
+    profile_value = str(snapshot.get("processing_profile") or "")
+    try:
+        persisted_profile = ProcessingProfile(profile_value)
+    except ValueError:
+        persisted_profile = ProcessingProfile.SANITIZED_MEDIA
+    try:
+        persisted_mode = PrivacyMode(str(privacy_block.get("privacy_mode") or ""))
+    except ValueError:
+        persisted_mode = PrivacyMode.STANDARD
+    effective_profile = (
+        ProcessingProfile.LOCAL_ONLY
+        if persisted_mode == PrivacyMode.OFFLINE
+        else persisted_profile
+    )
     keyframes = store.load_keyframes()
     persisted_boxes, computed_sha = store.load_privacy_manual_boxes(job_id)
     boxes_sha = str(privacy_block.get("manual_boxes_sha256") or computed_sha)
@@ -362,6 +420,13 @@ def get_job_privacy_payload(work_root: Path | str, job_id: str) -> dict[str, Any
         "active": record is not None,
         "privacy": record,
         "privacy_mode": privacy_block.get("privacy_mode"),
+        "processing_profile": persisted_profile.value,
+        "effective_processing_profile": effective_profile.value,
+        "effective_payload_profile": derive_payload_profile(
+            persisted_mode, persisted_profile
+        ).value,
+        "zero_media_required": effective_profile
+        != ProcessingProfile.SANITIZED_MEDIA,
         "state": privacy_block.get("state"),
         "source_classification": privacy_block.get("source_classification"),
         "policy_fingerprint": policy_fingerprint or None,
@@ -413,6 +478,7 @@ def prepare_job_privacy(
     manual_boxes: Sequence[ManualRedactionBox | Mapping[str, Any]] | None = None,
     source_classification: SourceClassification | str | None = None,
     privacy_config: PrivacyConfig | None = None,
+    processing_profile: str | ProcessingProfile | None = None,
     ocr_provider: LocalOcrProvider | None = None,
     local_ocr: Literal["off", "auto", "on"] = "auto",
 ) -> dict[str, Any]:
@@ -438,6 +504,7 @@ def prepare_job_privacy(
         locked = load_org_locked_policy()
         if locked is not None:
             policy = tighten_with_org_policy(policy, locked)
+    policy = _apply_processing_profile(policy, processing_profile)
     classification = (
         SourceClassification(source_classification)
         if source_classification is not None
@@ -544,7 +611,9 @@ def prepare_job_privacy(
         if outcome.validation is not None
         else None,
         "local_ocr_active": effective_ocr is not None,
+        **_profile_payload(policy),
     }
+    payload.update(_profile_payload(policy))
     payload["decision"] = outcome.decision.value
     payload["reason_codes"] = [code.value for code in outcome.reason_codes]
     return payload
@@ -561,6 +630,7 @@ def approve_job_privacy(
     allowed_destination_ids: Sequence[str] | None = None,
     ttl_sec: int = 3600,
     privacy_config: PrivacyConfig | None = None,
+    processing_profile: str | ProcessingProfile | None = None,
 ) -> dict[str, Any]:
     """Server-side validated authorization record; never trusts UI JSON."""
     _, store = _open_store(work_root, job_id)
@@ -588,6 +658,7 @@ def approve_job_privacy(
         else PrivacyConfig()
     )
     policy = resolve_effective_job_privacy_config(store, job_id, base_policy)
+    policy = _apply_processing_profile(policy, processing_profile)
     if policy.org_policy_locked_failure:
         raise ValueError("organization privacy policy is locked or unreadable")
     role = str(grantor_role or "").strip().lower()
@@ -631,6 +702,14 @@ def approve_job_privacy(
         expires_at_utc=(issued + timedelta(seconds=ttl)).isoformat(),
     )
     store.save_privacy_authorization(authorization)
+    store.upsert_privacy_job(
+        job_id,
+        privacy_mode=policy.mode,
+        state=str(record.get("state") or "approved"),
+        source_classification=classification.value,
+        policy_fingerprint=policy_engine.policy_fingerprint,
+        policy_snapshot=policy.model_dump(mode="json"),
+    )
     store.append_privacy_audit_event(
         job_id=job_id,
         event_type="APPROVE",
@@ -641,6 +720,17 @@ def approve_job_privacy(
     payload = get_job_privacy_payload(work_root, job_id)
     payload["authorization"] = authorization.model_dump(mode="json")
     payload["authorization_id"] = authorization.authorization_id
+    payload.update(_profile_payload(policy))
+    payload["approval_preview"] = {
+        "authorization_id": authorization.authorization_id,
+        "source_classification": classification.value,
+        "grantor_role": role,
+        "allowed_categories": [item.value for item in categories],
+        "allowed_purposes": [item.value for item in purposes],
+        "allowed_destination_ids": list(destination_ids),
+        "expires_at_utc": authorization.expires_at_utc,
+        **_profile_payload(policy),
+    }
     return payload
 
 
@@ -766,6 +856,13 @@ def get_job_privacy_report_payload(
         "active": payload.get("active", False),
         "policy_fingerprint": (payload.get("privacy") or {}).get("policy_fingerprint"),
         "privacy_mode": (payload.get("privacy") or {}).get("privacy_mode"),
+        "processing_profile": payload.get("processing_profile"),
+        "effective_processing_profile": payload.get("effective_processing_profile"),
+        "effective_payload_profile": payload.get("effective_payload_profile"),
+        "org_locked_processing_profile": build_org_policy_fields()[
+            "org_locked_processing_profile"
+        ],
+        "zero_media_required": bool(payload.get("zero_media_required")),
         "state": (payload.get("privacy") or {}).get("state"),
         "decisions": audit.get("decision_counts") or {},
         "reason_codes": reason_codes,

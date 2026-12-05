@@ -337,11 +337,16 @@ class PrivacyValidator:
                     fields.add("code")
                 if block.table_headers or block.table_rows:
                     fields.add("table")
-                if block.equation_display or block.block_type == BlockType.EQUATION:
+                if (
+                    block.equation_display
+                    or block.block_type == BlockType.EQUATION
+                    or block.symbol_definitions
+                ):
                     fields.add("equation")
                 if (
                     block.block_type == BlockType.FIGURE
                     or block.chart_nodes
+                    or block.chart_edges
                     or block.chart_series_labels
                 ):
                     fields.add("chart")

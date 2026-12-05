@@ -7,8 +7,10 @@ import ipaddress
 import json
 import re
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,11 @@ from tenacity import (
 )
 
 from video_scribe.cancellation import CancelToken, JobCancelledError, raise_if_cancelled
-from video_scribe.config import PrivacyConfig, RecognitionConfig
+from video_scribe.config import (
+    PrivacyConfig,
+    RecognitionConfig,
+    tighten_with_org_policy,
+)
 from video_scribe.ingest.enhance import enhance_pil_image
 from video_scribe.privacy.gateway import (
     PrivacyGateway,
@@ -52,9 +58,14 @@ from video_scribe.schemas.document_ir import (
 )
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
+    PrivacyMode,
+    ProcessingProfile,
     ReasonCode,
     RequestPurpose,
     SourceClassification,
+    StructuredTaskResult,
+    TaskKind,
+    derive_payload_profile,
 )
 from video_scribe.schemas.video import KeyframeRecord
 
@@ -832,6 +843,10 @@ def dispatch_privacy_sync(
     source_classification: SourceClassification = SourceClassification.UNKNOWN,
     cancel_token: CancelToken | None = None,
     known_canaries: Sequence[str] = (),
+    processing_profile: Any = None,
+    payload_profile: Any = None,
+    permitted_field_refs: Sequence[str] | None = None,
+    task_budget: Any = None,
 ) -> Any:
     """Validate, sign, and dispatch one frozen sync payload (no unguarded retries)."""
     active_validator = _privacy_validator(gateway, validator)
@@ -842,10 +857,19 @@ def dispatch_privacy_sync(
             authorization, source_classification
         ),
         known_canaries=known_canaries,
+        processing_profile=processing_profile,
+        payload_profile=payload_profile,
+        permitted_field_refs=permitted_field_refs,
     )
     require_allow(validation)
     approval = gateway.issue_approval(payload, validation, authorization)
-    return gateway.dispatch_sync(payload, approval, cancel_token=cancel_token)
+    return gateway.dispatch_sync(
+        payload,
+        approval,
+        cancel_token=cancel_token,
+        task_budget=task_budget,
+        permitted_field_refs=permitted_field_refs,
+    )
 
 
 async def dispatch_privacy_async(
@@ -904,6 +928,8 @@ def _privacy_offline_error(exc: PrivacyError) -> str:
     codes = tuple(getattr(exc, "reason_codes", ()) or ())
     if ReasonCode.OFFLINE_MODE in codes:
         return "OFFLINE_MODE"
+    if getattr(exc, "decision", None) == PrivacyDecision.LOCAL_ONLY:
+        return "LOCAL_ONLY"
     return f"Privacy blocked: {type(exc).__name__}"
 
 
@@ -1359,9 +1385,9 @@ class SyncOpenAIBoundaryArbiter:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self._privacy_enabled:
-            return self._post_privacy(payload)
+    def _post(self, payload: dict[str, Any], **privacy_kwargs: Any) -> dict[str, Any]:
+        if self._privacy_enabled or self._effective_privacy_config().enabled:
+            return self._post_privacy(payload, **privacy_kwargs)
         client = self._get_client()
         attempts = max(1, self.config.max_retries + 1)
         retryer = Retrying(
@@ -1391,7 +1417,45 @@ class SyncOpenAIBoundaryArbiter:
                 return parsed
         raise VLMResponseError("Arbiter request failed without a response")  # pragma: no cover
 
-    def _post_privacy(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _effective_privacy_config(self) -> PrivacyConfig:
+        from video_scribe.privacy.governance import load_active_org_policy_with_status
+
+        gateway_config = getattr(self.privacy_gateway, "config", None)
+        if gateway_config is not None:
+            config = gateway_config
+        elif self.privacy_context is not None:
+            config = PrivacyConfig.strict_default().model_copy(
+                update={
+                    "enabled": True,
+                    "mode": self.privacy_context.mode,
+                    "processing_profile": self.privacy_context.processing_profile,
+                }
+            )
+        else:
+            config = PrivacyConfig()
+        locked, status = load_active_org_policy_with_status()
+        if status.locked_failure:
+            raise PrivacyPolicyError(
+                "organization privacy policy is locked or unreadable",
+                reason_codes=(ReasonCode.OFFLINE_MODE,),
+                decision=PrivacyDecision.LOCAL_ONLY,
+            )
+        if status.locked and locked is not None:
+            if not config.enabled:
+                config = PrivacyConfig.strict_default()
+            config = tighten_with_org_policy(config, locked)
+            config = config.model_copy(update={"enabled": True})
+        return config
+
+    def _post_privacy(
+        self,
+        payload: dict[str, Any],
+        *,
+        processing_profile: ProcessingProfile | None = None,
+        payload_profile: Any = None,
+        permitted_field_refs: Sequence[str] | None = None,
+        task_budget: Any = None,
+    ) -> dict[str, Any]:
         gateway = self.privacy_gateway
         if gateway is None:
             raise PrivacyPolicyError(
@@ -1417,6 +1481,10 @@ class SyncOpenAIBoundaryArbiter:
             authorization=self.privacy_authorization,
             source_classification=self.source_classification,
             cancel_token=self.cancel_token,
+            processing_profile=processing_profile,
+            payload_profile=payload_profile,
+            permitted_field_refs=permitted_field_refs,
+            task_budget=task_budget,
         )
         _privacy_response_status_error(response, label="arbiter")
         parsed = response.json()
@@ -1454,19 +1522,138 @@ class SyncOpenAIBoundaryArbiter:
             "temperature": 0.0,
             "max_tokens": self.config.max_tokens,
         }
+        privacy_kwargs: dict[str, Any] = {}
+        effective_config = self._effective_privacy_config()
+        privacy_active = (
+            self._privacy_enabled
+            or effective_config.enabled
+            or effective_config.mode == PrivacyMode.OFFLINE
+        )
+        h7_plan = None
+        h7_baseline: list[DocumentBlock] | None = None
+        if privacy_active:
+            effective_profile = effective_config.effective_processing_profile
+            if (
+                effective_profile == ProcessingProfile.LOCAL_ONLY
+                or effective_config.mode == PrivacyMode.OFFLINE
+            ):
+                raise PrivacyPolicyError(
+                    "Privacy profile local_only (or offline mode) forbids boundary arbiter egress",
+                    reason_codes=(ReasonCode.OFFLINE_MODE,),
+                    decision=PrivacyDecision.LOCAL_ONLY,
+                )
+            if self.privacy_gateway is None:
+                raise PrivacyPolicyError(
+                    "Privacy Shield is active but no PrivacyGateway was supplied",
+                    reason_codes=(ReasonCode.UNVALIDATED_CONTEXT,),
+                    decision=PrivacyDecision.BLOCK,
+                )
+            if effective_profile in {
+                ProcessingProfile.STRUCTURED_ONLY,
+                ProcessingProfile.TASK_MINIMAL,
+            }:
+                engine = self.privacy_gateway.policy_engine
+                from video_scribe.privacy.projection import build_h7_task_projection
+
+                now = datetime.now(UTC)
+                destinations = list(effective_config.approved_destinations)
+                destination_id = (
+                    destinations[0].destination_id if destinations else ""
+                )
+                job_id = (
+                    self.privacy_authorization.job_id
+                    if self.privacy_authorization is not None
+                    else ""
+                )
+                projection_blocks = [
+                    block.model_copy(update={"block_id": f"arb_{index:03d}"})
+                    if not block.block_id
+                    else block
+                    for index, block in enumerate(combined)
+                ]
+                h7_baseline = projection_blocks
+                bundle = build_h7_task_projection(
+                    blocks=projection_blocks,
+                    processing_profile=effective_profile,
+                    task_kind=TaskKind.LAYOUT_POLISH,
+                    job_id=job_id,
+                    task_id=f"arbiter-{uuid.uuid4().hex[:16]}",
+                    model_id=self.model,
+                    destination_id=destination_id,
+                    source_authorization_ref=(
+                        self.privacy_authorization.authorization_id
+                        if self.privacy_authorization is not None
+                        else ""
+                    ),
+                    source_classification=self.source_classification,
+                    h6_decision_floor=PrivacyDecision.ALLOW,
+                    policy_fingerprint=engine.policy_fingerprint,
+                    validator_profile="privacy-validator/v1",
+                    expiry_utc=(now + timedelta(minutes=5)).isoformat(),
+                    purpose=RequestPurpose.BOUNDARY_ARBITER,
+                    target_block_ids=[block.block_id for block in projection_blocks],
+                    privacy_config=effective_config,
+                )
+                if bundle.decision != PrivacyDecision.ALLOW:
+                    raise PrivacyPolicyError(
+                        "H7 boundary projection refused to build a safe payload",
+                        reason_codes=bundle.reason_codes,
+                        decision=bundle.decision,
+                    )
+                payload = json.loads(
+                    (bundle.wire_body_bytes or b"").decode("utf-8")
+                )
+                privacy_kwargs = {
+                    "processing_profile": effective_profile,
+                    "payload_profile": derive_payload_profile(
+                        effective_config.mode, effective_profile
+                    ),
+                    "permitted_field_refs": bundle.plan.permitted_field_refs,
+                    "task_budget": bundle.plan.request_budget,
+                }
+                h7_plan = bundle.plan
         try:
-            response = self._post(payload)
+            response = self._post(payload, **privacy_kwargs)
             content = _extract_message_content(response)
             parsed = _decode_json_object(content)
             warnings: list[str] = []
-            merged = parse_blocks_payload(
-                parsed,
-                keyframes=[],
-                batch_id="arbiter",
-                warnings=warnings,
-            )
-            if not merged:
-                return combined, "arbiter returned no usable blocks; kept original boundary"
+            if h7_plan is not None and h7_baseline is not None:
+                try:
+                    task_result = StructuredTaskResult.model_validate(parsed)
+                except Exception:
+                    return combined, (
+                        "arbiter response failed schema validation; kept original boundary"
+                    )
+                from video_scribe.privacy.task_merge import merge_structured_task_result
+
+                merge_report = merge_structured_task_result(
+                    h7_baseline, h7_plan, task_result
+                )
+                if (
+                    merge_report.decision != PrivacyDecision.ALLOW
+                    or merge_report.all_rejected
+                ):
+                    return combined, (
+                        "arbiter response rejected by structured merge; kept original boundary"
+                    )
+                merged = list(merge_report.merged_blocks)
+                detail = "boundary merged by arbiter"
+            else:
+                merged = parse_blocks_payload(
+                    parsed,
+                    keyframes=[],
+                    batch_id="arbiter",
+                    warnings=warnings,
+                )
+                if not merged:
+                    return combined, (
+                        "arbiter returned no usable blocks; kept original boundary"
+                    )
+                detail = str(
+                    parsed.get("detail") or "boundary merged by arbiter"
+                ).strip()
+                if warnings:
+                    detail = f"{detail} ({'; '.join(warnings)})"
             frame_ids: list[str] = []
             timestamps_start: list[float] = []
             timestamps_end: list[float] = []
@@ -1485,9 +1672,6 @@ class SyncOpenAIBoundaryArbiter:
                     timestamp_end=max(timestamps_end, default=0.0),
                     batch_id="arbiter",
                 )
-            detail = str(parsed.get("detail") or "boundary merged by arbiter").strip()
-            if warnings:
-                detail = f"{detail} ({'; '.join(warnings)})"
             return merged, detail
         except JobCancelledError:
             raise
@@ -1606,6 +1790,15 @@ def check_vlm_endpoint(
                 "loopback base_url such as http://127.0.0.1:11434/v1."
             ),
         )
+
+    if privacy_config is not None and privacy_config.enabled:
+        if privacy_config.mode == PrivacyMode.OFFLINE:
+            return _privacy_health_block(config, timeout_error="OFFLINE_MODE")
+        if (
+            privacy_config.effective_processing_profile
+            == ProcessingProfile.LOCAL_ONLY
+        ):
+            return _privacy_health_block(config, timeout_error="LOCAL_ONLY")
 
     if privacy_on and privacy_gateway is None:
         return _privacy_health_block(config, timeout_error="PRIVACY_GATEWAY_REQUIRED")

@@ -214,19 +214,22 @@ def handle_privacy_post(
     body = handler.read_json_body(allow_empty=True, max_bytes=MAX_JSON_BODY_BYTES)
     if body is None:
         return True
+    overrides = body.get("policy_overrides")
+    requested_profile = body.get("processing_profile")
+    if requested_profile is None and isinstance(overrides, dict):
+        requested_profile = overrides.get("processing_profile")
     try:
         if action == "prepare":
             result = prepare_job_privacy(
                 owner.work_root,
                 job_id,
-                policy_overrides=body.get("policy_overrides")
-                if isinstance(body.get("policy_overrides"), dict)
-                else None,
+                policy_overrides=overrides if isinstance(overrides, dict) else None,
                 manual_boxes=body.get("manual_boxes")
                 if isinstance(body.get("manual_boxes"), list)
                 else None,
                 source_classification=body.get("source_classification"),
                 privacy_config=_owner_privacy_config(owner),
+                processing_profile=requested_profile,
             )
         elif action == "boxes":
             boxes = body.get("manual_boxes")
@@ -254,6 +257,7 @@ def handle_privacy_post(
                 else None,
                 ttl_sec=int(body.get("ttl_sec") or 3600),
                 privacy_config=_owner_privacy_config(owner),
+                processing_profile=requested_profile,
             )
         elif action == "cleanup":
             result = cleanup_job_privacy_payload(

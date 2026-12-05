@@ -471,6 +471,31 @@ def _prepare_revision_privacy(
 
     base_config = privacy_config if privacy_config is not None else host.config.privacy
     config = resolve_effective_job_privacy_config(store, manifest.job_id, base_config)
+    from video_scribe.schemas.privacy import ProcessingProfile
+
+    effective_profile = config.effective_processing_profile
+    zero_media_profile = effective_profile in {
+        ProcessingProfile.STRUCTURED_ONLY,
+        ProcessingProfile.TASK_MINIMAL,
+    }
+    # A plan with no targets is a no-op revision; only fail closed when an external
+    # VLM would actually be asked to do work (or the plan is unknown).
+    needs_reviser = plan is None or bool(getattr(plan, "targets", ()))
+    if effective_profile == ProcessingProfile.LOCAL_ONLY and reviser is None and needs_reviser:
+        raise PrivacyPolicyError(
+            "Privacy profile local_only (or offline mode) forbids external VLM revision",
+            reason_codes=(ReasonCode.OFFLINE_MODE,),
+            decision=PrivacyDecision.LOCAL_ONLY,
+        )
+    if zero_media_profile and reviser is None and needs_reviser:
+        raise PrivacyPolicyError(
+            "Privacy profile structured_only/task_minimal forbids media VLM revision",
+            reason_codes=(
+                ReasonCode.MEDIA_FORBIDDEN_IN_PROFILE,
+                ReasonCode.PROFILE_DOWNGRADE_FORBIDDEN,
+            ),
+            decision=PrivacyDecision.LOCAL_ONLY,
+        )
     authorization = (
         privacy_authorization
         if privacy_authorization is not None
@@ -523,24 +548,28 @@ def _prepare_revision_privacy(
             reason_codes=exc.reason_codes,
             decision=PrivacyDecision.BLOCK,
         ) from exc
-    frozen = _prepare_revision_frames(
-        store=store,
-        manifest=manifest,
-        keyframes=keyframes,
-        plan=plan,
-        policy=policy,
-        privacy_config=config,
-        authorization=authorization,
-        source_classification=source_classification,
-        cancel_token=cancel_token,
-        destination_id=_resolve_privacy_destination_id(
-            policy,
-            host._effective_recognition_config().base_url,
-            host._effective_recognition_config().model,
-            RequestPurpose.BLOCK_REVISION,
-        ),
-        ocr_provider=local_ocr_provider,
-        local_ocr_mode=local_ocr_mode,
+    frozen = (
+        {}
+        if zero_media_profile
+        else _prepare_revision_frames(
+            store=store,
+            manifest=manifest,
+            keyframes=keyframes,
+            plan=plan,
+            policy=policy,
+            privacy_config=config,
+            authorization=authorization,
+            source_classification=source_classification,
+            cancel_token=cancel_token,
+            destination_id=_resolve_privacy_destination_id(
+                policy,
+                host._effective_recognition_config().base_url,
+                host._effective_recognition_config().model,
+                RequestPurpose.BLOCK_REVISION,
+            ),
+            ocr_provider=local_ocr_provider,
+            local_ocr_mode=local_ocr_mode,
+        )
     )
     return (
         config,

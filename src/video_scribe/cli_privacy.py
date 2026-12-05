@@ -16,7 +16,9 @@ from video_scribe.cli_helpers import console, stderr_console
 from video_scribe.config import (
     AppConfig,
     PrivacyConfig,
+    _clamp_non_media_profile_flags,
     _fail_closed_privacy_config,
+    _tightest_processing_profile,
     load_config,
     merge_privacy_configs,
     tighten_with_org_policy,
@@ -27,6 +29,7 @@ from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     PrivacyDecision,
     PrivacyMode,
+    ProcessingProfile,
     ReasonCode,
     RequestPurpose,
     SourceClassification,
@@ -70,6 +73,7 @@ def resolve_cli_privacy_config(
     privacy_policy: Path | None = None,
     privacy_auth: Path | None = None,
     watermark_attenuation: str | None = None,
+    processing_profile: str | None = None,
 ) -> PrivacyConfig:
     """Start from fail-closed defaults and monotonically tighten."""
     normalized_watermark: str | None = None
@@ -79,11 +83,22 @@ def resolve_cli_privacy_config(
             raise ValueError(
                 f"invalid watermark attenuation: {watermark_attenuation!r}"
             )
+    requested_profile: ProcessingProfile | None = None
+    if processing_profile is not None:
+        try:
+            requested_profile = ProcessingProfile(
+                str(processing_profile).strip().lower()
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid processing profile: {processing_profile!r}"
+            ) from exc
     if not (
         privacy_mode
         or privacy_policy
         or privacy_auth
         or watermark_attenuation is not None
+        or requested_profile is not None
     ):
         locked = load_org_locked_policy()
         if locked is not None:
@@ -123,6 +138,16 @@ def resolve_cli_privacy_config(
         effective = effective.model_copy(
             update={"enabled": True, "watermark_attenuation": chosen}
         )
+    if requested_profile is not None:
+        effective = effective.model_copy(
+            update={
+                "enabled": True,
+                "processing_profile": _tightest_processing_profile(
+                    effective.processing_profile, requested_profile
+                ),
+            }
+        )
+        effective = _clamp_non_media_profile_flags(effective)
     locked = load_org_locked_policy()
     if locked is not None:
         effective = tighten_with_org_policy(effective, locked)
@@ -207,6 +232,13 @@ def scan(
     mode: Annotated[
         str | None, typer.Option("--mode", help="standard | strict | offline")
     ] = None,
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="sanitized_media | structured_only | task_minimal | local_only",
+        ),
+    ] = None,
     work_root: Annotated[
         Path | None, typer.Option("--work-root", help="Job work root directory")
     ] = None,
@@ -215,7 +247,10 @@ def scan(
     """Inspect local metadata and rules; this command never opens a socket."""
     try:
         config = resolve_cli_privacy_config(
-            _load_base_config(), privacy_mode=mode, privacy_policy=policy
+            _load_base_config(),
+            privacy_mode=mode,
+            privacy_policy=policy,
+            processing_profile=processing_profile,
         )
     except Exception as exc:
         stderr_console.print(f"[bold red]Config error:[/bold red] {exc}")
@@ -276,6 +311,14 @@ def scan(
     payload: dict[str, Any] = {
         "input": str(target),
         "privacy_mode": config.mode.value,
+        "processing_profile": config.processing_profile.value,
+        "effective_processing_profile": config.effective_processing_profile.value,
+        "effective_payload_profile": config.effective_payload_profile.value,
+        "org_locked_processing_profile": (
+            locked.effective_processing_profile.value
+            if (locked := load_org_locked_policy())
+            else None
+        ),
         "decision": decision.value,
         "markers": markers,
         "network_requests": 0,
@@ -294,6 +337,13 @@ def prepare(
     mode: Annotated[
         str, typer.Option("--mode", help="standard | strict | offline")
     ] = "strict",
+    processing_profile: Annotated[
+        str | None,
+        typer.Option(
+            "--processing-profile",
+            help="sanitized_media | structured_only | task_minimal | local_only",
+        ),
+    ] = None,
     watermark_attenuation: Annotated[
         str | None,
         typer.Option(
@@ -323,6 +373,7 @@ def prepare(
             privacy_mode=mode,
             privacy_policy=policy,
             watermark_attenuation=watermark_attenuation,
+            processing_profile=processing_profile,
         )
         payload = prepare_job_privacy(
             root, resolved_job, privacy_config=config, local_ocr=local_ocr
@@ -353,6 +404,10 @@ def status(
             "org_policy_sha256",
             "org_policy_fingerprint",
             "org_locked_watermark_attenuation",
+            "org_locked_processing_profile",
+            "processing_profile",
+            "effective_processing_profile",
+            "effective_payload_profile",
             "watermark_attenuation",
             "proxy",
             "retention",

@@ -21,8 +21,14 @@ from video_scribe.config import (
     PROVIDER_OR_PRESET_NAMES,
     PROVIDER_PRESETS,
     AppConfig,
+    PrivacyConfig,
     RecognitionConfig,
+    _clamp_non_media_profile_flags,
+    _fail_closed_privacy_config,
+    _tightest_processing_profile,
+    merge_privacy_configs,
     resolve_provider_or_preset,
+    tighten_with_org_policy,
 )
 from video_scribe.export.report import SUPPORTED_REPORT_LOCALES
 from video_scribe.ingest.dewarp import DEWARP_MODES
@@ -30,11 +36,13 @@ from video_scribe.ingest.images import ALL_IMAGE_EXTENSIONS, IMAGE_SORT_MODES
 from video_scribe.ingest.subtitles import redact_secrets
 from video_scribe.pipeline import PipelineError, VideoScribePipeline, _plain_job_dir_name
 from video_scribe.privacy import PrivacyGateway, PrivacyPolicyEngine
+from video_scribe.privacy.governance import load_active_org_policy_with_status
 from video_scribe.recognition.openai_vlm import check_vlm_endpoint
 from video_scribe.schemas.export import ExportFormat
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     PrivacyDecision,
+    ProcessingProfile,
     ReasonCode,
     RequestPurpose,
 )
@@ -442,6 +450,23 @@ def _normalize_locale(value: Any) -> str:
     return norm
 
 
+def _normalize_processing_profile(value: Any) -> ProcessingProfile | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise MCPToolError(
+            "processing_profile must be one of sanitized_media, structured_only, "
+            "task_minimal, local_only"
+        )
+    try:
+        return ProcessingProfile(value.strip().lower())
+    except ValueError as exc:
+        raise MCPToolError(
+            "processing_profile must be one of sanitized_media, structured_only, "
+            "task_minimal, local_only"
+        ) from exc
+
+
 def _normalize_optional_choice(
     value: Any,
     allowed: Sequence[str],
@@ -655,6 +680,16 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "base_url": {"type": ["string", "null"]},
                     "model": {"type": ["string", "null"]},
+                    "processing_profile": {
+                        "type": ["string", "null"],
+                        "enum": [
+                            "sanitized_media",
+                            "structured_only",
+                            "task_minimal",
+                            "local_only",
+                            None,
+                        ],
+                    },
                     "generate_report": {"type": "boolean", "default": True},
                     "lang": {
                         "type": "string",
@@ -726,6 +761,16 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "base_url": {"type": ["string", "null"]},
                     "model": {"type": ["string", "null"]},
+                    "processing_profile": {
+                        "type": ["string", "null"],
+                        "enum": [
+                            "sanitized_media",
+                            "structured_only",
+                            "task_minimal",
+                            "local_only",
+                            None,
+                        ],
+                    },
                 },
                 "required": ["input_dir"],
                 "additionalProperties": False,
@@ -746,6 +791,16 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "base_url": {"type": ["string", "null"]},
                     "model": {"type": ["string", "null"]},
+                    "processing_profile": {
+                        "type": ["string", "null"],
+                        "enum": [
+                            "sanitized_media",
+                            "structured_only",
+                            "task_minimal",
+                            "local_only",
+                            None,
+                        ],
+                    },
                     "timeout_sec": {"type": "number", "default": 10.0, "exclusiveMinimum": 0},
                 },
                 "additionalProperties": False,
@@ -768,6 +823,16 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                         "type": "string",
                         "enum": list(SUPPORTED_REPORT_LOCALES),
                         "default": "zh",
+                    },
+                    "processing_profile": {
+                        "type": ["string", "null"],
+                        "enum": [
+                            "sanitized_media",
+                            "structured_only",
+                            "task_minimal",
+                            "local_only",
+                            None,
+                        ],
                     },
                 },
                 "additionalProperties": False,
@@ -808,6 +873,16 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "base_url": {"type": ["string", "null"]},
                     "model": {"type": ["string", "null"]},
+                    "processing_profile": {
+                        "type": ["string", "null"],
+                        "enum": [
+                            "sanitized_media",
+                            "structured_only",
+                            "task_minimal",
+                            "local_only",
+                            None,
+                        ],
+                    },
                 },
                 "required": ["mode"],
                 "additionalProperties": False,
@@ -943,13 +1018,18 @@ class VideoScribeMCPServer:
         return candidate
 
     def _hydrate_job_privacy(
-        self, job_dir: Path, job_id: str, job_config: AppConfig
+        self,
+        job_dir: Path,
+        job_id: str,
+        job_config: AppConfig,
+        processing_profile: str | ProcessingProfile | None = None,
     ) -> AppConfig:
         from types import SimpleNamespace
 
         from video_scribe.privacy.policy import resolve_effective_job_privacy_config
         from video_scribe.state.store import JobStore
 
+        requested = _normalize_processing_profile(processing_profile)
         store_or_stub: Any = (
             JobStore(job_dir)
             if (job_dir / "state.db").is_file()
@@ -958,6 +1038,14 @@ class VideoScribeMCPServer:
         hydrated = resolve_effective_job_privacy_config(
             store_or_stub, job_id, job_config.privacy
         )
+        if requested is not None:
+            tightened = _tightest_processing_profile(
+                hydrated.effective_processing_profile, requested
+            )
+            hydrated = hydrated.model_copy(
+                update={"enabled": True, "processing_profile": tightened}
+            )
+            hydrated = _clamp_non_media_profile_flags(hydrated)
         if hydrated != job_config.privacy:
             return job_config.model_copy(update={"privacy": hydrated})
         return job_config
@@ -970,7 +1058,9 @@ class VideoScribeMCPServer:
         model: str | None = None,
         enhance: str | None = None,
         formats: list[ExportFormat] | None = None,
+        processing_profile: str | ProcessingProfile | None = None,
     ) -> AppConfig:
+        requested_profile = _normalize_processing_profile(processing_profile)
         base_rec = self._config.recognition
         req_base_url = _optional_str(base_url, "base_url")
         req_model = _optional_str(model, "model")
@@ -1045,11 +1135,34 @@ class VideoScribeMCPServer:
             new_ingest = new_ingest.model_copy(update={"photo_enhance": req_enhance})
             new_export = new_export.model_copy(update={"photo_enhance": req_enhance})
 
+        new_privacy = self._config.privacy
+        if requested_profile is not None:
+            tightened = _tightest_processing_profile(
+                new_privacy.effective_processing_profile, requested_profile
+            )
+            new_privacy = new_privacy.model_copy(
+                update={"enabled": True, "processing_profile": tightened}
+            )
+            new_privacy = _clamp_non_media_profile_flags(
+                new_privacy.model_copy(update={"enabled": True})
+            )
+        locked, org_status = load_active_org_policy_with_status()
+        if org_status.locked_failure:
+            new_privacy = _fail_closed_privacy_config()
+        elif org_status.locked and locked is not None:
+            if not new_privacy.enabled:
+                new_privacy = PrivacyConfig.strict_default()
+            new_privacy = tighten_with_org_policy(new_privacy, locked)
+            new_privacy = _clamp_non_media_profile_flags(
+                new_privacy.model_copy(update={"enabled": True})
+            )
+
         return self._config.model_copy(
             update={
                 "ingest": new_ingest,
                 "recognition": new_rec,
                 "export": new_export,
+                "privacy": new_privacy,
             }
         )
 
@@ -1152,6 +1265,7 @@ class VideoScribeMCPServer:
         dedup_burst = _optional_bool(args.get("dedup_burst"), "dedup_burst")
         generate_report = _require_bool(args.get("generate_report", True), "generate_report")
         lang = _normalize_locale(args.get("lang", "zh"))
+        processing_profile = _normalize_processing_profile(args.get("processing_profile"))
 
         job_config = self._build_job_config(
             provider=args.get("provider"),
@@ -1159,11 +1273,14 @@ class VideoScribeMCPServer:
             model=args.get("model"),
             enhance=enhance,
             formats=formats,
+            processing_profile=processing_profile,
         )
         if job_id is not None:
             existing_dir = self._work_root / job_id
             if existing_dir.is_dir():
-                job_config = self._hydrate_job_privacy(existing_dir, job_id, job_config)
+                job_config = self._hydrate_job_privacy(
+                    existing_dir, job_id, job_config, processing_profile
+                )
         pipeline = self._instantiate_pipeline(job_config)
 
         if resolved_kind == "video":
@@ -1245,6 +1362,7 @@ class VideoScribeMCPServer:
         continue_on_error = _require_bool(
             args.get("continue_on_error", False), "continue_on_error"
         )
+        processing_profile = _normalize_processing_profile(args.get("processing_profile"))
 
         job_config = self._build_job_config(
             provider=args.get("provider"),
@@ -1252,11 +1370,14 @@ class VideoScribeMCPServer:
             model=args.get("model"),
             enhance=enhance,
             formats=formats,
+            processing_profile=processing_profile,
         )
         if job_id is not None:
             existing_dir = self._work_root / job_id
             if existing_dir.is_dir():
-                job_config = self._hydrate_job_privacy(existing_dir, job_id, job_config)
+                job_config = self._hydrate_job_privacy(
+                    existing_dir, job_id, job_config, processing_profile
+                )
         pipeline = self._instantiate_pipeline(job_config)
         export_opts = job_config.export if formats is not None else None
 
@@ -1316,19 +1437,26 @@ class VideoScribeMCPServer:
         ):
             raise MCPToolError("timeout_sec must be a positive number")
 
+        processing_profile = _normalize_processing_profile(args.get("processing_profile"))
         job_config = self._build_job_config(
             provider=args.get("provider"),
             base_url=args.get("base_url"),
             model=args.get("model"),
+            processing_profile=processing_profile,
         )
         checker = self._vlm_checker if self._vlm_checker is not None else check_vlm_endpoint
-        privacy = self._privacy_filter.effective_privacy()
+        privacy = job_config.privacy
+        org_privacy = self._privacy_filter.effective_privacy()
+        if org_privacy.enabled or org_privacy.mode.value == "offline":
+            privacy = merge_privacy_configs([privacy, org_privacy])
+            if privacy != job_config.privacy:
+                job_config = job_config.model_copy(update={"privacy": privacy})
         privacy_enabled = bool(privacy.enabled) or privacy.mode.value == "offline"
         kwargs: dict[str, Any] = {}
         gateway = None
         if privacy_enabled:
             engine = PrivacyPolicyEngine(privacy)
-            if engine.is_offline:
+            if engine.is_offline or privacy.mode.value == "offline":
                 return {
                     "provider": job_config.recognition.provider,
                     "base_url": self._redact(job_config.recognition.base_url),
@@ -1339,6 +1467,20 @@ class VideoScribeMCPServer:
                     "available_models": [],
                     "latency_ms": None,
                     "error": "OFFLINE_MODE",
+                    "hint": None,
+                    "ok": False,
+                }
+            if privacy.effective_processing_profile == ProcessingProfile.LOCAL_ONLY:
+                return {
+                    "provider": job_config.recognition.provider,
+                    "base_url": self._redact(job_config.recognition.base_url),
+                    "model": job_config.recognition.model,
+                    "configured": bool(job_config.recognition.api_key),
+                    "reachable": False,
+                    "model_found": None,
+                    "available_models": [],
+                    "latency_ms": None,
+                    "error": "LOCAL_ONLY",
                     "hint": None,
                     "ok": False,
                 }
@@ -1405,7 +1547,10 @@ class VideoScribeMCPServer:
             )
 
         hydrated = self._hydrate_job_privacy(
-            resolved_work_dir, job_id or resolved_work_dir.name, self._config
+            resolved_work_dir,
+            job_id or resolved_work_dir.name,
+            self._config,
+            _normalize_processing_profile(args.get("processing_profile")),
         )
         pipeline = self._instantiate_pipeline(hydrated)
         artifact = pipeline.generate_report(
@@ -1450,6 +1595,7 @@ class VideoScribeMCPServer:
         no_export = _require_bool(args.get("no_export", False), "no_export")
         no_report = _require_bool(args.get("no_report", False), "no_report")
         lang = _normalize_locale(args.get("lang", "zh"))
+        processing_profile = _normalize_processing_profile(args.get("processing_profile"))
 
         inferred_id = job_id
         if inferred_id is None and work_dir is None:
@@ -1480,11 +1626,13 @@ class VideoScribeMCPServer:
             base_url=args.get("base_url"),
             model=args.get("model"),
             formats=formats,
+            processing_profile=processing_profile,
         )
         job_config = self._hydrate_job_privacy(
             resolved_work_dir,
             inferred_id or resolved_work_dir.name,
             job_config,
+            processing_profile,
         )
         pipeline = self._instantiate_pipeline(job_config)
 
@@ -1864,6 +2012,15 @@ class VideoScribeMCPServer:
         from video_scribe.state.store import JobStore
 
         self._privacy_filter.filter_resource("document", job_id, "")
+        effective_privacy = self._privacy_filter.effective_privacy()
+        if (
+            effective_privacy.mode.value == "offline"
+            or effective_privacy.effective_processing_profile
+            == ProcessingProfile.LOCAL_ONLY
+        ):
+            raise MCPToolError(
+                "LOCAL_ONLY: private documents cannot be read by external clients"
+            )
         job_work_dir = self._confined_job_dir(self._work_root, job_id)
         store = JobStore(job_work_dir)
         document = store.load_merged_document()
@@ -1891,7 +2048,7 @@ class VideoScribeMCPServer:
             mermaid_crop_fallback=True,
             include_toc=False,
         )
-        engine = PrivacyPolicyEngine(self._privacy_filter.effective_privacy())
+        engine = PrivacyPolicyEngine(effective_privacy)
         validator = PrivacyValidator(engine)
         rank = {
             PrivacyDecision.ALLOW: 0,
@@ -1910,8 +2067,19 @@ class VideoScribeMCPServer:
                 if code not in reasons:
                     reasons.append(code)
 
+        configured_canaries = tuple(
+            dict.fromkeys(
+                [
+                    *effective_privacy.semantic.high_sensitivity_terms,
+                    *effective_privacy.semantic.custom_terms,
+                    *self._known_secrets(),
+                ]
+            )
+        )
         validator._scan_text(  # noqa: SLF001 - independent pre-dispatch scan
-            rendered, validator._canaries(()), _require  # noqa: SLF001
+            rendered,
+            validator._canaries(configured_canaries),  # noqa: SLF001
+            _require,
         )
 
         def _audit(event_type: str, decision: PrivacyDecision) -> None:

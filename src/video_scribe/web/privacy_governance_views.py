@@ -11,13 +11,18 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from video_scribe.config import PrivacyConfig
+from video_scribe.config import (
+    PrivacyConfig,
+    _clamp_non_media_profile_flags,
+    _tightest_processing_profile,
+)
 from video_scribe.privacy.audit import export_job_audit_summary
 from video_scribe.privacy.governance import load_active_org_policy_with_status
 from video_scribe.privacy.retention import (
     run_job_retention_cleanup,
     run_work_root_retention_cleanup,
 )
+from video_scribe.schemas.privacy import ProcessingProfile
 from video_scribe.state.store import JobStore
 from video_scribe.web.job_models import _validate_studio_job_id
 
@@ -25,6 +30,7 @@ SAFE_POLICY_OVERRIDE_KEYS = frozenset(
     {
         "enabled",
         "mode",
+        "processing_profile",
         "watermark_attenuation",
         "default_decision",
         "checks",
@@ -108,6 +114,42 @@ def sanitize_http_privacy_overrides(raw: Mapping[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+_PRIVACY_SUBMISSION_KEYS = (
+    "privacy_mode",
+    "privacy_policy",
+    "processing_profile",
+    "watermark_attenuation",
+)
+
+
+def extract_privacy_submission_options(
+    raw: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Return every privacy key from a submission payload or stored options."""
+    if not isinstance(raw, Mapping):
+        return dict.fromkeys(_PRIVACY_SUBMISSION_KEYS)
+    return {key: raw.get(key) for key in _PRIVACY_SUBMISSION_KEYS}
+
+
+def tighten_processing_profile(
+    config: PrivacyConfig, processing_profile: str | ProcessingProfile | None
+) -> PrivacyConfig:
+    """Monotonically apply a requested processing profile (never downgrades)."""
+    if processing_profile is None or processing_profile == "":
+        return config
+    try:
+        requested = ProcessingProfile(str(processing_profile).strip().lower())
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid processing profile {processing_profile!r}; expected one of "
+            "sanitized_media, structured_only, task_minimal, local_only"
+        ) from exc
+    tightened = _tightest_processing_profile(config.effective_processing_profile, requested)
+    return _clamp_non_media_profile_flags(
+        config.model_copy(update={"enabled": True, "processing_profile": tightened})
+    )
+
+
 def build_org_policy_fields() -> dict[str, Any]:
     """Return the path-free organization lock fields for policy payloads."""
     policy, status = load_active_org_policy_with_status()
@@ -122,6 +164,9 @@ def build_org_policy_fields() -> dict[str, Any]:
         "org_policy_sha256": status.sha256,
         "org_policy_fingerprint": status.policy_fingerprint,
         "org_locked_watermark_attenuation": locked_attenuation,
+        "org_locked_processing_profile": (
+            policy.effective_processing_profile.value if policy is not None else None
+        ),
     }
 
 
@@ -262,6 +307,8 @@ __all__ = [
     "cleanup_job_privacy_payload",
     "cleanup_work_root_privacy_payload",
     "export_job_privacy_audit_payload",
+    "extract_privacy_submission_options",
     "get_active_studio_job_ids",
     "sanitize_http_privacy_overrides",
+    "tighten_processing_profile",
 ]

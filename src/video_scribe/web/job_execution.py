@@ -52,7 +52,9 @@ from video_scribe.web.job_models import (
     resolve_submission_source,
 )
 from video_scribe.web.privacy_governance_views import (
+    extract_privacy_submission_options,
     sanitize_http_privacy_overrides,
+    tighten_processing_profile,
 )
 
 
@@ -79,6 +81,9 @@ def build_job_config(base_config: AppConfig, opts: dict[str, Any]) -> AppConfig:
     new_privacy = base_config.privacy
     privacy_mode = opts.get("privacy_mode")
     privacy_policy = opts.get("privacy_policy")
+    processing_profile = opts.get("processing_profile")
+    if processing_profile is None and isinstance(privacy_policy, dict):
+        processing_profile = privacy_policy.get("processing_profile")
     watermark = opts.get("watermark_attenuation")
     if watermark is not None:
         watermark = str(watermark).strip().lower() or None
@@ -88,6 +93,7 @@ def build_job_config(base_config: AppConfig, opts: dict[str, Any]) -> AppConfig:
         (isinstance(privacy_mode, str) and privacy_mode.strip())
         or privacy_policy is not None
         or (watermark is not None and watermark != "off")
+        or bool(processing_profile)
     )
     if privacy_requested:
         new_privacy = PrivacyConfig.strict_default()
@@ -119,6 +125,8 @@ def build_job_config(base_config: AppConfig, opts: dict[str, Any]) -> AppConfig:
         if watermark != "off" or new_privacy.enabled:
             update["enabled"] = True
         new_privacy = new_privacy.model_copy(update=update)
+    if processing_profile:
+        new_privacy = tighten_processing_profile(new_privacy, processing_profile)
     if privacy_requested:
         new_privacy = tighten_with_org_policy(new_privacy, base_config.privacy)
     locked, org_status = load_active_org_policy_with_status()
@@ -247,8 +255,7 @@ def build_submission_record(
             "generate_report": bool(merged_payload.get("generate_report", True)),
             "dedup_burst": dedup_burst,
             "dewarp": dewarp,
-            "privacy_mode": merged_payload.get("privacy_mode"),
-            "privacy_policy": merged_payload.get("privacy_policy"),
+            **extract_privacy_submission_options(merged_payload),
             **common_opts,
         },
     )
@@ -791,9 +798,8 @@ def build_extract_from_scan_options(
         "formats": eff_formats,
         "lang": record.options.get("lang") if record else default_lang,
         "enhance": record.options.get("enhance") if record else None,
-        "generate_report": (
-            record.options.get("generate_report", True) if record else True
-        ),
+        "generate_report": record.options.get("generate_report", True) if record else True,
+        **extract_privacy_submission_options(record.options if record else None),
     }
 
 

@@ -51,7 +51,7 @@ from video_scribe.recognition.sidecar import (
     _extract_models_from_payload,
     normalize_sidecar_root_url,
 )
-from video_scribe.schemas.privacy import RequestPurpose
+from video_scribe.schemas.privacy import ProcessingProfile, RequestPurpose
 
 _is_studio_fallback_disabled = studio_fallback_disabled
 
@@ -1395,6 +1395,19 @@ def diagnose_vlm_connection(
                 latency_ms=None,
                 fingerprint=fingerprint,
                 detail_safe="Offline mode forbids all network connectivity checks.",
+            )
+        if privacy_config.effective_processing_profile == ProcessingProfile.LOCAL_ONLY:
+            return _diag_response(
+                ok=False,
+                code="LOCAL_ONLY",
+                app_name=app_name,
+                model=resolved_model,
+                latency_ms=None,
+                fingerprint=fingerprint,
+                detail_safe=(
+                    "Processing profile local_only forbids external network "
+                    "connectivity checks."
+                ),
             )
     requires_key = bool(preset_meta.get("requires_key", True))
     if preset_id == "custom" and is_local_endpoint(validated_url):

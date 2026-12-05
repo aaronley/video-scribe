@@ -870,11 +870,16 @@ class PrivacyGateway:
                 fields.add("code")
             if block.table_headers or block.table_rows:
                 fields.add("table")
-            if block.equation_display or block.block_type == BlockType.EQUATION:
+            if (
+                block.equation_display
+                or block.block_type == BlockType.EQUATION
+                or block.symbol_definitions
+            ):
                 fields.add("equation")
             if (
                 block.block_type == BlockType.FIGURE
                 or block.chart_nodes
+                or block.chart_edges
                 or block.chart_series_labels
             ):
                 fields.add("chart")
@@ -894,7 +899,13 @@ class PrivacyGateway:
             total += len(block.code_language or "")
             total += sum(len(cell) for cell in block.table_headers)
             total += sum(len(cell) for row in block.table_rows for cell in row)
+            total += sum(
+                len(key) + len(value) for key, value in block.symbol_definitions.items()
+            )
+            total += sum(len(node) for node in block.chart_nodes)
+            total += sum(len(item) for edge in block.chart_edges for item in edge)
             total += sum(len(label) for label in block.chart_series_labels)
+        total += len(content.target_language or "")
         return total
 
     def _ensure_job(self, job_id: str, classification: SourceClassification) -> None:
