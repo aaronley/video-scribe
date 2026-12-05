@@ -12,7 +12,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -410,6 +410,205 @@ _CARD_CONTEXT_RE = re.compile(
 )
 _IBAN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2}\d{2}[A-Z0-9]{11,30})(?![A-Za-z0-9])")
 
+_SPACED_SINGLE_LOCAL = (
+    r"(?:[A-Za-z0-9_%+-](?![A-Za-z0-9_%+-])[ \t]+)+[A-Za-z0-9_%+-](?![A-Za-z0-9_%+-])"
+)
+_SPACED_LOCAL_RE = re.compile(
+    rf"(?<![A-Za-z0-9_%+-])(?:{_SPACED_SINGLE_LOCAL}|[A-Za-z0-9_%+-]+)"
+    rf"(?:[ \t]*\.[ \t]*(?:{_SPACED_SINGLE_LOCAL}|[A-Za-z0-9_%+-]+))*$"
+)
+_SPACED_SINGLE_HOST = r"(?:[A-Za-z0-9-](?![A-Za-z0-9-])[ \t]+)+[A-Za-z0-9-](?![A-Za-z0-9-])"
+_SPACED_SINGLE_TLD = r"(?:[A-Za-z](?![A-Za-z0-9])[ \t]+){1,11}[A-Za-z](?![A-Za-z0-9])"
+_SPACED_DOMAIN_RE = re.compile(
+    rf"^(?:(?:{_SPACED_SINGLE_HOST}|[A-Za-z0-9-]+)[ \t]*\.[ \t]*)+"
+    rf"(?:{_SPACED_SINGLE_TLD}|[A-Za-z]{{2,12}}(?![A-Za-z0-9]))"
+)
+_COMPACT_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}$")
+
+_SPACED_TOKEN_BODY = (
+    r"[ \t]*(?:(?:[A-Za-z0-9_-](?![A-Za-z0-9_-])[ \t]+)*"
+    r"[A-Za-z0-9_-](?![A-Za-z0-9_-])|[A-Za-z0-9_-]+)"
+)
+_SPACED_CRED_SPECS: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    (
+        "privacy.semantic.cred.spaced_openai",
+        re.compile(
+            r"(?<![A-Za-z0-9_-])"
+            r"s[ \t]*k[ \t]*-[ \t]*"
+            r"(?:(?:p[ \t]*r[ \t]*o[ \t]*j|a[ \t]*n[ \t]*t)[ \t]*-[ \t]*)?"
+            + _SPACED_TOKEN_BODY
+        ),
+        11,
+    ),
+    (
+        "privacy.semantic.cred.spaced_stripe",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:s|r)[ \t]*k[ \t]*_[ \t]*l[ \t]*i[ \t]*v[ \t]*e[ \t]*_"
+            + _SPACED_TOKEN_BODY
+        ),
+        20,
+    ),
+    (
+        "privacy.semantic.cred.spaced_github",
+        re.compile(
+            r"(?<![A-Za-z0-9_])"
+            r"(?:g[ \t]*h[ \t]*[pousr][ \t]*_|"
+            r"g[ \t]*i[ \t]*t[ \t]*h[ \t]*u[ \t]*b[ \t]*_[ \t]*p[ \t]*a[ \t]*t[ \t]*_)"
+            + _SPACED_TOKEN_BODY
+        ),
+        20,
+    ),
+    (
+        "privacy.semantic.cred.spaced_aws",
+        re.compile(
+            r"(?<![A-Za-z0-9_])A[ \t]*[KS][ \t]*I[ \t]*A"
+            r"[ \t]*(?:(?:[0-9A-Z](?![0-9A-Z])[ \t]+)*[0-9A-Z](?![0-9A-Z])|[0-9A-Z]{16})"
+        ),
+        20,
+    ),
+    (
+        "privacy.semantic.cred.spaced_slack",
+        re.compile(
+            r"(?<![A-Za-z0-9_])x[ \t]*o[ \t]*x[ \t]*[baprs][ \t]*-" + _SPACED_TOKEN_BODY
+        ),
+        15,
+    ),
+    (
+        "privacy.semantic.cred.spaced_gitlab",
+        re.compile(
+            r"(?<![A-Za-z0-9_])g[ \t]*l[ \t]*p[ \t]*a[ \t]*t[ \t]*-" + _SPACED_TOKEN_BODY
+        ),
+        22,
+    ),
+    (
+        "privacy.semantic.cred.spaced_google_api",
+        re.compile(r"(?<![A-Za-z0-9_])A[ \t]*I[ \t]*z[ \t]*a" + _SPACED_TOKEN_BODY),
+        34,
+    ),
+)
+
+_SPACED_INTERNAL_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])h[ \t]*t[ \t]*t[ \t]*p(?:[ \t]*s)?[ \t]*:[ \t]*/[ \t]*/[ \t]*"
+    r"(?:[A-Za-z0-9._:/-](?![A-Za-z0-9._:/-])|[A-Za-z0-9._:/-]+)"
+    r"(?:[ \t]*(?:[A-Za-z0-9._:/-](?![A-Za-z0-9._:/-])|[./:-][ \t]*[A-Za-z0-9._:/-]+))+",
+    re.IGNORECASE,
+)
+_SPACED_INTERNAL_URL_STRICT_RE = re.compile(
+    r"^https?://(?:"
+    r"10(?:\.\d{1,3}){3}"
+    r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}"
+    r"|192\.168(?:\.\d{1,3}){2}"
+    r"|intranet(?:\.[a-z0-9-]+)*"
+    r"|(?:[a-z0-9-]+\.)*(?:internal|corp|local|invalid)"
+    r")(?::\d{1,5})?(?:/[^\s)\]>'\"`<>]*)?$",
+    re.IGNORECASE,
+)
+_SPACED_INTERNAL_DOMAIN_RE = re.compile(
+    r"(?<![@A-Za-z0-9_./\\-])"
+    r"(?:(?:[A-Za-z0-9-](?![A-Za-z0-9-])[ \t]+)*[A-Za-z0-9-]+[ \t]*\.[ \t]*)+"
+    r"(?:i[ \t]*n[ \t]*t[ \t]*e[ \t]*r[ \t]*n[ \t]*a[ \t]*l|"
+    r"c[ \t]*o[ \t]*r[ \t]*p|"
+    r"l[ \t]*o[ \t]*c[ \t]*a[ \t]*l|"
+    r"i[ \t]*n[ \t]*v[ \t]*a[ \t]*l[ \t]*i[ \t]*d)"
+    r"(?![A-Za-z0-9_-]|[ \t]*\.[ \t]*[A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+
+def _iter_spaced_email_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Find space-obfuscated email addresses without false positives on prose."""
+    if "@" not in text:
+        return
+    for at_match in re.finditer(r"[ \t]*@[ \t]*", text):
+        at_start, at_end = at_match.start(), at_match.end()
+        line_start = max(text.rfind("\n", 0, at_start) + 1, at_start - 160)
+        line_end_nl = text.find("\n", at_end)
+        line_end = min(line_end_nl if line_end_nl != -1 else len(text), at_end + 160)
+        left = text[line_start:at_start]
+        right = text[at_end:line_end]
+        left_m = _SPACED_LOCAL_RE.search(left)
+        right_m = _SPACED_DOMAIN_RE.match(right)
+        if left_m is None or right_m is None:
+            continue
+        span_start = line_start + left_m.start()
+        span_end = at_end + right_m.end()
+        raw = text[span_start:span_end]
+        if " " not in raw and "\t" not in raw:
+            continue
+        compact = re.sub(r"[ \t]+", "", raw)
+        if _COMPACT_EMAIL_RE.fullmatch(compact):
+            yield span_start, span_end
+
+
+def _append_spaced_obfuscation_hits(
+    text: str,
+    extra: list[tuple[int, int, MarkCategory, str, float, ReasonCode | None]],
+) -> None:
+    """Append findings for space-obfuscated emails, internal URLs/domains, and secrets."""
+    for start, end in _iter_spaced_email_spans(text):
+        extra.append(
+            (
+                start,
+                end,
+                MarkCategory.TEXT_ENTITY,
+                "privacy.semantic.email.spaced",
+                0.96,
+                None,
+            )
+        )
+
+    for detector_id, pattern, min_compact_len in _SPACED_CRED_SPECS:
+        for match in pattern.finditer(text):
+            raw = match.group(0)
+            if " " not in raw and "\t" not in raw:
+                continue
+            compact = re.sub(r"[ \t]+", "", raw)
+            if len(compact) >= min_compact_len:
+                extra.append(
+                    (
+                        match.start(),
+                        match.end(),
+                        MarkCategory.SECRET_BODY,
+                        detector_id,
+                        0.98,
+                        ReasonCode.CREDENTIAL_DETECTED,
+                    )
+                )
+
+    if ":" in text and "/" in text:
+        for match in _SPACED_INTERNAL_URL_RE.finditer(text):
+            raw = match.group(0)
+            if " " not in raw and "\t" not in raw:
+                continue
+            compact = re.sub(r"[ \t]+", "", raw)
+            if _SPACED_INTERNAL_URL_STRICT_RE.fullmatch(compact):
+                extra.append(
+                    (
+                        match.start(),
+                        match.end(),
+                        MarkCategory.CODE_ID,
+                        "privacy.semantic.internal_url.spaced",
+                        0.96,
+                        None,
+                    )
+                )
+
+    if "." in text:
+        for match in _SPACED_INTERNAL_DOMAIN_RE.finditer(text):
+            raw = match.group(0)
+            if " " not in raw and "\t" not in raw:
+                continue
+            extra.append(
+                (
+                    match.start(),
+                    match.end(),
+                    MarkCategory.CODE_ID,
+                    "privacy.semantic.internal_domain.spaced",
+                    0.94,
+                    None,
+                )
+            )
+
 
 class RuleCredentialAndPiiEngine:
     """All P1 credential/PII rules plus expanded credential and numeric checks."""
@@ -465,12 +664,21 @@ class RuleCredentialAndPiiEngine:
 
         for match in _CARD_CANDIDATE_RE.finditer(text):
             raw = match.group(0)
+            if (match.start() > 0 and text[match.start() - 1].isalpha()) or (
+                match.end() < len(text) and text[match.end()].isalpha()
+            ):
+                continue
             digits = re.sub(r"\D", "", raw)
             if not _luhn_ok(digits):
                 continue
-            has_separator = any(sep in raw for sep in (" ", "-"))
+            has_space = " " in raw
+            has_dash = "-" in raw
+            has_separator = has_space or has_dash
             window = text[max(0, match.start() - 48) : min(len(text), match.end() + 48)]
-            if not has_separator and not _CARD_CONTEXT_RE.search(window):
+            has_card_context = bool(_CARD_CONTEXT_RE.search(window))
+            if not has_separator and not has_card_context:
+                continue
+            if has_space and has_dash and not has_card_context:
                 continue
             extra.append(
                 (
@@ -496,6 +704,8 @@ class RuleCredentialAndPiiEngine:
                         ReasonCode.CREDENTIAL_DETECTED,
                     )
                 )
+
+        _append_spaced_obfuscation_hits(text, extra)
 
         for offset, (start, end, category, detector_id, confidence, reason) in enumerate(extra):
             span = view.map_span(start, end)
@@ -845,11 +1055,32 @@ class _CompositeTextEngine:
         return deduped
 
 
-class CompositeSemanticDetector:
-    """Orchestrate the four deterministic P2 engines over one normalized view."""
+class _CallableDetectorAdapter:
+    """Adapter exposing a pluggable ``Callable[[str], Sequence[PrivacyFinding]]`` hook."""
 
-    def __init__(self, engines: Sequence[SemanticDetectorEngine] | None = None) -> None:
-        text_engines = (
+    def __init__(self, fn: Callable[[str], Sequence[PrivacyFinding]]) -> None:
+        self._fn = fn
+
+    def detect_text(
+        self,
+        view: NormalizedTextView,
+        *,
+        source: SourceRef,
+        context: SemanticDetectionContext,
+    ) -> list[PrivacyFinding]:
+        del source, context
+        return list(self._fn(view.original))
+
+
+class CompositeSemanticDetector:
+    """Orchestrate the deterministic P2 engines plus optional pluggable detectors."""
+
+    def __init__(
+        self,
+        engines: Sequence[SemanticDetectorEngine] | None = None,
+        extra_detectors: Sequence[Callable[[str], Sequence[PrivacyFinding]]] = (),
+    ) -> None:
+        base_engines: tuple[SemanticDetectorEngine, ...] = (
             tuple(engines)
             if engines is not None
             else (
@@ -858,7 +1089,11 @@ class CompositeSemanticDetector:
                 OrgCustomPolicyEngine(),
             )
         )
-        self._text_engine = (
+        hook_engines: tuple[SemanticDetectorEngine, ...] = tuple(
+            _CallableDetectorAdapter(fn) for fn in extra_detectors
+        )
+        text_engines = (*base_engines, *hook_engines)
+        self._text_engine: SemanticDetectorEngine = (
             text_engines[0]
             if len(text_engines) == 1
             else _CompositeTextEngine(text_engines)

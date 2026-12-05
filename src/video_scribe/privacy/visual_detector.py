@@ -13,6 +13,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,8 @@ from PIL import Image
 
 from video_scribe.cancellation import CancelToken
 from video_scribe.config import validate_local_template_path
+from video_scribe.privacy.detectors.qr_detector import QrBarcodeDetector
+from video_scribe.privacy.detectors.ui_chrome_detector import UiChromeIdentityDetector
 from video_scribe.privacy.metadata import inspect_image_metadata, verify_image_metadata_clean
 from video_scribe.privacy.models import (
     DynamicFrameCheckResult,
@@ -43,18 +46,23 @@ from video_scribe.privacy.semantic_detector import (
 from video_scribe.schemas.document_ir import NormBBox
 from video_scribe.schemas.privacy import (
     CoordinateTransformStep,
+    DetectionEvidence,
     MarkCategory,
+    ObservationStatus,
     PrivacyFinding,
     ReasonCode,
     SourceRef,
+    SupportStatus,
 )
 
 __all__ = [
+    "LayeredVisualInspectionReport",
     "assess_content_overlap",
     "detect_logo_candidates",
     "detect_repeated_visual_marks",
     "inspect_cropped_figure_z1",
     "inspect_frame_visual",
+    "inspect_frame_visual_layered",
     "verify_dynamic_frame_identities",
 ]
 
@@ -1516,6 +1524,118 @@ def inspect_cropped_figure_z1(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class LayeredVisualInspectionReport:
+    """Layered visual inspection combining legacy report, findings, and evidence."""
+
+    report: VisualInspectionReport
+    findings: tuple[PrivacyFinding, ...]
+    evidences: tuple[DetectionEvidence, ...]
+
+
+def _visual_artifact_sha256(image: Image.Image) -> str:
+    rgb = _pil_to_rgb_array(image)
+    return hashlib.sha256(np.ascontiguousarray(rgb).tobytes()).hexdigest()
+
+
+def _base_visual_evidences(
+    base_findings: Sequence[PrivacyFinding],
+    *,
+    source: SourceRef,
+    artifact_sha256: str,
+    policy_fingerprint: str,
+) -> list[DetectionEvidence]:
+    evidences: list[DetectionEvidence] = []
+    for idx, finding in enumerate(base_findings):
+        ev_id = finding.evidence_id or f"ev_vis_{finding.finding_id[:16]}_{idx:03d}"
+        if finding.policy_reason == ReasonCode.DETECTOR_UNAVAILABLE:
+            support = SupportStatus.UNAVAILABLE
+            obs = ObservationStatus.INCONCLUSIVE
+            reasons: tuple[ReasonCode, ...] = (ReasonCode.DETECTOR_UNAVAILABLE,)
+        else:
+            support = SupportStatus.SUPPORTED
+            obs = ObservationStatus.DETECTED
+            reasons = (finding.policy_reason,) if finding.policy_reason is not None else ()
+        evidences.append(
+            DetectionEvidence(
+                evidence_id=ev_id,
+                source_ref=source,
+                artifact_sha256=artifact_sha256,
+                detector_id=finding.detector_id,
+                detector_version=finding.detector_version,
+                policy_fingerprint=policy_fingerprint,
+                mark_category=finding.category,
+                support_status=support,
+                observation=obs,
+                confidence=finding.confidence,
+                coordinate_space="frame_norm" if finding.bbox_norm is not None else None,
+                bbox=finding.bbox_norm,
+                reason_codes=reasons,
+            )
+        )
+    if not evidences:
+        tag = hashlib.sha256(
+            f"{source.job_id}|{source.source_id}|{source.frame_id or ''}|{artifact_sha256}".encode()
+        ).hexdigest()
+        evidences.append(
+            DetectionEvidence(
+                evidence_id=f"ev_vis_{tag[:16]}",
+                source_ref=source,
+                artifact_sha256=artifact_sha256,
+                detector_id="privacy.visual.pixel",
+                detector_version=_DETECTOR_VERSION,
+                policy_fingerprint=policy_fingerprint,
+                mark_category=MarkCategory.VIS_REPEAT,
+                support_status=SupportStatus.SUPPORTED,
+                observation=ObservationStatus.NOT_DETECTED,
+                confidence=1.0,
+                coordinate_space="frame_norm",
+            )
+        )
+    return evidences
+
+
+def _run_extra_visual_layers(
+    image: Image.Image,
+    *,
+    source: SourceRef,
+    ocr_boxes: Sequence[OcrTextBox],
+    enable_qr_scan: bool,
+    enable_ui_chrome_scan: bool,
+    artifact_sha256: str,
+    policy_fingerprint: str,
+    qr_detector: QrBarcodeDetector | None = None,
+    ui_chrome_detector: UiChromeIdentityDetector | None = None,
+) -> tuple[list[PrivacyFinding], list[DetectionEvidence]]:
+    extra_findings: list[PrivacyFinding] = []
+    extra_evidences: list[DetectionEvidence] = []
+    frame_id = source.frame_id or source.source_id
+    if enable_qr_scan:
+        qr = qr_detector or QrBarcodeDetector()
+        qr_findings, qr_evidences = qr.detect_frame(
+            image,
+            frame_id=frame_id,
+            artifact_sha256=artifact_sha256,
+            policy_fingerprint=policy_fingerprint,
+            source_ref=source,
+        )
+        extra_findings.extend(qr_findings)
+        extra_evidences.extend(qr_evidences)
+    if enable_ui_chrome_scan:
+        ui = ui_chrome_detector or UiChromeIdentityDetector()
+        ui_findings, ui_evidences = ui.detect_frame(
+            image,
+            frame_id=frame_id,
+            artifact_sha256=artifact_sha256,
+            policy_fingerprint=policy_fingerprint,
+            source_ref=source,
+            ocr_boxes=ocr_boxes,
+        )
+        extra_findings.extend(ui_findings)
+        extra_evidences.extend(ui_evidences)
+    return extra_findings, extra_evidences
+
+
 def inspect_frame_visual(
     image: Image.Image,
     *,
@@ -1524,6 +1644,10 @@ def inspect_frame_visual(
     proposed_redaction_boxes: Sequence[NormBBox] = (),
     config: VisualDetectionConfig | None = None,
     cancel_token: CancelToken | None = None,
+    enable_qr_scan: bool = False,
+    enable_ui_chrome_scan: bool = False,
+    artifact_sha256: str | None = None,
+    policy_fingerprint: str = "default",
 ) -> VisualInspectionReport:
     """Convenience wrapper aggregating visual detectors and foreground overlap checks."""
     _check_cancel(cancel_token)
@@ -1548,7 +1672,27 @@ def inspect_frame_visual(
         )
     )
 
-    detector_unavailable = any(
+    if enable_qr_scan or enable_ui_chrome_scan:
+        _check_cancel(cancel_token)
+        sha256_val = artifact_sha256 or _visual_artifact_sha256(image)
+        extra_findings, extra_evidences = _run_extra_visual_layers(
+            image,
+            source=source,
+            ocr_boxes=ocr_boxes,
+            enable_qr_scan=enable_qr_scan,
+            enable_ui_chrome_scan=enable_ui_chrome_scan,
+            artifact_sha256=sha256_val,
+            policy_fingerprint=policy_fingerprint,
+        )
+        findings.extend(extra_findings)
+        extra_unavailable = any(
+            ev.support_status in {SupportStatus.UNAVAILABLE, SupportStatus.ERROR}
+            for ev in extra_evidences
+        )
+    else:
+        extra_unavailable = False
+
+    detector_unavailable = extra_unavailable or any(
         f.policy_reason == ReasonCode.DETECTOR_UNAVAILABLE for f in findings
     )
 
@@ -1582,4 +1726,66 @@ def inspect_frame_visual(
         overlaps=overlaps,
         body_retention_estimate=body_retention,
         detector_unavailable=detector_unavailable,
+    )
+
+
+def inspect_frame_visual_layered(
+    image: Image.Image,
+    *,
+    source: SourceRef,
+    ocr_boxes: Sequence[OcrTextBox] = (),
+    proposed_redaction_boxes: Sequence[NormBBox] = (),
+    config: VisualDetectionConfig | None = None,
+    cancel_token: CancelToken | None = None,
+    enable_qr_scan: bool = True,
+    enable_ui_chrome_scan: bool = True,
+    artifact_sha256: str | None = None,
+    policy_fingerprint: str = "default",
+    qr_detector: QrBarcodeDetector | None = None,
+    ui_chrome_detector: UiChromeIdentityDetector | None = None,
+) -> LayeredVisualInspectionReport:
+    """Run layered local visual, QR/barcode, and UI chrome inspection with evidence."""
+    _check_cancel(cancel_token)
+    sha256_val = artifact_sha256 or _visual_artifact_sha256(image)
+    base_report = inspect_frame_visual(
+        image,
+        source=source,
+        ocr_boxes=ocr_boxes,
+        proposed_redaction_boxes=proposed_redaction_boxes,
+        config=config,
+        cancel_token=cancel_token,
+    )
+    evidences = _base_visual_evidences(
+        base_report.findings,
+        source=source,
+        artifact_sha256=sha256_val,
+        policy_fingerprint=policy_fingerprint,
+    )
+    extra_findings, extra_evidences = _run_extra_visual_layers(
+        image,
+        source=source,
+        ocr_boxes=ocr_boxes,
+        enable_qr_scan=enable_qr_scan,
+        enable_ui_chrome_scan=enable_ui_chrome_scan,
+        artifact_sha256=sha256_val,
+        policy_fingerprint=policy_fingerprint,
+        qr_detector=qr_detector,
+        ui_chrome_detector=ui_chrome_detector,
+    )
+    all_findings = (*base_report.findings, *extra_findings)
+    all_evidences = (*evidences, *extra_evidences)
+    detector_unavailable = base_report.detector_unavailable or any(
+        ev.support_status in {SupportStatus.UNAVAILABLE, SupportStatus.ERROR}
+        for ev in extra_evidences
+    )
+    combined_report = VisualInspectionReport(
+        findings=all_findings,
+        overlaps=base_report.overlaps,
+        body_retention_estimate=base_report.body_retention_estimate,
+        detector_unavailable=detector_unavailable,
+    )
+    return LayeredVisualInspectionReport(
+        report=combined_report,
+        findings=all_findings,
+        evidences=all_evidences,
     )

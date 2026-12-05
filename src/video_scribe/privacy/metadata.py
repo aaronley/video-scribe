@@ -21,7 +21,9 @@ from video_scribe.schemas.privacy import (
 )
 
 __all__ = [
+    "detect_c2pa_or_jumbf_marker",
     "inspect_image_metadata",
+    "sniff_image_container_format",
     "strip_image_metadata",
     "verify_image_metadata_clean",
 ]
@@ -857,3 +859,181 @@ def verify_image_metadata_clean(image_bytes: bytes) -> list[str]:
         ) from exc
 
     return [field_key for _, field_key, _ in records]
+
+
+_C2PA_JUMBF_UUID = bytes.fromhex("d8fec3d61b0e483c92975828877ec481")
+_ISOBMFF_CONTAINER_BOXES = frozenset(
+    {
+        b"meta",
+        b"iprp",
+        b"ipco",
+        b"moov",
+        b"udta",
+        b"trak",
+        b"mdia",
+        b"minf",
+        b"stbl",
+        b"ipro",
+    }
+)
+
+
+def sniff_image_container_format(raw: bytes) -> str:
+    """Identify image container format using pure-stdlib header checks.
+
+    Returns one of ``"jpeg"``, ``"png"``, ``"webp"``, ``"isobmff"``, or ``"unknown"``.
+    """
+    data = bytes(raw)
+    n = len(data)
+    if n < 8:
+        return "unknown"
+    if data[:2] == b"\xff\xd8":
+        return "jpeg"
+    if data[:8] == _PNG_SIGNATURE:
+        return "png"
+    if n >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if n >= 12 and data[4:8] == b"ftyp":
+        box_size = struct.unpack(">I", data[0:4])[0]
+        if box_size >= 12:
+            return "isobmff"
+    return "unknown"
+
+
+def _sniff_jpeg_jumbf(data: bytes) -> tuple[bool, str]:
+    n = len(data)
+    pos = 2
+    while pos < n:
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = data[pos]
+        pos += 1
+        if marker == 0x00:
+            continue
+        if marker in (0xD9, 0xDA):
+            break
+        if marker == 0x01 or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > n:
+            break
+        seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+        if seg_len < 2:
+            break
+        seg_end = min(pos + seg_len, n)
+        if marker == 0xEB:
+            payload = data[pos + 2 : seg_end]
+            if (
+                payload.startswith(b"JP")
+                or b"jumb" in payload[:32]
+                or b"c2pa" in payload[:64]
+                or b"JUMBF" in payload[:64]
+            ):
+                return True, "jpeg_app11_jumbf"
+        if pos + seg_len > n:
+            break
+        pos += seg_len
+    return False, "no_c2pa_marker"
+
+
+def _sniff_png_c2pa(data: bytes) -> tuple[bool, str]:
+    n = len(data)
+    pos = 8
+    while pos + 8 <= n:
+        length, chunk_type = struct.unpack(">I4s", data[pos : pos + 8])
+        if chunk_type == b"caBX":
+            return True, "png_cabx_chunk"
+        if chunk_type in (b"c2pa", b"jumb"):
+            return True, f"png_{chunk_type.decode('ascii').lower()}_chunk"
+        next_pos = pos + 12 + length
+        if next_pos <= pos or next_pos > n:
+            break
+        if chunk_type == b"IEND":
+            break
+        pos = next_pos
+    return False, "no_c2pa_marker"
+
+
+def _sniff_webp_c2pa(data: bytes) -> tuple[bool, str]:
+    n = len(data)
+    pos = 12
+    while pos + 8 <= n:
+        fourcc = data[pos : pos + 4]
+        chunk_size = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
+        if fourcc in (b"C2PA", b"c2pa"):
+            return True, "webp_c2pa_chunk"
+        if fourcc in (b"JUMB", b"jumb"):
+            return True, "webp_jumb_chunk"
+        padded = chunk_size + (chunk_size & 1)
+        next_pos = pos + 8 + padded
+        if next_pos <= pos or next_pos > n:
+            break
+        pos = next_pos
+    return False, "no_c2pa_marker"
+
+
+def _sniff_isobmff_boxes(data: bytes, start: int, end: int, depth: int = 0) -> tuple[bool, str]:
+    if depth > 8:
+        return False, "no_c2pa_marker"
+    pos = start
+    while pos + 8 <= end:
+        size32, box_type = struct.unpack(">I4s", data[pos : pos + 8])
+        header_len = 8
+        if size32 == 1:
+            if pos + 16 > end:
+                break
+            box_size = struct.unpack(">Q", data[pos + 8 : pos + 16])[0]
+            header_len = 16
+        elif size32 == 0:
+            box_size = end - pos
+        else:
+            box_size = size32
+        if box_size < header_len or pos + box_size > end:
+            break
+        if box_type in (b"jumb", b"c2pa"):
+            return True, f"isobmff_{box_type.decode('ascii')}_box"
+        if box_type == b"uuid" and box_size >= header_len + 16:
+            if data[pos + header_len : pos + header_len + 16] == _C2PA_JUMBF_UUID:
+                return True, "isobmff_jumb_uuid_box"
+        if box_type in _ISOBMFF_CONTAINER_BOXES:
+            child_start = pos + header_len
+            box_end = pos + box_size
+            if box_type == b"meta" and child_start + 12 <= box_end:
+                # ISO 14496-12 meta is a FullBox (+4 version/flags); verify child header fits.
+                cand_size = struct.unpack(">I", data[child_start + 4 : child_start + 8])[0]
+                if 8 <= cand_size <= (box_end - (child_start + 4)):
+                    found, detail = _sniff_isobmff_boxes(
+                        data, child_start + 4, box_end, depth + 1
+                    )
+                    if found:
+                        return True, detail
+            found, detail = _sniff_isobmff_boxes(data, child_start, box_end, depth + 1)
+            if found:
+                return True, detail
+        pos += box_size
+    return False, "no_c2pa_marker"
+
+
+def detect_c2pa_or_jumbf_marker(raw: bytes) -> tuple[bool, str]:
+    """Read-only stdlib binary container sniffer for C2PA / JUMBF markers.
+
+    Detects JPEG ``APP11`` (``0xFF 0xEB``) JUMBF segments, PNG ``caBX``/``c2pa``/
+    ``jumb`` chunks, WebP ``C2PA``/``JUMB`` RIFF chunks, and ISOBMFF/HEIF/AVIF
+    ``jumb``/``c2pa``/C2PA-UUID boxes.
+    """
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise TypeError("raw must be a bytes-like object")
+    data = bytes(raw)
+    if not data:
+        return False, "empty"
+    fmt = sniff_image_container_format(data)
+    if fmt == "jpeg":
+        return _sniff_jpeg_jumbf(data)
+    if fmt == "png":
+        return _sniff_png_c2pa(data)
+    if fmt == "webp":
+        return _sniff_webp_c2pa(data)
+    if fmt == "isobmff":
+        return _sniff_isobmff_boxes(data, 0, len(data))
+    return False, "unknown_container"

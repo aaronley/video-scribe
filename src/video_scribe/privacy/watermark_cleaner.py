@@ -8,8 +8,12 @@ All L*/a*/b* thresholds use OpenCV 8-bit ``cv2.COLOR_BGR2LAB`` scale
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -17,11 +21,28 @@ import numpy.typing as npt
 from PIL import Image
 
 from video_scribe.cancellation import CancelToken
+from video_scribe.privacy.restoration_gate import (
+    RestorationAdmissionDecision,
+    RestorationFidelityReport,
+    evaluate_restoration_admission,
+    verify_restoration_fidelity,
+)
+from video_scribe.schemas.privacy import (
+    C2paVerificationStatus,
+    DetectionEvidence,
+    IssuerMarkChangeAuthorization,
+    PrivacyDecision,
+    PrivacyMode,
+    ReasonCode,
+    SourceClassification,
+)
 
 __all__ = [
+    "GuardedWatermarkAttenuationResult",
     "WatermarkAttenuationMode",
     "WatermarkAttenuationResult",
     "attenuate_faint_watermarks",
+    "attenuate_faint_watermarks_guarded",
     "attenuate_faint_watermarks_pil",
 ]
 
@@ -450,3 +471,177 @@ def attenuate_faint_watermarks_pil(
         finally:
             out_pil.close()
     return out_pil, res
+
+
+@dataclass(frozen=True, slots=True)
+class GuardedWatermarkAttenuationResult:
+    """Result of 2-stage gated attenuation with post-restoration fidelity rollback."""
+
+    image: np.ndarray
+    applied: bool
+    mode: WatermarkAttenuationMode
+    admission: RestorationAdmissionDecision
+    attenuation: WatermarkAttenuationResult | None
+    fidelity: RestorationFidelityReport | None
+    rolled_back: bool
+    decision: PrivacyDecision
+    reason_codes: tuple[ReasonCode, ...]
+
+
+def _to_rgb_view(
+    image_u8: npt.NDArray[np.uint8],
+    *,
+    input_color_order: Literal["bgr", "rgb"],
+) -> npt.NDArray[np.uint8]:
+    bgr, _alpha, _kind = _extract_bgr_and_alpha(image_u8)
+    if input_color_order == "rgb" and image_u8.ndim == 3 and image_u8.shape[2] >= 3:
+        return np.ascontiguousarray(image_u8[:, :, :3])
+    return np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+
+def _swap_rb_if_rgb(
+    arr: npt.NDArray[np.uint8],
+    *,
+    input_color_order: Literal["bgr", "rgb"],
+    to_bgr: bool,
+) -> npt.NDArray[np.uint8]:
+    if input_color_order != "rgb" or arr.ndim != 3 or arr.shape[2] < 3:
+        return arr
+    if arr.shape[2] == 4:
+        code = cv2.COLOR_RGBA2BGRA if to_bgr else cv2.COLOR_BGRA2RGBA
+    else:
+        code = cv2.COLOR_RGB2BGR if to_bgr else cv2.COLOR_BGR2RGB
+    return np.ascontiguousarray(cv2.cvtColor(arr, code))
+
+
+def _guarded_noop(
+    image_u8: npt.NDArray[np.uint8],
+    parsed_mode: WatermarkAttenuationMode,
+    admission: RestorationAdmissionDecision,
+    *,
+    attenuation: WatermarkAttenuationResult | None = None,
+    fidelity: RestorationFidelityReport | None = None,
+    rolled_back: bool = False,
+    decision: PrivacyDecision,
+    reason_codes: tuple[ReasonCode, ...],
+) -> GuardedWatermarkAttenuationResult:
+    return GuardedWatermarkAttenuationResult(
+        image=image_u8.copy(), applied=False, mode=parsed_mode, admission=admission,
+        attenuation=attenuation, fidelity=fidelity, rolled_back=rolled_back,
+        decision=decision, reason_codes=reason_codes,
+    )
+
+
+def attenuate_faint_watermarks_guarded(
+    image: np.ndarray,
+    *,
+    mode: WatermarkAttenuationMode | str = WatermarkAttenuationMode.AUTO,
+    strength: float = 0.92,
+    is_screen_photo: bool | None = None,
+    c2pa_status: C2paVerificationStatus = C2paVerificationStatus.ABSENT,
+    implicit_signals: Sequence[DetectionEvidence] = (),
+    source_classification: SourceClassification = SourceClassification.UNKNOWN,
+    issuer_auth: IssuerMarkChangeAuthorization | None = None,
+    job_id: str | None = None,
+    mark_family_id: str | None = None,
+    allowed_issuer_authority_refs: Sequence[str] | AbstractSet[str] = (),
+    privacy_mode: PrivacyMode = PrivacyMode.STRICT,
+    now_utc: datetime | None = None,
+    min_ink_retention: float = 0.98,
+    min_ssim: float = 0.985,
+    min_psnr_db: float = 35.0,
+    ocr_canaries_before: Sequence[str] = (),
+    ocr_canary_extractor: Callable[[np.ndarray], Sequence[str]] | None = None,
+    input_color_order: Literal["bgr", "rgb"] = "bgr",
+    cancel_token: CancelToken | None = None,
+) -> GuardedWatermarkAttenuationResult:
+    """Execute Stage-A admission gate, Lab attenuation, and Stage-B fidelity rollback."""
+    _check_cancel(cancel_token)
+    parsed_mode = _parse_mode(mode)
+    image_u8 = _to_uint8_contiguous(image)
+    before_rgb = _to_rgb_view(image_u8, input_color_order=input_color_order)
+    uncertain = (
+        PrivacyDecision.LOCAL_ONLY
+        if privacy_mode in {PrivacyMode.STRICT, PrivacyMode.OFFLINE}
+        else PrivacyDecision.REVIEW
+    )
+    admission = evaluate_restoration_admission(
+        before_rgb,
+        is_screen_photo=is_screen_photo,
+        c2pa_status=c2pa_status,
+        implicit_signals=implicit_signals,
+        source_classification=source_classification,
+        issuer_auth=issuer_auth,
+        requested_mode=parsed_mode.value,
+        job_id=job_id,
+        mark_family_id=mark_family_id,
+        allowed_issuer_authority_refs=allowed_issuer_authority_refs,
+        privacy_mode=privacy_mode,
+        now_utc=now_utc,
+    )
+    if not admission.allowed or admission.allowed_method != "authorized_lab_attenuation":
+        reasons = (
+            (*admission.reason_codes, ReasonCode.AUTHORIZED_SOURCE_MISSING)
+            if admission.allowed
+            else admission.reason_codes
+        )
+        return _guarded_noop(
+            image_u8,
+            parsed_mode,
+            admission,
+            decision=uncertain if admission.allowed else admission.decision,
+            reason_codes=reasons,
+        )
+
+    att_input = _swap_rb_if_rgb(image_u8, input_color_order=input_color_order, to_bgr=True)
+    wm_res = attenuate_faint_watermarks(
+        att_input, mode=parsed_mode, strength=strength, cancel_token=cancel_token
+    )
+    if not wm_res.applied:
+        return _guarded_noop(
+            image_u8,
+            parsed_mode,
+            admission,
+            attenuation=wm_res,
+            decision=admission.decision,
+            reason_codes=admission.reason_codes,
+        )
+
+    out_img = _swap_rb_if_rgb(wm_res.image, input_color_order=input_color_order, to_bgr=False)
+    after_rgb = _to_rgb_view(out_img, input_color_order=input_color_order)
+    after_canaries = (
+        tuple(ocr_canary_extractor(after_rgb))
+        if ocr_canary_extractor is not None
+        else tuple(ocr_canaries_before)
+    )
+    fidelity = verify_restoration_fidelity(
+        before_rgb,
+        after_rgb,
+        ocr_canaries_before=ocr_canaries_before,
+        ocr_canaries_after=after_canaries,
+        min_ink_retention=min_ink_retention,
+        min_ssim=min_ssim,
+        min_psnr_db=min_psnr_db,
+    )
+    if not fidelity.passed or fidelity.rolled_back:
+        return _guarded_noop(
+            image_u8,
+            parsed_mode,
+            admission,
+            attenuation=wm_res,
+            fidelity=fidelity,
+            rolled_back=True,
+            decision=uncertain,
+            reason_codes=fidelity.reason_codes,
+        )
+    return GuardedWatermarkAttenuationResult(
+        image=out_img,
+        applied=True,
+        mode=parsed_mode,
+        admission=admission,
+        attenuation=wm_res,
+        fidelity=fidelity,
+        rolled_back=False,
+        decision=admission.decision,
+        reason_codes=(),
+    )
