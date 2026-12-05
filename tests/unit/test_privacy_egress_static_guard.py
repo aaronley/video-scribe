@@ -22,7 +22,42 @@ _NETWORK_MODULES: tuple[str, ...] = (
     "urllib3",
     "requests",
     "aiohttp",
+    # F-08 expansion: raw TLS/FTP/mail/XML-RPC and multiprocessing pipes are
+    # egress or process-boundary surfaces the gateway must own.
+    "ssl",
+    "ftplib",
+    "smtplib",
+    "poplib",
+    "imaplib",
+    "xmlrpc",
+    "multiprocessing.connection",
 )
+
+# Exact, narrow, documented exceptions to the network-module rule. Neither entry
+# moves the egress boundary: the gateway owns TLS context construction, while the
+# web settings store imports ``ssl`` solely to classify ``ssl.SSLError`` for UI
+# diagnostics and never constructs a context, socket, or connection.
+_MODULE_NETWORK_ALLOWLIST: dict[str, frozenset[str]] = {
+    GATEWAY_REL: frozenset({"ssl"}),
+    "web/settings_store.py": frozenset({"ssl"}),
+}
+
+_TLS_CONSTRUCTION_CALLS: frozenset[str] = frozenset(
+    {
+        "ssl.SSLContext",
+        "ssl.SSLSocket",
+        "ssl.create_default_context",
+        "ssl._create_unverified_context",
+        "ssl.wrap_socket",
+    }
+)
+_TLS_CONSTRUCTION_ATTRS: frozenset[str] = frozenset(
+    name.split(".", 1)[1] for name in _TLS_CONSTRUCTION_CALLS
+)
+_LOOP_CONNECTION_METHODS: frozenset[str] = frozenset(
+    {"create_connection", "create_datagram_endpoint"}
+)
+
 _FORBIDDEN_AGPL_MODULES: tuple[str, ...] = (
     "fitz",
     "pymupdf",
@@ -60,8 +95,12 @@ def _module_matches(module: str, forbidden: str) -> bool:
     return module == forbidden or module.startswith(forbidden + ".")
 
 
-def _forbidden_module(module: str) -> str | None:
+def _forbidden_module(
+    module: str, allowed: frozenset[str] = frozenset()
+) -> str | None:
     for forbidden in _NETWORK_MODULES:
+        if forbidden in allowed:
+            continue
         if _module_matches(module, forbidden):
             return forbidden
     return None
@@ -108,17 +147,31 @@ _GETATTR_COMBOS: frozenset[tuple[str, str]] = frozenset(
         ("socket", "connect"),
         ("importlib", "import_module"),
         ("builtins", "__import__"),
+        ("asyncio", "create_connection"),
+        ("asyncio", "open_connection"),
     }
 )
 
 
-def _dangerous_getattr(target: str, attribute: str) -> str | None:
+def _dangerous_getattr(
+    target: str,
+    attribute: str,
+    allowed: frozenset[str] = frozenset(),
+    *,
+    allow_tls_construction: bool = False,
+) -> str | None:
     """Return a violation kind when ``getattr`` can recover a forbidden callable."""
     if _module_matches(target, "httpx"):
         return "dynamic-attribute"
-    forbidden = _forbidden_module(target)
+    forbidden = _forbidden_module(target, allowed)
     if forbidden:
         return "dynamic-attribute"
+    if (
+        not allow_tls_construction
+        and _module_matches(target, "ssl")
+        and attribute in _TLS_CONSTRUCTION_ATTRS
+    ):
+        return "tls-bypass"
     if (target, attribute) in _GETATTR_COMBOS:
         return "dynamic-attribute"
     return None
@@ -130,6 +183,8 @@ def scan_source(
     path: str = "<memory>",
     allow_httpx_clients: bool = False,
     allow_httpx_import: bool | None = None,
+    allowed_network_modules: frozenset[str] = frozenset(),
+    allow_tls_construction: bool = False,
 ) -> list[EgressViolation]:
     """Return every forbidden egress construct found in ``source``."""
     if allow_httpx_import is None:
@@ -157,8 +212,14 @@ def scan_source(
                 alias.name == "client" for alias in node.names
             ):
                 report(node, "network-module", "from http import client")
+            if node.module == "multiprocessing" and any(
+                alias.name == "connection" for alias in node.names
+            ):
+                report(
+                    node, "network-module", "from multiprocessing import connection"
+                )
         for module in module_names:
-            forbidden = _forbidden_module(module)
+            forbidden = _forbidden_module(module, allowed_network_modules)
             agpl = _forbidden_agpl_module(module)
             if forbidden:
                 report(node, "network-module", f"imports {forbidden}")
@@ -173,7 +234,9 @@ def scan_source(
             dotted = _dotted(node)
             if dotted is not None:
                 resolved_attr = _resolve(dotted, aliases)
-                forbidden_attr = _forbidden_module(resolved_attr)
+                forbidden_attr = _forbidden_module(
+                    resolved_attr, allowed_network_modules
+                )
                 is_httpx = _module_matches(resolved_attr, "httpx")
                 if forbidden_attr:
                     report(
@@ -195,11 +258,18 @@ def scan_source(
                     method = resolved.split(".", 1)[1]
                     if method in _HTTPX_METHODS:
                         report(node, "httpx-module-call", f"calls {resolved}")
-                elif _forbidden_module(resolved):
+                elif resolved in _TLS_CONSTRUCTION_CALLS:
+                    if not allow_tls_construction:
+                        report(
+                            node,
+                            "tls-bypass",
+                            f"constructs {resolved} outside the gateway",
+                        )
+                elif _forbidden_module(resolved, allowed_network_modules):
                     report(
                         node,
                         "network-module",
-                        f"calls {_forbidden_module(resolved)}",
+                        f"calls {_forbidden_module(resolved, allowed_network_modules)}",
                     )
                 elif resolved in {"socket.create_connection", "socket.socket"}:
                     report(node, "socket-bypass", f"calls {resolved}")
@@ -257,7 +327,12 @@ def scan_source(
                         and isinstance(node.args[1].value, str)
                     ):
                         if target is not None:
-                            kind = _dangerous_getattr(target, node.args[1].value)
+                            kind = _dangerous_getattr(
+                                target,
+                                node.args[1].value,
+                                allowed_network_modules,
+                                allow_tls_construction=allow_tls_construction,
+                            )
                             if kind is not None:
                                 report(
                                     node,
@@ -267,7 +342,8 @@ def scan_source(
                                 )
                     elif target is not None and (
                         _module_matches(target, "httpx")
-                        or _forbidden_module(target)
+                        or (not allow_tls_construction and _module_matches(target, "ssl"))
+                        or _forbidden_module(target, allowed_network_modules)
                         or target in {"urllib", "http", "socket", "importlib", "builtins"}
                     ):
                         report(
@@ -292,6 +368,26 @@ def scan_source(
                     and _resolve(_dotted(receiver.func) or "", aliases) == "socket.socket"
                 ):
                     report(node, "socket-bypass", "calls socket.socket(...).connect")
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _LOOP_CONNECTION_METHODS
+            ):
+                receiver = node.func.value
+                receiver_name = _dotted(receiver)
+                receiver_resolved = (
+                    _resolve(receiver_name, aliases)
+                    if receiver_name is not None
+                    else None
+                )
+                if receiver_resolved == "asyncio" or (
+                    isinstance(receiver, ast.Name)
+                    and receiver.id.lower() in {"loop", "event_loop", "_loop"}
+                ):
+                    report(
+                        node,
+                        "socket-bypass",
+                        f"calls {receiver_name or receiver.id}.{node.func.attr}",
+                    )
 
     return violations
 
@@ -309,6 +405,10 @@ def scan_repository(root: Path = SRC_ROOT) -> list[EgressViolation]:
                 path=rel,
                 allow_httpx_clients=is_gateway or is_pending,
                 allow_httpx_import=is_gateway or is_pending,
+                allowed_network_modules=_MODULE_NETWORK_ALLOWLIST.get(
+                    rel, frozenset()
+                ),
+                allow_tls_construction=is_gateway,
             )
         )
     return violations
@@ -421,6 +521,8 @@ def test_gateway_itself_is_clean():
             path=GATEWAY_REL,
             allow_httpx_clients=True,
             allow_httpx_import=True,
+            allowed_network_modules=_MODULE_NETWORK_ALLOWLIST[GATEWAY_REL],
+            allow_tls_construction=True,
         )
         == []
     )
@@ -450,3 +552,76 @@ def test_pyproject_forbids_agpl_pymupdf():
     assert "pymupdf" not in pyproject_text
     assert '"fitz' not in pyproject_text
     assert "'fitz" not in pyproject_text
+
+
+@pytest.mark.parametrize(
+    ("snippet", "kind"),
+    [
+        ("import ssl", "network-module"),
+        ("from ssl import create_default_context", "network-module"),
+        ("import ftplib\nftplib.FTP('x.invalid')", "network-module"),
+        ("import smtplib\nsmtplib.SMTP('x.invalid')", "network-module"),
+        ("from smtplib import SMTP", "network-module"),
+        ("import poplib", "network-module"),
+        ("import imaplib", "network-module"),
+        (
+            "import xmlrpc.client\n"
+            "xmlrpc.client.ServerProxy('https://x.invalid')",
+            "network-module",
+        ),
+        ("from xmlrpc import client", "network-module"),
+        ("import multiprocessing.connection", "network-module"),
+        ("from multiprocessing import connection", "network-module"),
+        ("from multiprocessing.connection import Client", "network-module"),
+        ("import asyncio\nasyncio.create_connection(('x', 1))", "socket-bypass"),
+        (
+            "import asyncio\nloop = asyncio.new_event_loop()\n"
+            "loop.create_connection(('x', 1))",
+            "socket-bypass",
+        ),
+        (
+            "loop.create_datagram_endpoint(lambda: None, local_addr=('x', 1))",
+            "socket-bypass",
+        ),
+        ("import ssl\ngetattr(ssl, 'create_default_context')", "dynamic-attribute"),
+    ],
+)
+def test_scanner_catches_expanded_network_bypasses(snippet: str, kind: str):
+    violations = scan_source(snippet, path="src/video_scribe/rogue.py")
+    assert any(v.kind == kind for v in violations), violations
+
+
+def test_tls_construction_is_gateway_only():
+    for snippet in (
+        "import ssl\nssl.create_default_context()",
+        "import ssl\nssl._create_unverified_context()",
+        "import ssl\ngetattr(ssl, 'create_default_context')()",
+        "import ssl\ngetattr(ssl, '_create_unverified_context')()",
+        "import ssl\ngetattr(ssl, 'SSLContext')",
+    ):
+        rogue = scan_source(
+            snippet,
+            path="src/video_scribe/rogue.py",
+            allowed_network_modules=frozenset({"ssl"}),
+        )
+        assert [v.kind for v in rogue] == ["tls-bypass"], (snippet, rogue)
+    dynamic_name = scan_source(
+        "import ssl\nname = 'SSLContext'\ngetattr(ssl, name)",
+        path="src/video_scribe/rogue.py",
+        allowed_network_modules=frozenset({"ssl"}),
+    )
+    assert [v.kind for v in dynamic_name] == ["dynamic-attribute"]
+    gateway = scan_source(
+        "import ssl\nssl.create_default_context()",
+        path=GATEWAY_REL,
+        allowed_network_modules=frozenset({"ssl"}),
+        allow_tls_construction=True,
+    )
+    assert gateway == []
+
+
+def test_network_module_allowlist_is_exact_and_narrow():
+    assert _MODULE_NETWORK_ALLOWLIST[GATEWAY_REL] == frozenset({"ssl"})
+    assert _MODULE_NETWORK_ALLOWLIST["web/settings_store.py"] == frozenset({"ssl"})
+    assert "ssl" not in _MODULE_NETWORK_ALLOWLIST.get("web/server.py", frozenset())
+

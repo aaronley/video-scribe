@@ -33,10 +33,13 @@ from video_scribe.schemas.privacy import (
     ApprovedDestination,
     DestinationTrustClass,
     MarkCategory,
+    PayloadProfile,
     PrivacyDecision,
     PrivacyMode,
+    ProcessingProfile,
     ReasonCode,
     _validate_canonical_host,
+    derive_payload_profile,
 )
 
 __all__ = [
@@ -937,12 +940,80 @@ class PrivacyConfig(BaseModel):
     proxy: PrivacyProxyTrustConfig = Field(default_factory=PrivacyProxyTrustConfig)
     semantic: PrivacySemanticPolicyConfig = Field(default_factory=PrivacySemanticPolicyConfig)
     watermark_attenuation: Literal["off", "auto", "on"] = "off"
+    processing_profile: ProcessingProfile = ProcessingProfile.SANITIZED_MEDIA
     org_policy_locked_failure: bool = False
 
     @field_validator("watermark_attenuation", mode="before")
     @classmethod
     def _watermark_attenuation_values(cls, value: Any) -> Any:
         return _normalize_photo_enhance(value)
+
+    @property
+    def effective_processing_profile(self) -> ProcessingProfile:
+        """Return effective ProcessingProfile (``OFFLINE`` forces ``LOCAL_ONLY``, FR-06)."""
+        if self.mode == PrivacyMode.OFFLINE:
+            return ProcessingProfile.LOCAL_ONLY
+        return self.processing_profile
+
+    @property
+    def effective_payload_profile(self) -> PayloadProfile:
+        """Strictly derived, read-only Z1 candidate payload profile (H-ADR-13 / FR-06)."""
+        return derive_payload_profile(self.mode, self.processing_profile)
+
+    @model_validator(mode="after")
+    def _enforce_processing_profile_invariants(self) -> PrivacyConfig:
+        """Reject explicit conflicting media flags and deterministically clamp B/C/D (FR-06)."""
+        effective_profile = self.effective_processing_profile
+        non_media_profiles = {
+            ProcessingProfile.STRUCTURED_ONLY,
+            ProcessingProfile.TASK_MINIMAL,
+            ProcessingProfile.LOCAL_ONLY,
+        }
+        if effective_profile in non_media_profiles:
+            if "allow_original_upload" in self.model_fields_set and self.allow_original_upload:
+                raise ValueError(
+                    f"effective_processing_profile={effective_profile.value!r} conflicts with "
+                    "allow_original_upload=True (FR-06)"
+                )
+            if "allow_raw_audio_upload" in self.model_fields_set and self.allow_raw_audio_upload:
+                raise ValueError(
+                    f"effective_processing_profile={effective_profile.value!r} conflicts with "
+                    "allow_raw_audio_upload=True (FR-06)"
+                )
+            if (
+                "projection" in self.model_fields_set
+                and "allow_authorized_figure_crops" in self.projection.model_fields_set
+                and self.projection.allow_authorized_figure_crops
+            ):
+                raise ValueError(
+                    f"effective_processing_profile={effective_profile.value!r} conflicts with "
+                    "projection.allow_authorized_figure_crops=True (FR-06)"
+                )
+            if (
+                effective_profile
+                in {ProcessingProfile.STRUCTURED_ONLY, ProcessingProfile.TASK_MINIMAL}
+                and "projection" in self.model_fields_set
+                and "structured_first" in self.projection.model_fields_set
+                and not self.projection.structured_first
+            ):
+                raise ValueError(
+                    f"effective_processing_profile={effective_profile.value!r} conflicts with "
+                    "projection.structured_first=False (FR-06)"
+                )
+            self.allow_original_upload = False
+            self.allow_raw_audio_upload = False
+            projection_updates: dict[str, Any] = {}
+            if self.projection.allow_authorized_figure_crops:
+                projection_updates["allow_authorized_figure_crops"] = False
+            if (
+                effective_profile
+                in {ProcessingProfile.STRUCTURED_ONLY, ProcessingProfile.TASK_MINIMAL}
+                and not self.projection.structured_first
+            ):
+                projection_updates["structured_first"] = True
+            if projection_updates:
+                self.projection = self.projection.model_copy(update=projection_updates)
+        return self
 
     @classmethod
     def strict_default(cls) -> PrivacyConfig:
@@ -968,11 +1039,38 @@ class PrivacyConfig(BaseModel):
             allow_unapproved_destinations=False,
         )
 
+    @classmethod
+    def h7_strict_default(cls) -> PrivacyConfig:
+        """Return the strict H7 clean-room default (Profile B: ``structured_only``, 0 media)."""
+        return cls(
+            enabled=True,
+            mode=PrivacyMode.STRICT,
+            default_decision=PrivacyDecision.LOCAL_ONLY,
+            fail_closed=True,
+            require_authorization=True,
+            require_independent_validation=True,
+            allow_original_upload=False,
+            allow_raw_audio_upload=False,
+            allow_external_tools=False,
+            allow_unapproved_destinations=False,
+            processing_profile=ProcessingProfile.STRUCTURED_ONLY,
+            projection=PrivacyProjectionConfig(
+                structured_first=True,
+                allow_authorized_figure_crops=False,
+            ),
+        )
+
 
 _MODE_SEVERITY: dict[PrivacyMode, int] = {
     PrivacyMode.STANDARD: 0,
     PrivacyMode.STRICT: 1,
     PrivacyMode.OFFLINE: 2,
+}
+_PROCESSING_PROFILE_SEVERITY: dict[ProcessingProfile, int] = {
+    ProcessingProfile.SANITIZED_MEDIA: 0,
+    ProcessingProfile.STRUCTURED_ONLY: 1,
+    ProcessingProfile.TASK_MINIMAL: 2,
+    ProcessingProfile.LOCAL_ONLY: 3,
 }
 _DECISION_SEVERITY: dict[PrivacyDecision, int] = {
     PrivacyDecision.ALLOW: 0,
@@ -995,6 +1093,46 @@ _WATERMARK_ATTENUATION_SEVERITY: dict[str, int] = {
 
 def _tightest_mode(low: PrivacyMode, high: PrivacyMode) -> PrivacyMode:
     return low if _MODE_SEVERITY[low] >= _MODE_SEVERITY[high] else high
+
+
+def _tightest_processing_profile(
+    low: ProcessingProfile, high: ProcessingProfile
+) -> ProcessingProfile:
+    return (
+        low
+        if _PROCESSING_PROFILE_SEVERITY[low] >= _PROCESSING_PROFILE_SEVERITY[high]
+        else high
+    )
+
+
+def _clamp_non_media_profile_flags(cfg: PrivacyConfig) -> PrivacyConfig:
+    """Force-clamp media-upload flags whenever effective profile is B/C/D or mode is OFFLINE."""
+    effective_profile = cfg.effective_processing_profile
+    if effective_profile in {
+        ProcessingProfile.STRUCTURED_ONLY,
+        ProcessingProfile.TASK_MINIMAL,
+        ProcessingProfile.LOCAL_ONLY,
+    }:
+        projection = cfg.projection
+        projection_updates: dict[str, Any] = {}
+        if projection.allow_authorized_figure_crops:
+            projection_updates["allow_authorized_figure_crops"] = False
+        if (
+            effective_profile
+            in {ProcessingProfile.STRUCTURED_ONLY, ProcessingProfile.TASK_MINIMAL}
+            and not projection.structured_first
+        ):
+            projection_updates["structured_first"] = True
+        if projection_updates:
+            projection = projection.model_copy(update=projection_updates)
+        return cfg.model_copy(
+            update={
+                "allow_original_upload": False,
+                "allow_raw_audio_upload": False,
+                "projection": projection,
+            }
+        )
+    return cfg
 
 
 def _tightest_decision(low: PrivacyDecision, high: PrivacyDecision) -> PrivacyDecision:
@@ -1304,6 +1442,9 @@ def tighten_with_org_policy(effective: PrivacyConfig, locked: PrivacyConfig) -> 
         "watermark_attenuation": _tightest_watermark_attenuation(
             effective.watermark_attenuation, locked.watermark_attenuation
         ),
+        "processing_profile": _tightest_processing_profile(
+            effective.processing_profile, locked.processing_profile
+        ),
     }
     for name in allow_names:
         update[name] = bool(getattr(effective, name)) and bool(getattr(locked, name))
@@ -1382,7 +1523,7 @@ def tighten_with_org_policy(effective: PrivacyConfig, locked: PrivacyConfig) -> 
     )
     update["proxy"] = _tighten_proxy_policy(effective.proxy, locked.proxy)
     update["semantic"] = _tighten_semantic_policy(effective.semantic, locked.semantic)
-    return effective.model_copy(update=update)
+    return _clamp_non_media_profile_flags(effective.model_copy(update=update))
 
 
 _PROXY_MERGE_FIELDS: tuple[str, ...] = (
@@ -1496,6 +1637,10 @@ def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
             result.watermark_attenuation = _tightest_watermark_attenuation(
                 result.watermark_attenuation, layer.watermark_attenuation
             )
+        if "processing_profile" in fields:
+            result.processing_profile = _tightest_processing_profile(
+                result.processing_profile, layer.processing_profile
+            )
         for name in allow_names:
             if name in fields:
                 allow_seen[name] = True
@@ -1526,7 +1671,7 @@ def merge_privacy_configs(layers: list[PrivacyConfig]) -> PrivacyConfig:
         setattr(result, name, allow_value[name] if allow_seen[name] else False)
     if destination_layers:
         result.approved_destinations = _intersect_destinations(destination_layers)
-    return result
+    return _clamp_non_media_profile_flags(result)
 
 
 ORG_POLICY_ENV_VAR = "VIDEO_SCRIBE_ORG_POLICY_PATH"
@@ -1602,6 +1747,7 @@ def _fail_closed_privacy_config() -> PrivacyConfig:
         allow_external_tools=False,
         allow_unapproved_destinations=False,
         approved_destinations=[],
+        processing_profile=ProcessingProfile.LOCAL_ONLY,
         org_policy_locked_failure=True,
     )
 

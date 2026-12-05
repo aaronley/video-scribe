@@ -27,6 +27,7 @@ import httpx
 
 from video_scribe.cancellation import CancelToken, raise_if_cancelled
 from video_scribe.config import PrivacyConfig
+from video_scribe.privacy._shared import parse_utc_timestamp as _parse_utc
 from video_scribe.privacy.audit import PrivacyAuditLogger
 from video_scribe.privacy.keystore import LocalKeyProvider
 from video_scribe.privacy.models import (
@@ -237,21 +238,6 @@ def default_dns_resolver(host: str, port: int) -> Sequence[str]:
 
 def _effective_port(scheme: str, port: int | None) -> int:
     return int(port or _DEFAULT_PORTS.get(scheme, 443))
-
-
-def _parse_utc(value: str) -> datetime | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def _gateway_error(

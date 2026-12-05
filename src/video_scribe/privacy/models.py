@@ -17,15 +17,20 @@ from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     CoordinateTransformStep,
     MarkCategory,
+    PayloadProfile,
     PrivacyDecision,
     PrivacyFinding,
     PrivacyJobState,
     PrivacyMode,
+    ProcessingProfile,
     ReasonCode,
     RequestPurpose,
     SanitizedArtifactRef,
     SourceClassification,
+    SourceRef,
+    TaskKind,
     ValidationResult,
+    derive_payload_profile,
 )
 
 
@@ -276,6 +281,31 @@ class PrivacyContext:
     artifact_hashes: tuple[str, ...] = ()
     pseudonymization_enabled: bool = False
     mapping_epoch: str = ""
+    processing_profile: ProcessingProfile = ProcessingProfile.SANITIZED_MEDIA
+    task_kind: str = ""
+    validator_profile: str = ""
+    local_parser_version: str = ""
+    detector_bundle_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if self.task_kind:
+            valid_task_kinds = {kind.value for kind in TaskKind}
+            if self.task_kind not in valid_task_kinds:
+                raise ValueError(
+                    f"PrivacyContext.task_kind must be empty or a valid TaskKind, "
+                    f"got {self.task_kind!r}"
+                )
+        if self.detector_bundle_digest:
+            digest = self.detector_bundle_digest
+            if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                raise ValueError(
+                    "PrivacyContext.detector_bundle_digest must be a 64-char lowercase hex SHA-256"
+                )
+
+    @property
+    def payload_profile(self) -> PayloadProfile:
+        """Strictly derived read-only payload profile (H-ADR-13 / FR-06)."""
+        return derive_payload_profile(self.mode, self.processing_profile)
 
     def to_fingerprint_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -290,7 +320,129 @@ class PrivacyContext:
         if self.pseudonymization_enabled or self.mapping_epoch:
             payload["pseudonymization_enabled"] = bool(self.pseudonymization_enabled)
             payload["mapping_epoch"] = self.mapping_epoch
+        if (
+            self.processing_profile != ProcessingProfile.SANITIZED_MEDIA
+            or self.task_kind
+            or self.validator_profile
+            or self.local_parser_version
+            or self.detector_bundle_digest
+        ):
+            payload["processing_profile"] = self.processing_profile.value
+            payload["payload_profile"] = self.payload_profile.value
+            if self.task_kind:
+                payload["task_kind"] = self.task_kind
+            if self.validator_profile:
+                payload["validator_profile"] = self.validator_profile
+            if self.local_parser_version:
+                payload["local_parser_version"] = self.local_parser_version
+            if self.detector_bundle_digest:
+                payload["detector_bundle_digest"] = self.detector_bundle_digest
         return payload
+
+
+@dataclass(frozen=True, slots=True)
+class ExcludedFieldRecord:
+    """Local-only record of a block/field excluded from an H7 projection plan."""
+
+    ref_id: str
+    field_name: str
+    reason_code: ReasonCode
+
+
+@dataclass(frozen=True, slots=True)
+class TaskRequestBudget:
+    """Cumulative disclosure budget ceiling for an H7 job/task (H-ADR-15 / FR-05)."""
+
+    max_requests: int = 8
+    max_blocks_per_request: int = 32
+    max_total_blocks: int = 256
+    max_total_chars: int = 64_000
+    max_total_tokens_est: int = 24_000
+    max_context_neighbor_blocks: int = 2
+
+    def __post_init__(self) -> None:
+        if self.max_requests < 1 or self.max_blocks_per_request < 1 or self.max_total_blocks < 1:
+            raise ValueError("TaskRequestBudget request/block limits must be >= 1")
+        if self.max_total_chars < 1 or self.max_total_tokens_est < 1:
+            raise ValueError("TaskRequestBudget char/token limits must be >= 1")
+        if self.max_context_neighbor_blocks < 0:
+            raise ValueError("TaskRequestBudget neighbor limit must be >= 0")
+
+
+@dataclass(frozen=True, slots=True)
+class LocalTaskProjectionPlan:
+    """Local-only Z0 H7 projection plan; strictly forbidden from outbound serialization."""
+
+    plan_id: str
+    job_id: str
+    source_authorization_ref: str
+    source_classification: SourceClassification
+    h6_decision_floor: PrivacyDecision
+    policy_fingerprint: str
+    processing_profile: ProcessingProfile
+    purpose: RequestPurpose
+    task_kind: TaskKind
+    destination_id: str
+    model_id: str
+    permitted_field_refs: tuple[str, ...]
+    baseline_block_digests: dict[str, str]
+    request_budget: TaskRequestBudget
+    cumulative_disclosure_ref: str
+    validator_profile: str
+    expiry_utc: str
+    excluded_refs_and_reasons: tuple[ExcludedFieldRecord, ...] = ()
+    approved_context_block_ids: tuple[str, ...] = ()
+    provenance_refs: tuple[SourceRef, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.processing_profile not in {
+            ProcessingProfile.STRUCTURED_ONLY,
+            ProcessingProfile.TASK_MINIMAL,
+        }:
+            raise ValueError(
+                "LocalTaskProjectionPlan requires processing_profile in "
+                "{structured_only, task_minimal}"
+            )
+
+    @property
+    def payload_profile(self) -> PayloadProfile:
+        return derive_payload_profile(PrivacyMode.STRICT, self.processing_profile)
+
+
+@dataclass(frozen=True, slots=True)
+class DetectorBundleEntry:
+    """Immutable identity of one local detector/parser backend and its pinned weights."""
+
+    detector_id: str
+    detector_version: str
+    model_digest: str = ""
+    backend_kind: str = "detector"
+
+    def __post_init__(self) -> None:
+        if not self.detector_id.strip():
+            raise ValueError("DetectorBundleEntry.detector_id must be non-empty")
+        if not self.detector_version.strip():
+            raise ValueError("DetectorBundleEntry.detector_version must be non-empty")
+        if not self.backend_kind.strip():
+            raise ValueError("DetectorBundleEntry.backend_kind must be non-empty")
+
+
+def compute_detector_bundle_digest(entries: Sequence[DetectorBundleEntry]) -> str:
+    """Compute a deterministic SHA-256 over sorted detector/parser versions & weights (H-T24)."""
+    canonical = sorted(
+        {
+            (
+                entry.detector_id.strip(),
+                entry.detector_version.strip(),
+                entry.model_digest.strip().lower(),
+                entry.backend_kind.strip().lower(),
+            )
+            for entry in entries
+        }
+    )
+    encoded = json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

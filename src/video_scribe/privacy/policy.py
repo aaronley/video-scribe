@@ -14,7 +14,9 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from video_scribe.config import PrivacyConfig
+from video_scribe.config import PrivacyConfig, _clamp_non_media_profile_flags
+from video_scribe.privacy._shared import parse_utc_timestamp as _parse_utc
+from video_scribe.privacy._shared import tighten_decision as _tighten
 from video_scribe.privacy.models import PolicyEvaluation, PrivacyPolicyError
 from video_scribe.schemas.privacy import (
     ApprovedDestination,
@@ -29,12 +31,6 @@ from video_scribe.schemas.privacy import (
     SourceClassification,
 )
 
-_DECISION_ORDER: dict[PrivacyDecision, int] = {
-    PrivacyDecision.ALLOW: 0,
-    PrivacyDecision.REVIEW: 1,
-    PrivacyDecision.LOCAL_ONLY: 2,
-    PrivacyDecision.BLOCK: 3,
-}
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _RESTRICTED_SOURCES = {
     SourceClassification.UNKNOWN,
@@ -59,25 +55,6 @@ def _org_rule_id(detector_id: str) -> str | None:
     return rule_id or None
 
 
-def _tighten(current: PrivacyDecision, candidate: PrivacyDecision) -> PrivacyDecision:
-    return candidate if _DECISION_ORDER[candidate] > _DECISION_ORDER[current] else current
-
-
-def _parse_utc(value: str) -> datetime | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
 class PrivacyPolicyEngine:
     """Evaluate findings/authorizations and validate destinations against one policy."""
 
@@ -87,7 +64,7 @@ class PrivacyPolicyEngine:
         *,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self.config = config or PrivacyConfig()
+        self.config = _clamp_non_media_profile_flags(config or PrivacyConfig())
         self._clock = clock or (lambda: datetime.now(UTC))
         self._fingerprint = self._compute_fingerprint()
         self._destinations = tuple(self.config.approved_destinations)
@@ -413,7 +390,25 @@ def resolve_effective_job_privacy_config(
         snapshot = persisted.get("policy_snapshot")
         if isinstance(snapshot, Mapping) and snapshot:
             try:
-                stored_cfg = PrivacyConfig.model_validate(dict(snapshot)).model_copy(
+                raw_snapshot = dict(snapshot)
+                # v0.5.0 legacy OFFLINE snapshots stored default allow_authorized_figure_crops=True
+                # without an explicit B/C/D processing_profile; normalize before validation so
+                # persisted offline jobs hydrate cleanly without losing approved_destinations.
+                if (
+                    str(raw_snapshot.get("mode", "")).lower() == PrivacyMode.OFFLINE.value
+                    and str(
+                        raw_snapshot.get("processing_profile") or "sanitized_media"
+                    ).lower()
+                    == "sanitized_media"
+                ):
+                    raw_proj = raw_snapshot.get("projection")
+                    if isinstance(raw_proj, Mapping) and raw_proj.get(
+                        "allow_authorized_figure_crops"
+                    ):
+                        proj_copy = dict(raw_proj)
+                        proj_copy["allow_authorized_figure_crops"] = False
+                        raw_snapshot["projection"] = proj_copy
+                stored_cfg = PrivacyConfig.model_validate(raw_snapshot).model_copy(
                     update={"enabled": True}
                 )
             except Exception:

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from video_scribe.config import PrivacyConfig
+from video_scribe.privacy._shared import parse_utc_timestamp_optional as _parse_utc
 from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.schemas.document_ir import PrivacyViewMetadata
 from video_scribe.schemas.privacy import AuthorizationRecord, PrivacyJobState
@@ -66,18 +67,6 @@ def resolve_child_authorization(
         if auth is not None:
             return auth
     return None
-
-
-def _parse_utc(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed
 
 
 def is_child_privacy_reuse_valid(

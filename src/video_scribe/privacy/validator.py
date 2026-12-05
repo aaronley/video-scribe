@@ -21,6 +21,8 @@ from typing import Any
 from PIL import Image
 
 from video_scribe.config import PrivacyConfig
+from video_scribe.privacy._shared import parse_utc_timestamp as _parse_utc
+from video_scribe.privacy._shared import tighten_decision as _tighten
 from video_scribe.privacy.metadata import verify_image_metadata_clean
 from video_scribe.privacy.models import (
     ImmutableOutboundPayload,
@@ -47,12 +49,6 @@ from video_scribe.schemas.privacy import (
 
 VALIDATOR_VERSION = "privacy-validator/1"
 
-_DECISION_ORDER: dict[PrivacyDecision, int] = {
-    PrivacyDecision.ALLOW: 0,
-    PrivacyDecision.REVIEW: 1,
-    PrivacyDecision.LOCAL_ONLY: 2,
-    PrivacyDecision.BLOCK: 3,
-}
 _DEFAULT_CANARIES = (
     "CANARY_EMAIL_9941@corp.invalid",
     "CANARY_EMP_88120",
@@ -100,25 +96,6 @@ _IMAGE_BASE64_KEYS = frozenset(
 )
 _IMAGE_BASE64_MAGIC = ("iVBORw0KGgo", "/9j/", "UklGR", "R0lGOD")
 _MULTIPART_FILENAME_RE = re.compile(r"audio\.[A-Za-z0-9]{1,8}")
-
-
-def _tighten(current: PrivacyDecision, candidate: PrivacyDecision) -> PrivacyDecision:
-    return candidate if _DECISION_ORDER[candidate] > _DECISION_ORDER[current] else current
-
-
-def _parse_utc(value: str) -> datetime | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def _iter_keyed_strings(value: Any, parent: str | None = None) -> Iterable[tuple[str | None, str]]:

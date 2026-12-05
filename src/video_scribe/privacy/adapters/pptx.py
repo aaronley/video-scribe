@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from video_scribe.cancellation import CancelToken
+from video_scribe.privacy._shared import count_property_elements
 from video_scribe.privacy.adapters.base import (
     InspectionContext,
     archive_rejected_result,
@@ -29,14 +30,7 @@ _TITLE_PLACEHOLDERS = frozenset({"TITLE", "CENTER_TITLE"})
 
 
 def _count_properties(data: bytes) -> int:
-    root = parse_hardened_xml(data, label="docProps XML")
-    count = 0
-    for element in root.iter():
-        if element is root or len(element):
-            continue
-        if (element.text or "").strip():
-            count += 1
-    return count
+    return count_property_elements(parse_hardened_xml(data, label="docProps XML"))
 
 
 def _external_relationship_count(data: bytes) -> int:

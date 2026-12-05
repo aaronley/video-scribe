@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from video_scribe.privacy._shared import is_link_or_reparse
+from video_scribe.privacy._shared import parse_utc_timestamp as _parse_utc
 from video_scribe.privacy.keystore import LocalKeyProvider, encode_length_prefixed
 from video_scribe.privacy.models import (
     AuditSinkProtocol,
@@ -225,21 +227,6 @@ def _canonical_json_bytes(payload: Any) -> bytes:
     ).encode("utf-8")
 
 
-def _parse_utc(value: str) -> datetime | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
 def _normalize_entries(
     entries: Mapping[str, Mapping[str, str]],
 ) -> dict[str, dict[str, str]]:
@@ -380,6 +367,19 @@ class EncryptedMappingStore:
         self.path.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------ internals
+    def _reject_reparse_parent(self) -> None:
+        """Fail closed when the mapping directory itself redirects via a link.
+
+        A symlink or NTFS junction at the envelope's parent directory would make
+        the atomic replace land in an attacker-selected location outside the
+        intended zone; the envelope path is already link-checked, so the parent
+        is the remaining redirect surface.
+        """
+        if is_link_or_reparse(self.path.parent):
+            raise PrivacyKeystoreError(
+                "mapping parent directory must not be a symlink or reparse point"
+            )
+
     def _require_writable(self) -> None:
         if not self.allow_persistent:
             raise PrivacyKeystoreError("persistent mapping storage is not allowed")
@@ -397,6 +397,7 @@ class EncryptedMappingStore:
                 "persistent reversible pseudonymization requires a persistent key backend"
             )
         self.key_provider.require_persistent_storage_for_path(self.path)
+        self._reject_reparse_parent()
 
     def _require_readable(self) -> None:
         if _AESGCM is None:
@@ -405,6 +406,7 @@ class EncryptedMappingStore:
                 reason_codes=(ReasonCode.DETECTOR_UNAVAILABLE,),
             )
         self.key_provider.require_persistent_storage_for_path(self.path)
+        self._reject_reparse_parent()
         if self.path.is_symlink():
             raise PrivacyKeystoreError("mapping envelope must not be a symlink")
         if os.name == "posix":

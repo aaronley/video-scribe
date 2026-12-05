@@ -156,6 +156,8 @@ def _lexical_within(root: Path, target: Path) -> bool:
 def _validate_parents(root: Path, target: Path) -> None:
     root_abs = Path(os.path.abspath(root))
     target_abs = Path(os.path.abspath(target))
+    if _is_link_or_reparse(root_abs):
+        raise ValueError("Refusing to traverse a symlink or reparse point root")
     if target_abs == root_abs or not _lexical_within(root_abs, target_abs):
         raise ValueError("Path escapes the retention root")
     parts = target_abs.relative_to(root_abs).parts
@@ -468,6 +470,30 @@ def run_job_retention_cleanup(
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
     now = now.astimezone(UTC)
+
+    if _is_link_or_reparse(job_path):
+        retention = _retention_window(effective_privacy, policy_snapshot=None)
+        refusal = ("Refusing to follow symlink or reparse point job directory",)
+        return JobRetentionCleanupReport(
+            job_id=job_path.name,
+            job_label=job_label or job_path.name,
+            dry_run=dry_run,
+            requested_zone=requested,
+            active=active,
+            skipped_active=active,
+            z0=RetentionZoneResult(
+                zone="Z0",
+                retention_days=_zone_days(retention, "Z0"),
+                eligible=False,
+                errors=refusal if requested in {"z0", "all"} else (),
+            ),
+            z1=RetentionZoneResult(
+                zone="Z1",
+                retention_days=_zone_days(retention, "Z1"),
+                eligible=False,
+                errors=refusal if requested in {"z1", "all"} else (),
+            ),
+        )
 
     metadata = _read_only_metadata(job_path)
     job_id = str(metadata["job_id"])

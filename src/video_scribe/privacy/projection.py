@@ -13,6 +13,7 @@ from typing import Any
 from PIL import Image
 
 from video_scribe.config import PrivacyConfig
+from video_scribe.privacy._shared import tighten_decision as _tighten
 from video_scribe.privacy.models import (
     AuthorizedFigureCrop,
     ImmutableOutboundPayload,
@@ -40,12 +41,6 @@ from video_scribe.schemas.privacy import (
     SourceRef,
 )
 
-_DECISION_ORDER: dict[PrivacyDecision, int] = {
-    PrivacyDecision.ALLOW: 0,
-    PrivacyDecision.REVIEW: 1,
-    PrivacyDecision.LOCAL_ONLY: 2,
-    PrivacyDecision.BLOCK: 3,
-}
 _MAX_SINGLE_CROP_AREA = 0.85
 _MAX_FRAME_UNION_AREA = 0.85
 
@@ -56,10 +51,6 @@ class FigureCropCandidate:
 
     frame_id: str
     bbox_norm: NormBBox
-
-
-def _tighten(current: PrivacyDecision, candidate: PrivacyDecision) -> PrivacyDecision:
-    return candidate if _DECISION_ORDER[candidate] > _DECISION_ORDER[current] else current
 
 
 def _add_reason(reasons: list[ReasonCode], code: ReasonCode) -> None:
