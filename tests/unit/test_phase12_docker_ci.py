@@ -162,7 +162,7 @@ def test_dockerfile_non_root_and_env() -> None:
     assert dockerfile_path.is_file()
     text = dockerfile_path.read_text(encoding="utf-8")
 
-    assert "FROM python:3.12-slim-bookworm" in text
+    assert "FROM python:3.12-slim-trixie" in text
     for pkg in ("ffmpeg", "pandoc", "chromium", "fonts-noto-cjk", "ca-certificates"):
         assert pkg in text
     assert "rm -rf /var/lib/apt/lists/*" in text
