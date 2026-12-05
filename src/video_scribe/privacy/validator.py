@@ -21,6 +21,7 @@ from typing import Any
 from PIL import Image
 
 from video_scribe.config import PrivacyConfig
+from video_scribe.privacy.metadata import verify_image_metadata_clean
 from video_scribe.privacy.models import (
     ImmutableOutboundPayload,
     PrivacyPolicyError,
@@ -349,6 +350,13 @@ class PrivacyValidator:
                     )
                 ) or bool(text_chunks)
                 if residual:
+                    require(PrivacyDecision.BLOCK, ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
+            try:
+                residual_fields = verify_image_metadata_clean(raw)
+            except PrivacyValidationError:
+                require(PrivacyDecision.BLOCK, ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
+            else:
+                if residual_fields:
                     require(PrivacyDecision.BLOCK, ReasonCode.RESIDUAL_SENSITIVE_CONTENT)
             return True
         except Exception:

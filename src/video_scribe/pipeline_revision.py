@@ -14,7 +14,6 @@ from video_scribe.pipeline_common import (
     RevisionApplyResult,
     _resolve_privacy_destination_id,
     _write_json_atomic,
-    _z1_frame_paths_from_store,
     resolve_verified_z1_frame_paths,
 )
 from video_scribe.privacy.engine import PrivacyEngine
@@ -417,13 +416,9 @@ def _run_cached_vlm_revisions(
                 getattr(host.config.export, "prefer_clean_z1_figures", True)
             )
             rev_z1_paths = (
-                _z1_frame_paths_from_store(store, document.job_id)
-                if sanitized_doc
-                else (
-                    resolve_verified_z1_frame_paths(store, document.job_id)
-                    if prefer_clean_z1
-                    else None
-                )
+                resolve_verified_z1_frame_paths(store, document.job_id)
+                if sanitized_doc or prefer_clean_z1
+                else None
             )
             apply_patch_to_document(
                 document,
@@ -733,13 +728,9 @@ def apply_patch_and_cascade(
         getattr(effective_export, "prefer_clean_z1_figures", True)
     )
     patch_z1_paths = (
-        _z1_frame_paths_from_store(store, document.job_id)
-        if sanitized_doc
-        else (
-            resolve_verified_z1_frame_paths(store, document.job_id)
-            if prefer_clean_z1
-            else None
-        )
+        resolve_verified_z1_frame_paths(store, document.job_id)
+        if sanitized_doc or prefer_clean_z1
+        else None
     )
     outcome = apply_patch_to_document(
         document,

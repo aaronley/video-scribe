@@ -880,6 +880,7 @@ def export_pdf(
                 f"--print-to-pdf={tmp_pdf}",
                 "--no-pdf-header-footer",
                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                "--no-proxy-server",
             ]
             if disable_sandbox:
                 cmd.extend(["--no-sandbox", "--disable-dev-shm-usage"])

@@ -43,7 +43,7 @@ from video_scribe.privacy.figure_reuse import (
     recrop_figures_for_export as recrop_figures_for_export,
 )
 from video_scribe.privacy.figure_reuse import (
-    z1_frame_paths_from_store as _z1_frame_paths_from_store,
+    resolve_verified_z1_frame_paths as _resolve_verified_z1_frame_paths,
 )
 from video_scribe.privacy.models import PlaceholderValidationReport, PrivacyDecision
 from video_scribe.privacy.policy import PrivacyPolicyEngine
@@ -247,7 +247,7 @@ def _stitch_and_export_imported_batches(
                 shareable_external=False,
                 origin_kind="untrusted_external_import",
             )
-            stitch_kwargs["z1_frame_paths"] = _z1_frame_paths_from_store(
+            stitch_kwargs["z1_frame_paths"] = _resolve_verified_z1_frame_paths(
                 store, manifest.job_id
             )
             stitch_kwargs["opaque_source_id"] = _opaque_source_id(

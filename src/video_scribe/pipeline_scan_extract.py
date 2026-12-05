@@ -7,7 +7,7 @@ import os
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image
 
@@ -48,6 +48,7 @@ from video_scribe.privacy.figure_reuse import (
     _opaque_source_id,
     build_local_clean_stitch_kwargs,
 )
+from video_scribe.privacy.gateway import authorization_grants_external_share
 from video_scribe.privacy.models import PrivacyDecision, PrivacyPolicyError
 from video_scribe.recognition.batcher import (
     BatchRecognizer,
@@ -527,6 +528,18 @@ def run_recognition_stage(
     )
     return batches, manifest
 
+
+def _privacy_view_shareability(
+    privacy_runtime: _PrivacyRuntime,
+) -> tuple[bool, Literal["local_pipeline", "cloud_sanitized"]]:
+    """Return (shareable_external, origin_kind) for a stitched privacy document."""
+    shareable = authorization_grants_external_share(
+        privacy_runtime.gateway, privacy_runtime.authorization,
+        privacy_runtime.source_classification
+    )
+    return shareable, ("cloud_sanitized" if shareable else "local_pipeline")
+
+
 def run_stitching_stage(
     host: PipelineHost,
     store: JobStore,
@@ -578,11 +591,13 @@ def run_stitching_stage(
         if _accepts_keyword(stitcher.stitch, "photo_enhance"):
             stitch_kwargs["photo_enhance"] = enhance_mode
         if privacy_runtime is not None:
+            shareable, origin_kind = _privacy_view_shareability(privacy_runtime)
             stitch_kwargs["privacy_view"] = PrivacyViewMetadata(
                 view_kind="sanitized",
                 policy_fingerprint=privacy_runtime.policy_fingerprint,
-                restored=False, shareable_external=True,
-                origin_kind="cloud_sanitized",
+                restored=False,
+                shareable_external=shareable,
+                origin_kind=origin_kind,
             )
             stitch_kwargs["z1_frame_paths"] = dict(privacy_runtime.z1_frame_paths)
             stitch_kwargs["opaque_source_id"] = _opaque_source_id(manifest.job_id, source_video)

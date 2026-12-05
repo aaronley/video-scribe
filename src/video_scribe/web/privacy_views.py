@@ -705,6 +705,10 @@ def resolve_privacy_preview_image(
     if not safe_frame_id or "/" in safe_frame_id or "\\" in safe_frame_id or ".." in safe_frame_id:
         raise ValueError("invalid frame id")
     if normalized_zone == "z1":
+        forbidden_roots = (
+            (work_dir / "keyframes").resolve(),
+            (work_dir / "selected_frames").resolve(),
+        )
         for row in store.list_privacy_artifact_refs(job_id):
             if str(row.get("zone") or "").upper() != "Z1":
                 continue
@@ -713,6 +717,8 @@ def resolve_privacy_preview_image(
             rel_path = Path(str(row.get("rel_path") or ""))
             candidate = (work_dir / rel_path).resolve()
             if not candidate.is_relative_to(work_dir) or not candidate.is_file():
+                continue
+            if any(candidate.is_relative_to(root) for root in forbidden_roots):
                 continue
             mime, _ = mimetypes.guess_type(candidate.name)
             return "ok", candidate, mime or "application/octet-stream"

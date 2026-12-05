@@ -363,7 +363,8 @@ def _path_prefix_matches(path: str, prefix: str) -> bool:
 
 def _canonical_url(scheme: str, host: str, port: int, path: str) -> str:
     default = _DEFAULT_PORTS[scheme]
-    authority = host if port == default else f"{host}:{port}"
+    formatted_host = f"[{host}]" if ":" in host else host
+    authority = formatted_host if port == default else f"{formatted_host}:{port}"
     return f"{scheme}://{authority}{path or '/'}"
 
 

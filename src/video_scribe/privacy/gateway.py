@@ -7,12 +7,14 @@ from here, including legacy non-privacy workflows via the passthrough helpers.
 
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import os
 import secrets
 import socket
 import ssl
 import stat
+import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -64,6 +66,160 @@ class _ResolvedProxySpec:
     proxy_url: str
     ca_bundle_path: str | None = None
     ssl_context: ssl.SSLContext | None = None
+    proxy_host: str = ""
+    proxy_port: int = 0
+    resolved_ips: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PinnedRoute:
+    """The policy-validated TCP targets a single request is allowed to dial."""
+
+    dest_host: str
+    dest_port: int
+    dest_ips: tuple[str, ...]
+    proxy_spec: _ResolvedProxySpec | None
+
+    @property
+    def dial_target(self) -> tuple[str, int, tuple[str, ...]]:
+        spec = self.proxy_spec
+        if spec is not None:
+            return spec.proxy_host, spec.proxy_port, spec.resolved_ips
+        return self.dest_host, self.dest_port, self.dest_ips
+
+
+_ACTIVE_PINNED_ROUTE: contextvars.ContextVar[_PinnedRoute | None] = contextvars.ContextVar(
+    "video_scribe_privacy_pinned_route", default=None
+)
+
+
+def _normalize_connect_host(host: Any) -> str:
+    text = str(host or "").strip().lower()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    return text.split("%", 1)[0]
+
+
+def _install_pinned_backend(transport: Any) -> None:
+    """Wrap a fresh httpx pool backend so dials must match the active pinned route."""
+    pool = getattr(transport, "_pool", None)
+    backend = getattr(pool, "_network_backend", None)
+    if pool is None or backend is None:
+        return
+    if isinstance(backend, (_PinnedSyncNetworkBackend, _PinnedAsyncNetworkBackend)):
+        return
+    wrapper: Any = (
+        _PinnedAsyncNetworkBackend(backend)
+        if isinstance(transport, httpx.AsyncHTTPTransport)
+        else _PinnedSyncNetworkBackend(backend)
+    )
+    pool._network_backend = wrapper
+
+
+class _PinnedSyncNetworkBackend:
+    """Dial only the pre-resolved IPs bound to the current request context."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        route = _ACTIVE_PINNED_ROUTE.get()
+        if route is None:
+            raise _gateway_error(
+                "missing pinned route context for outbound connection",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            )
+        expected_host, expected_port, addresses = route.dial_target
+        if (
+            not addresses
+            or _normalize_connect_host(host) != expected_host
+            or int(port) != expected_port
+        ):
+            raise _gateway_error(
+                "TCP connect target does not match the pinned privacy route",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            )
+        last_error: Exception | None = None
+        for address in addresses:
+            try:
+                return self._inner.connect_tcp(
+                    host=address,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_error = exc
+        if last_error is None:  # pragma: no cover - guarded by the empty check above
+            raise _gateway_error(
+                "pinned privacy route has no dialable address",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            )
+        raise last_error
+
+
+class _PinnedAsyncNetworkBackend:
+    """Async twin of :class:`_PinnedSyncNetworkBackend`."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        route = _ACTIVE_PINNED_ROUTE.get()
+        if route is None:
+            raise _gateway_error(
+                "missing pinned route context for outbound connection",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            )
+        expected_host, expected_port, addresses = route.dial_target
+        if (
+            not addresses
+            or _normalize_connect_host(host) != expected_host
+            or int(port) != expected_port
+        ):
+            raise _gateway_error(
+                "TCP connect target does not match the pinned privacy route",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            )
+        last_error: Exception | None = None
+        for address in addresses:
+            try:
+                return await self._inner.connect_tcp(
+                    host=address,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_error = exc
+        if last_error is None:  # pragma: no cover - guarded by the empty check above
+            raise _gateway_error(
+                "pinned privacy route has no dialable address",
+                ReasonCode.NETWORK_POLICY_VIOLATION,
+            )
+        raise last_error
 
 
 def _canonical_authority(host: str, port: int | None) -> str:
@@ -143,8 +299,16 @@ class PrivacyGateway:
         self.inner_async_transport = inner_async_transport
         self._direct_sync_transport: httpx.HTTPTransport | None = None
         self._direct_async_transport: httpx.AsyncHTTPTransport | None = None
-        self._proxy_sync_transports: dict[str, httpx.HTTPTransport] = {}
-        self._proxy_async_transports: dict[str, httpx.AsyncHTTPTransport] = {}
+        self._proxy_sync_transports: dict[
+            tuple[str, str | None, tuple[str, ...]], httpx.HTTPTransport
+        ] = {}
+        self._proxy_async_transports: dict[
+            tuple[str, str | None, tuple[str, ...]], httpx.AsyncHTTPTransport
+        ] = {}
+        self._last_direct_ips: dict[tuple[str, int], tuple[str, ...]] = {}
+        self._last_policy_fingerprint: str | None = None
+        self._pool_lock = threading.Lock()
+        self._retired_async_transports: list[httpx.AsyncBaseTransport] = []
 
     # ------------------------------------------------------------------ credentials
     def bind_credential(self, destination_id: str, authorization_header: str) -> None:
@@ -225,6 +389,8 @@ class PrivacyGateway:
                 "corporate proxy DNS resolution returned no addresses",
                 ReasonCode.NETWORK_POLICY_VIOLATION,
             )
+        validated_ips: list[str] = []
+        seen_ips: set[str] = set()
         for raw in raw_addresses:
             try:
                 address = ipaddress.ip_address(str(raw).split("%", 1)[0])
@@ -245,22 +411,26 @@ class PrivacyGateway:
                         "plaintext corporate proxies require an explicit loopback exception",
                         ReasonCode.NETWORK_POLICY_VIOLATION,
                     )
-                continue
-            if (
-                address.is_unspecified
-                or address.is_link_local
-                or address.is_multicast
-                or address.is_reserved
-            ):
-                raise _gateway_error(
-                    "corporate proxy resolved to a forbidden address",
-                    ReasonCode.NETWORK_POLICY_VIOLATION,
-                )
-            if address.is_loopback and not proxy.allow_loopback_http_proxy:
-                raise _gateway_error(
-                    "corporate proxy resolved to loopback without an explicit exception",
-                    ReasonCode.NETWORK_POLICY_VIOLATION,
-                )
+            else:
+                if (
+                    address.is_unspecified
+                    or address.is_link_local
+                    or address.is_multicast
+                    or address.is_reserved
+                ):
+                    raise _gateway_error(
+                        "corporate proxy resolved to a forbidden address",
+                        ReasonCode.NETWORK_POLICY_VIOLATION,
+                    )
+                if address.is_loopback and not proxy.allow_loopback_http_proxy:
+                    raise _gateway_error(
+                        "corporate proxy resolved to loopback without an explicit exception",
+                        ReasonCode.NETWORK_POLICY_VIOLATION,
+                    )
+            canonical = str(address)
+            if canonical not in seen_ips:
+                seen_ips.add(canonical)
+                validated_ips.append(canonical)
         ssl_context: ssl.SSLContext | None = None
         if proxy.ca_bundle_path:
             ca_path = Path(proxy.ca_bundle_path).expanduser()
@@ -295,6 +465,9 @@ class PrivacyGateway:
             proxy_url=proxy.proxy_url,
             ca_bundle_path=proxy.ca_bundle_path,
             ssl_context=ssl_context,
+            proxy_host=proxy_host,
+            proxy_port=port,
+            resolved_ips=tuple(validated_ips),
         )
 
     def _transport_for_spec(
@@ -302,65 +475,140 @@ class PrivacyGateway:
     ) -> httpx.BaseTransport:
         if self.inner_transport is not None:
             return self.inner_transport
-        if spec is None:
-            if self._direct_sync_transport is None:
-                self._direct_sync_transport = httpx.HTTPTransport(trust_env=False)
-            return self._direct_sync_transport
-        transport = self._proxy_sync_transports.get(spec.proxy_url)
-        if transport is None:
-            transport = httpx.HTTPTransport(
-                verify=spec.ssl_context or True,
-                proxy=httpx.Proxy(url=spec.proxy_url, ssl_context=spec.ssl_context),
-                trust_env=False,
-            )
-            self._proxy_sync_transports[spec.proxy_url] = transport
-        return transport
+        with self._pool_lock:
+            if spec is None:
+                if self._direct_sync_transport is None:
+                    transport = httpx.HTTPTransport(trust_env=False)
+                    _install_pinned_backend(transport)
+                    self._direct_sync_transport = transport
+                return self._direct_sync_transport
+            cache_key = (spec.proxy_url, spec.ca_bundle_path, spec.resolved_ips)
+            proxy_transport = self._proxy_sync_transports.get(cache_key)
+            if proxy_transport is None:
+                proxy_transport = httpx.HTTPTransport(
+                    verify=spec.ssl_context or True,
+                    proxy=httpx.Proxy(url=spec.proxy_url, ssl_context=spec.ssl_context),
+                    trust_env=False,
+                )
+                _install_pinned_backend(proxy_transport)
+                self._proxy_sync_transports[cache_key] = proxy_transport
+            return proxy_transport
 
     def _async_transport_for_spec(
         self, spec: _ResolvedProxySpec | None
     ) -> httpx.AsyncBaseTransport:
         if self.inner_async_transport is not None:
             return self.inner_async_transport
-        if spec is None:
-            if self._direct_async_transport is None:
-                self._direct_async_transport = httpx.AsyncHTTPTransport(trust_env=False)
-            return self._direct_async_transport
-        transport = self._proxy_async_transports.get(spec.proxy_url)
-        if transport is None:
-            transport = httpx.AsyncHTTPTransport(
-                verify=spec.ssl_context or True,
-                proxy=httpx.Proxy(url=spec.proxy_url, ssl_context=spec.ssl_context),
-                trust_env=False,
-            )
-            self._proxy_async_transports[spec.proxy_url] = transport
-        return transport
+        with self._pool_lock:
+            if spec is None:
+                if self._direct_async_transport is None:
+                    transport = httpx.AsyncHTTPTransport(trust_env=False)
+                    _install_pinned_backend(transport)
+                    self._direct_async_transport = transport
+                return self._direct_async_transport
+            cache_key = (spec.proxy_url, spec.ca_bundle_path, spec.resolved_ips)
+            proxy_transport = self._proxy_async_transports.get(cache_key)
+            if proxy_transport is None:
+                proxy_transport = httpx.AsyncHTTPTransport(
+                    verify=spec.ssl_context or True,
+                    proxy=httpx.Proxy(url=spec.proxy_url, ssl_context=spec.ssl_context),
+                    trust_env=False,
+                )
+                _install_pinned_backend(proxy_transport)
+                self._proxy_async_transports[cache_key] = proxy_transport
+            return proxy_transport
 
     def _build_probe_transport(self, spec: _ResolvedProxySpec | None) -> httpx.BaseTransport:
         if self.inner_transport is not None:
             return self.inner_transport
-        if spec is None:
-            return httpx.HTTPTransport(trust_env=False)
-        return httpx.HTTPTransport(
-            verify=spec.ssl_context or True,
-            proxy=httpx.Proxy(url=spec.proxy_url, ssl_context=spec.ssl_context),
-            trust_env=False,
+        transport = (
+            httpx.HTTPTransport(trust_env=False)
+            if spec is None
+            else httpx.HTTPTransport(
+                verify=spec.ssl_context or True,
+                proxy=httpx.Proxy(url=spec.proxy_url, ssl_context=spec.ssl_context),
+                trust_env=False,
+            )
         )
+        _install_pinned_backend(transport)
+        return transport
+
+    def _detach_sync_transports_locked(self) -> list[httpx.BaseTransport]:
+        """Swap out every sync pool; the caller closes them outside the lock."""
+        retired: list[httpx.BaseTransport] = []
+        if self._direct_sync_transport is not None:
+            retired.append(self._direct_sync_transport)
+            self._direct_sync_transport = None
+        retired.extend(self._proxy_sync_transports.values())
+        self._proxy_sync_transports.clear()
+        return retired
+
+    def _retire_async_transports_locked(self) -> None:
+        """Park async pools for ``aclose``; never drop them unclosed."""
+        if self._direct_async_transport is not None:
+            self._retired_async_transports.append(self._direct_async_transport)
+            self._direct_async_transport = None
+        self._retired_async_transports.extend(self._proxy_async_transports.values())
+        self._proxy_async_transports.clear()
+
+    def _evict_stale_transports(
+        self, policy_fingerprint: str, route: _PinnedRoute
+    ) -> None:
+        retired_sync: list[httpx.BaseTransport] = []
+        with self._pool_lock:
+            policy_changed = (
+                self._last_policy_fingerprint is not None
+                and self._last_policy_fingerprint != policy_fingerprint
+            )
+            self._last_policy_fingerprint = policy_fingerprint
+            if policy_changed:
+                retired_sync.extend(self._detach_sync_transports_locked())
+                self._retire_async_transports_locked()
+                self._last_direct_ips.clear()
+            if route.proxy_spec is None:
+                key = (route.dest_host, route.dest_port)
+                previous = self._last_direct_ips.get(key)
+                self._last_direct_ips[key] = route.dest_ips
+                if len(self._last_direct_ips) > 256:
+                    self._last_direct_ips.clear()
+                    self._last_direct_ips[key] = route.dest_ips
+                if previous is not None and previous != route.dest_ips:
+                    if self._direct_sync_transport is not None:
+                        retired_sync.append(self._direct_sync_transport)
+                        self._direct_sync_transport = None
+                    # P1-1: mirror the sync eviction for the async keep-alive pool.
+                    if self._direct_async_transport is not None:
+                        self._retired_async_transports.append(
+                            self._direct_async_transport
+                        )
+                        self._direct_async_transport = None
+        for transport in retired_sync:
+            transport.close()
 
     def close(self) -> None:
-        if self._direct_sync_transport is not None:
-            self._direct_sync_transport.close()
-            self._direct_sync_transport = None
-        for transport in self._proxy_sync_transports.values():
+        with self._pool_lock:
+            retired = self._detach_sync_transports_locked()
+            self._last_direct_ips.clear()
+            self._last_policy_fingerprint = None
+        for transport in retired:
             transport.close()
-        self._proxy_sync_transports.clear()
 
     async def aclose(self) -> None:
-        if self._direct_async_transport is not None:
-            await self._direct_async_transport.aclose()
-            self._direct_async_transport = None
-        for transport in self._proxy_async_transports.values():
-            await transport.aclose()
-        self._proxy_async_transports.clear()
+        with self._pool_lock:
+            retired_sync = self._detach_sync_transports_locked()
+            retired_async = list(self._retired_async_transports)
+            self._retired_async_transports.clear()
+            if self._direct_async_transport is not None:
+                retired_async.append(self._direct_async_transport)
+                self._direct_async_transport = None
+            retired_async.extend(self._proxy_async_transports.values())
+            self._proxy_async_transports.clear()
+            self._last_direct_ips.clear()
+            self._last_policy_fingerprint = None
+        for transport in retired_sync:
+            transport.close()
+        for async_transport in retired_async:
+            await async_transport.aclose()
 
     # ------------------------------------------------------------------ clients
     def create_sync_client(
@@ -717,8 +965,9 @@ class PrivacyGateway:
             destination_id=approval.destination_id,
         )
         proxy_spec = self._resolve_proxy_spec(destination)
-        self._validate_destination_host_for_route(destination, proxy_spec)
-        request.extensions[_ROUTE_EXTENSION_KEY] = proxy_spec
+        route = self._build_pinned_route(destination, proxy_spec)
+        self._evict_stale_transports(self.policy_engine.policy_fingerprint, route)
+        request.extensions[_ROUTE_EXTENSION_KEY] = route
         self._consume_approval(
             approval,
             request,
@@ -827,28 +1076,41 @@ class PrivacyGateway:
                 "job was cancelled", ReasonCode.JOB_CANCELLED
             )
 
+    def _build_pinned_route(
+        self,
+        destination: Any,
+        proxy_spec: _ResolvedProxySpec | None,
+    ) -> _PinnedRoute:
+        dest_ips = self._validate_destination_host_for_route(destination, proxy_spec)
+        return _PinnedRoute(
+            dest_host=_normalize_connect_host(destination.host),
+            dest_port=_effective_port(destination.scheme, destination.port),
+            dest_ips=dest_ips,
+            proxy_spec=proxy_spec,
+        )
+
     def _validate_destination_host_for_route(
         self,
         destination: Any,
         proxy_spec: _ResolvedProxySpec | None,
-    ) -> None:
+    ) -> tuple[str, ...]:
         if proxy_spec is None:
-            self._resolve_and_validate(
+            return self._resolve_and_validate(
                 destination.host,
                 _effective_port(destination.scheme, destination.port),
                 destination.trust_class,
             )
-            return
         # Under corporate_explicit, external domain DNS is performed by the
         # validated corporate proxy; still reject literal private/loopback IPs.
         raw_host = str(destination.host).split("%", 1)[0]
         try:
             literal = ipaddress.ip_address(raw_host)
         except ValueError:
-            return
+            return ()
         if isinstance(literal, ipaddress.IPv6Address) and literal.ipv4_mapped:
             literal = literal.ipv4_mapped
         _validate_address(literal, destination.trust_class, destination.host)
+        return ()
 
     # ------------------------------------------------------------------ DNS
     def _resolve_and_validate(
@@ -856,7 +1118,7 @@ class PrivacyGateway:
         host: str,
         port: int,
         trust_class: DestinationTrustClass,
-    ) -> None:
+    ) -> tuple[str, ...]:
         try:
             addresses = list(self.dns_resolver(host, port))
         except OSError as exc:
@@ -869,6 +1131,8 @@ class PrivacyGateway:
                 f"DNS resolution returned no addresses for {host}",
                 ReasonCode.NETWORK_POLICY_VIOLATION,
             )
+        validated: list[str] = []
+        seen: set[str] = set()
         for raw in addresses:
             try:
                 address = ipaddress.ip_address(str(raw).split("%", 1)[0])
@@ -880,6 +1144,11 @@ class PrivacyGateway:
             if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
                 address = address.ipv4_mapped
             _validate_address(address, trust_class, host)
+            canonical = str(address)
+            if canonical not in seen:
+                seen.add(canonical)
+                validated.append(canonical)
+        return tuple(validated)
 
     # ------------------------------------------------------------------ outcomes
     def record_response(self, approval_id: str, response: httpx.Response) -> None:
@@ -958,7 +1227,7 @@ class PrivacyGateway:
             destination_id=destination_id,
         )
         proxy_spec = self._resolve_proxy_spec(destination)
-        self._validate_destination_host_for_route(destination, proxy_spec)
+        route = self._build_pinned_route(destination, proxy_spec)
         client = create_passthrough_sync_client(
             timeout=timeout,
             transport=self._build_probe_transport(proxy_spec),
@@ -968,7 +1237,11 @@ class PrivacyGateway:
                 method, normalized, headers=dict(headers or {}), timeout=timeout
             )
             self._apply_credentials(request, destination)
-            return client.send(request)
+            token = _ACTIVE_PINNED_ROUTE.set(route)
+            try:
+                return client.send(request)
+            finally:
+                _ACTIVE_PINNED_ROUTE.reset(token)
         finally:
             client.close()
 
@@ -1025,6 +1298,39 @@ async def _read_async_stream(stream: Any) -> bytes:
     return b"".join(chunks)
 
 
+def authorization_grants_external_share(
+    gateway: PrivacyGateway,
+    authorization: AuthorizationRecord | None,
+    source_classification: SourceClassification,
+) -> bool:
+    """True only when a live, unrevoked authorization still evaluates to ALLOW."""
+    if authorization is None or gateway.policy_engine.is_offline:
+        return False
+    revoked = bool(authorization.revoked_at_utc)
+    try:
+        stored = gateway.store.load_privacy_authorization(
+            authorization.authorization_id
+        )
+        revoked = revoked or bool(stored is not None and stored.revoked_at_utc)
+        if stored is None:
+            revoked = revoked or any(
+                str(row.get("authorization_id")) == authorization.authorization_id
+                and bool(row.get("revoked_at_utc"))
+                for row in gateway.store.list_privacy_authorizations(
+                    authorization.job_id
+                )
+            )
+        evaluation = gateway.policy_engine.evaluate_findings(
+            (),
+            source_classification=source_classification,
+            authorization=authorization,
+        )
+    except Exception:
+        # Corrupt or unreadable authorization state must fail closed.
+        return False
+    return not revoked and evaluation.decision == PrivacyDecision.ALLOW
+
+
 class PrivacyGuardedTransport(httpx.BaseTransport):
     """Sync transport that consumes a signed approval before hitting the wire."""
 
@@ -1044,20 +1350,25 @@ class PrivacyGuardedTransport(httpx.BaseTransport):
         request.stream = httpx.ByteStream(wire_bytes)
         request._content = wire_bytes
         approval = self.gateway.authorize_request(request, wire_bytes=wire_bytes)
-        spec = request.extensions.pop(_ROUTE_EXTENSION_KEY, None)
+        route = request.extensions.pop(_ROUTE_EXTENSION_KEY, None)
+        pinned = route if isinstance(route, _PinnedRoute) else None
         inner = self._injected or self.gateway._transport_for_spec(
-            cast(_ResolvedProxySpec | None, spec)
+            pinned.proxy_spec if pinned is not None else None
         )
+        token = _ACTIVE_PINNED_ROUTE.set(pinned)
         try:
-            response = inner.handle_request(request)
-        except httpx.TransportError as exc:
-            self.gateway.record_unknown_outcome(approval.approval_id)
-            raise PrivacyGatewayError(
-                f"outbound request outcome is unknown ({type(exc).__name__}); "
-                "automatic retry is forbidden",
-                reason_codes=(ReasonCode.UNKNOWN_REQUEST_OUTCOME,),
-                decision=PrivacyDecision.BLOCK,
-            ) from exc
+            try:
+                response = inner.handle_request(request)
+            except httpx.TransportError as exc:
+                self.gateway.record_unknown_outcome(approval.approval_id)
+                raise PrivacyGatewayError(
+                    f"outbound request outcome is unknown ({type(exc).__name__}); "
+                    "automatic retry is forbidden",
+                    reason_codes=(ReasonCode.UNKNOWN_REQUEST_OUTCOME,),
+                    decision=PrivacyDecision.BLOCK,
+                ) from exc
+        finally:
+            _ACTIVE_PINNED_ROUTE.reset(token)
         self.gateway.record_response(approval.approval_id, response)
         return response
 
@@ -1085,20 +1396,25 @@ class PrivacyGuardedAsyncTransport(httpx.AsyncBaseTransport):
         request.stream = _StaticAsyncStream(wire_bytes)
         request._content = wire_bytes
         approval = self.gateway.authorize_request(request, wire_bytes=wire_bytes)
-        spec = request.extensions.pop(_ROUTE_EXTENSION_KEY, None)
+        route = request.extensions.pop(_ROUTE_EXTENSION_KEY, None)
+        pinned = route if isinstance(route, _PinnedRoute) else None
         inner = self._injected or self.gateway._async_transport_for_spec(
-            cast(_ResolvedProxySpec | None, spec)
+            pinned.proxy_spec if pinned is not None else None
         )
+        token = _ACTIVE_PINNED_ROUTE.set(pinned)
         try:
-            response = await inner.handle_async_request(request)
-        except httpx.TransportError as exc:
-            self.gateway.record_unknown_outcome(approval.approval_id)
-            raise PrivacyGatewayError(
-                f"outbound request outcome is unknown ({type(exc).__name__}); "
-                "automatic retry is forbidden",
-                reason_codes=(ReasonCode.UNKNOWN_REQUEST_OUTCOME,),
-                decision=PrivacyDecision.BLOCK,
-            ) from exc
+            try:
+                response = await inner.handle_async_request(request)
+            except httpx.TransportError as exc:
+                self.gateway.record_unknown_outcome(approval.approval_id)
+                raise PrivacyGatewayError(
+                    f"outbound request outcome is unknown ({type(exc).__name__}); "
+                    "automatic retry is forbidden",
+                    reason_codes=(ReasonCode.UNKNOWN_REQUEST_OUTCOME,),
+                    decision=PrivacyDecision.BLOCK,
+                ) from exc
+        finally:
+            _ACTIVE_PINNED_ROUTE.reset(token)
         self.gateway.record_response(approval.approval_id, response)
         return response
 

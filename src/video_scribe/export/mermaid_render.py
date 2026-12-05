@@ -706,6 +706,7 @@ def render_mermaid_batch(
                 f"--virtual-time-budget={budget_ms}",
                 "--dump-dom",
                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                "--no-proxy-server",
             ]
             if _should_disable_browser_sandbox():
                 command.extend(["--no-sandbox", "--disable-dev-shm-usage"])

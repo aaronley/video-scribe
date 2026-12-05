@@ -31,6 +31,10 @@ from video_scribe.web.job_models import (
     _sanitize_upload_filename,
     _validate_studio_job_id,
 )
+from video_scribe.web.privacy_views import (
+    is_private_job_dir,
+    resolve_privacy_preview_image,
+)
 
 
 def _send_job_lookup_error(
@@ -287,6 +291,36 @@ def _handle_get_frame_image(
     fid_part, _, img_kind = frame_tail.partition("/")
     if not fid_part or img_kind not in {"thumb", "full"}:
         return False
+    frame_id = unquote(fid_part)
+    if is_private_job_dir(job_manager.work_root, job_id):
+        try:
+            preview_status, preview_path, preview_mime = resolve_privacy_preview_image(
+                job_manager.work_root, job_id, frame_id, zone="z1"
+            )
+        except (ValueError, FileNotFoundError, PipelineError):
+            preview_status, preview_path, preview_mime = "forbidden", None, None
+        if preview_status != "ok" or preview_path is None:
+            handler.send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "privacy_z0_frame_forbidden"},
+                head_only=head_only,
+            )
+            return True
+        try:
+            img_bytes = preview_path.read_bytes()
+        except OSError:
+            handler.send_json(
+                HTTPStatus.NOT_FOUND, {"error": "not_found"}, head_only=head_only
+            )
+            return True
+        handler.send_bytes(
+            HTTPStatus.OK,
+            img_bytes,
+            content_type=preview_mime or "application/octet-stream",
+            head_only=head_only,
+            cache_control="no-store",
+        )
+        return True
     width_val: int | None = None
     if img_kind == "thumb":
         raw_w = (query_params.get("w") or ["320"])[0].strip()
@@ -302,7 +336,7 @@ def _handle_get_frame_image(
             )
             return True
     status, img_path, mime = job_manager.resolve_frame_image(
-        job_id, unquote(fid_part), width=width_val
+        job_id, frame_id, width=width_val
     )
     if status != HTTPStatus.OK or img_path is None:
         handler.send_json(

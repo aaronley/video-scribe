@@ -15,7 +15,10 @@ import re
 import secrets
 import stat
 import tempfile
-from collections.abc import Mapping, Sequence, Set
+import threading
+import time
+from collections.abc import Iterator, Mapping, Sequence, Set
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,6 +47,99 @@ from video_scribe.schemas.privacy import (
 MAPPING_MAGIC = "VSMP1"
 MAPPING_FORMAT_VERSION = 1
 MAPPING_AAD_DOMAIN = "vs-privacy-map-v1"
+
+_LOCKS_GUARD = threading.Lock()
+_SAVE_LOCKS: dict[str, threading.Lock] = {}
+_LOCK_RETRIES = 3000
+_LOCK_RETRY_SECONDS = 0.01
+
+
+def _save_lock_for(path: Path) -> threading.Lock:
+    key = os.path.normcase(str(path.resolve(strict=False)))
+    with _LOCKS_GUARD:
+        lock = _SAVE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SAVE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _mapping_save_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize version allocation + encryption + atomic replace per mapping file.
+
+    The in-process lock is crossed with an OS byte-range lock so a second process
+    cannot reuse a version either.
+    """
+    lock = _save_lock_for(lock_path)
+    with lock:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if lock_path.is_symlink():
+            raise PrivacyKeystoreError(
+                f"mapping lock file must not be a symlink: {lock_path}"
+            )
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(str(lock_path), flags, 0o600)
+        except OSError as exc:
+            raise PrivacyKeystoreError(
+                f"cannot open mapping lock file: {lock_path}"
+            ) from exc
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise PrivacyKeystoreError(
+                    f"mapping lock file is not a regular file: {lock_path}"
+                )
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt_api: Any = msvcrt
+                if os.fstat(descriptor).st_size == 0:
+                    for attempt in range(_LOCK_RETRIES):
+                        try:
+                            os.write(descriptor, b"\0")
+                            break
+                        except PermissionError:
+                            # Another process may already hold/lock byte 0. That
+                            # is fine once the lock byte exists; otherwise retry.
+                            if os.fstat(descriptor).st_size > 0:
+                                break
+                            if attempt == _LOCK_RETRIES - 1:
+                                raise
+                            time.sleep(_LOCK_RETRY_SECONDS)
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                for attempt in range(_LOCK_RETRIES):
+                    try:
+                        msvcrt_api.locking(descriptor, msvcrt_api.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if attempt == _LOCK_RETRIES - 1:
+                            raise PrivacyKeystoreError(
+                                f"cannot lock mapping file: {lock_path}"
+                            ) from exc
+                        time.sleep(_LOCK_RETRY_SECONDS)
+            else:
+                import fcntl
+
+                fcntl_api: Any = fcntl
+                fcntl_api.flock(descriptor, fcntl_api.LOCK_EX)
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt_api = msvcrt
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt_api.locking(descriptor, msvcrt_api.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl_api = fcntl
+                    fcntl_api.flock(descriptor, fcntl_api.LOCK_UN)
+            except OSError:
+                pass
+            os.close(descriptor)
 
 _PLACEHOLDER_TAGS: tuple[str, ...] = (
     "COMPANY",
@@ -187,35 +283,43 @@ class EncryptedMappingStore:
         mapping_version: int | None = None,
     ) -> int:
         self._require_writable()
-        version = self._next_version(mapping_version)
-        inner_entries = _normalize_entries(entries)
-        salt = os.urandom(32)
-        nonce = os.urandom(12)
-        inner = {
-            "job_id": self.job_id,
-            "scope": self.scope,
-            "mapping_version": version,
-            "entries": inner_entries,
-        }
-        aad = encode_length_prefixed(
-            MAPPING_AAD_DOMAIN, self.job_id, self.scope, str(version)
-        )
-        key = self.key_provider.derive_mapping_key(self.job_id, self.scope, salt=salt)
-        ciphertext = _AESGCM(key).encrypt(nonce, _canonical_json_bytes(inner), aad)
-        envelope = {
-            "magic": MAPPING_MAGIC,
-            "format_version": MAPPING_FORMAT_VERSION,
-            "job_id": self.job_id,
-            "scope": self.scope,
-            "mapping_version": version,
-            "salt_b64": base64.b64encode(salt).decode("ascii"),
-            "nonce_b64": base64.b64encode(nonce).decode("ascii"),
-            "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
-        }
-        self._atomic_write(_canonical_json_bytes(envelope))
-        self._mapping_version = version
-        if self.state_store is not None:
-            self.state_store.advance_privacy_mapping_version(self.job_id, version)
+        if self.path.is_symlink():
+            raise PrivacyKeystoreError("mapping envelope must not be a symlink")
+        lock_path = self.path.parent / f".{self.path.name}.lock"
+        with _mapping_save_lock(lock_path):
+            version = self._next_version(mapping_version)
+            inner_entries = _normalize_entries(entries)
+            salt = os.urandom(32)
+            nonce = os.urandom(12)
+            inner = {
+                "job_id": self.job_id,
+                "scope": self.scope,
+                "mapping_version": version,
+                "entries": inner_entries,
+            }
+            aad = encode_length_prefixed(
+                MAPPING_AAD_DOMAIN, self.job_id, self.scope, str(version)
+            )
+            key = self.key_provider.derive_mapping_key(
+                self.job_id, self.scope, salt=salt
+            )
+            ciphertext = _AESGCM(key).encrypt(
+                nonce, _canonical_json_bytes(inner), aad
+            )
+            envelope = {
+                "magic": MAPPING_MAGIC,
+                "format_version": MAPPING_FORMAT_VERSION,
+                "job_id": self.job_id,
+                "scope": self.scope,
+                "mapping_version": version,
+                "salt_b64": base64.b64encode(salt).decode("ascii"),
+                "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+                "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+            }
+            self._atomic_write(_canonical_json_bytes(envelope))
+            self._mapping_version = version
+            if self.state_store is not None:
+                self.state_store.advance_privacy_mapping_version(self.job_id, version)
         return version
 
     def load(
@@ -316,6 +420,10 @@ class EncryptedMappingStore:
         if self.state_store is not None:
             state_version = int(self.state_store.get_privacy_mapping_version(self.job_id))
         floor = max(self._mapping_version, state_version)
+        if self.exists():
+            # A crash between the atomic write and the SQLite advance must not
+            # allow the on-disk version to be reused.
+            floor = max(floor, self._validate_envelope(self._read_envelope(), 1))
         if mapping_version is None:
             return floor + 1
         if isinstance(mapping_version, bool) or not isinstance(mapping_version, int) or (
