@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -32,14 +33,27 @@ _HIDDEN_MARKERS = (
     (b"/OCProperties", "optional_content"),
     (b"/OCGs", "optional_content"),
     (b"/AcroForm", "acroform"),
+    (b"/Fields", "acroform_fields"),
     (b"/XFA", "xfa"),
     (b"/EmbeddedFiles", "embedded_files"),
+    (b"/Filespec", "embedded_file_spec"),
     (b"/FileAttachment", "file_attachment"),
     (b"/RichMedia", "rich_media"),
     (b"/3D", "3d_annotation"),
 )
 _METADATA_MARKERS = (b"<x:xmpmeta", b"<rdf:RDF", b"/Metadata")
 _ANNOT_HIDDEN_SUBTYPES = frozenset({"/FileAttachment", "/RichMedia", "/3D"})
+_ANNOT_TEXT_SUBTYPES = frozenset({"/Text", "/FreeText", "/Popup"})
+_SENSITIVE_OUTLINE_RE = re.compile(
+    r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|\b(?:confidential|internal only|do not distribute|trade secret)\b)",
+    re.IGNORECASE,
+)
+_INVISIBLE_RENDER_RE = re.compile(rb"/Tr\s*3\b")
+_ANNOT_TEXT_RAW_RE = re.compile(rb"/Subtype\s*/(?:Text|FreeText|Popup)")
+_ANNOT_LINK_RAW_RE = re.compile(rb"/Subtype\s*/Link")
+_OUTLINE_TITLE_RAW_RE = re.compile(rb"/Title\s*\(([^)]{1,200})\)")
 _ANNOT_ACTIONS = frozenset(
     {"/JavaScript", "/JS", "/Launch", "/GoToR", "/SubmitForm"}
 )
@@ -56,19 +70,24 @@ def _missing_dependency(context: InspectionContext, dependency: str) -> Document
     )
 
 
+def _resolve(value: Any) -> Any:
+    try:
+        return value.get_object() if hasattr(value, "get_object") else value
+    except Exception:
+        return value
+
+
 def _add_hidden(
     context: InspectionContext,
     hidden_type: str,
     *,
     category: MarkCategory = MarkCategory.HIDDEN_CONTENT,
     reason: ReasonCode | None = None,
-    page_index: int | None = None,
 ) -> None:
     context.add_finding(
         category,
         detector_id=_DETECTOR_ID,
         reason=reason,
-        page_index=page_index,
         hidden_type=hidden_type,
     )
 
@@ -320,6 +339,7 @@ def _walk_outline_actions(
     *,
     on_uri: Any,
     on_protected: Any,
+    on_sensitive_title: Any = None,
     seen_nodes: set[int] | None = None,
     depth: int = 0,
 ) -> None:
@@ -341,12 +361,17 @@ def _walk_outline_actions(
                 on_uri()
             if protected or "/AA" in current:
                 on_protected()
+            if on_sensitive_title is not None:
+                title = str(current.get("/Title") or "")
+                if _SENSITIVE_OUTLINE_RE.search(title):
+                    on_sensitive_title()
             first = current.get("/First")
             if first is not None:
                 _walk_outline_actions(
                     first,
                     on_uri=on_uri,
                     on_protected=on_protected,
+                    on_sensitive_title=on_sensitive_title,
                     seen_nodes=visited,
                     depth=depth + 1,
                 )
@@ -364,6 +389,9 @@ def _inspect_reader_structure(context: InspectionContext, reader: Any) -> None:
             return
         seen.add(key)
         _add_hidden(context, kind, category=category, reason=reason)
+
+    def add_protected(kind: str = "pdf_active_content") -> None:
+        add_once(MarkCategory.PROTECTED, kind, reason=ReasonCode.PROTECTED_MARK)
 
     metadata = getattr(reader, "metadata", None)
     if metadata:
@@ -385,44 +413,29 @@ def _inspect_reader_structure(context: InspectionContext, reader: Any) -> None:
             add_once(MarkCategory.HIDDEN_CONTENT, "optional_content")
         if "/AcroForm" in root:
             add_once(MarkCategory.HIDDEN_CONTENT, "acroform")
+            acroform_obj = _resolve(root.get("/AcroForm"))
+            if hasattr(acroform_obj, "get") and acroform_obj.get("/Fields"):
+                add_once(MarkCategory.HIDDEN_CONTENT, "acroform_fields")
         if "/OpenAction" in root or "/AA" in root:
-            add_once(
-                MarkCategory.PROTECTED,
-                "pdf_active_content",
-                reason=ReasonCode.PROTECTED_MARK,
-            )
+            add_protected()
         names = root.get("/Names")
         if names is not None:
-            try:
-                names_obj = names.get_object() if hasattr(names, "get_object") else names
-            except Exception:
-                names_obj = names
+            names_obj = _resolve(names)
             if hasattr(names_obj, "get") and "/EmbeddedFiles" in names_obj:
                 add_once(MarkCategory.HIDDEN_CONTENT, "embedded_files")
         has_uri, protected = _action_flags(root.get("/A"))
         if has_uri:
             add_once(MarkCategory.CODE_ID, "pdf_external_uri")
         if protected:
-            add_once(
-                MarkCategory.PROTECTED,
-                "pdf_active_content",
-                reason=ReasonCode.PROTECTED_MARK,
-            )
+            add_protected()
         outlines = root.get("/Outlines")
         if outlines is not None:
-            try:
-                outline_obj = (
-                    outlines.get_object() if hasattr(outlines, "get_object") else outlines
-                )
-            except Exception:
-                outline_obj = outlines
             _walk_outline_actions(
-                outline_obj,
+                _resolve(outlines),
                 on_uri=lambda: add_once(MarkCategory.CODE_ID, "pdf_external_uri"),
-                on_protected=lambda: add_once(
-                    MarkCategory.PROTECTED,
-                    "pdf_active_content",
-                    reason=ReasonCode.PROTECTED_MARK,
+                on_protected=add_protected,
+                on_sensitive_title=lambda: add_once(
+                    MarkCategory.HIDDEN_CONTENT, "pdf_outline_sensitive_text"
                 ),
             )
     try:
@@ -432,65 +445,43 @@ def _inspect_reader_structure(context: InspectionContext, reader: Any) -> None:
     for page_index, page in enumerate(pages):
         try:
             if page.get("/AA") is not None:
-                add_once(
-                    MarkCategory.PROTECTED,
-                    "pdf_additional_action",
-                    reason=ReasonCode.PROTECTED_MARK,
-                )
+                add_protected("pdf_additional_action")
             has_uri, protected = _action_flags(page.get("/A"))
             if has_uri:
                 add_once(MarkCategory.CODE_ID, "pdf_external_uri")
             if protected:
-                add_once(
-                    MarkCategory.PROTECTED,
-                    "pdf_active_content",
-                    reason=ReasonCode.PROTECTED_MARK,
-                )
+                add_protected()
             annots = page.get("/Annots")
         except Exception:
             annots = None
         if not annots:
             continue
         try:
-            annotation_items = annots.get_object() if hasattr(annots, "get_object") else annots
-        except Exception:
-            annotation_items = annots
-        try:
-            iterable = list(annotation_items)
+            iterable = list(_resolve(annots))
         except TypeError:
             continue
         for item in iterable:
-            try:
-                annotation = item.get_object() if hasattr(item, "get_object") else item
-            except Exception:
-                continue
+            annotation = _resolve(item)
             if not hasattr(annotation, "get"):
                 continue
             subtype = str(annotation.get("/Subtype", ""))
             if subtype in _ANNOT_HIDDEN_SUBTYPES:
                 add_once(MarkCategory.HIDDEN_CONTENT, "pdf_annotation_attachment")
+            elif subtype in _ANNOT_TEXT_SUBTYPES:
+                add_once(MarkCategory.HIDDEN_CONTENT, "pdf_annotation_text")
+            elif subtype == "/Link":
+                add_once(MarkCategory.HIDDEN_CONTENT, "pdf_annotation_link")
             action = annotation.get("/A")
             if action is not None:
-                try:
-                    action_obj = action.get_object() if hasattr(action, "get_object") else action
-                except Exception:
-                    action_obj = action
+                action_obj = _resolve(action)
                 if hasattr(action_obj, "get"):
                     if "/URI" in action_obj:
                         add_once(MarkCategory.CODE_ID, "pdf_external_uri")
                     action_type = str(action_obj.get("/S", ""))
                     if action_type in _ANNOT_ACTIONS:
-                        add_once(
-                            MarkCategory.PROTECTED,
-                            "pdf_active_content",
-                            reason=ReasonCode.PROTECTED_MARK,
-                        )
+                        add_protected()
             if "/AA" in annotation:
-                add_once(
-                    MarkCategory.PROTECTED,
-                    "pdf_additional_action",
-                    reason=ReasonCode.PROTECTED_MARK,
-                )
+                add_protected("pdf_additional_action")
         context.metadata_summary["pdf_annotated_page_count"] = str(page_index + 1)
 
 
@@ -628,6 +619,20 @@ def _detect_raw_markers(context: InspectionContext, raw: bytes) -> None:
             category=MarkCategory.PROTECTED,
             reason=ReasonCode.PROTECTED_MARK,
         )
+    if _INVISIBLE_RENDER_RE.search(raw):
+        _add_hidden(context, "pdf_invisible_text_render_mode")
+    if _ANNOT_TEXT_RAW_RE.search(raw):
+        _add_hidden(context, "pdf_annotation_text")
+    if _ANNOT_LINK_RAW_RE.search(raw):
+        _add_hidden(context, "pdf_annotation_link")
+    for match in _OUTLINE_TITLE_RAW_RE.finditer(raw):
+        try:
+            title = match.group(1).decode("utf-8", "ignore")
+        except Exception:
+            continue
+        if _SENSITIVE_OUTLINE_RE.search(title):
+            _add_hidden(context, "pdf_outline_sensitive_text")
+            break
 
 
 def _unsupported(context: InspectionContext, message: str) -> DocumentAdapterResult:

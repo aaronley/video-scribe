@@ -21,6 +21,7 @@ __all__ = ["inspect_text"]
 
 _DETECTOR_ID = "privacy.documents.text"
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_UNCLOSED_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*\Z")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _SETEXT_RE = re.compile(r"^\s*(=+|-{2,})\s*$")
 _LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\S")
@@ -49,6 +50,9 @@ _HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _INLINE_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _INLINE_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _REFERENCE_LINK_RE = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")
+_INVISIBLE_CONTROL_RE = re.compile(
+    "[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
 
 
 def _unsupported(context: InspectionContext, message: str) -> DocumentAdapterResult:
@@ -306,6 +310,18 @@ def inspect_text(
     except UnicodeDecodeError:
         return _unsupported(context, "text document is not valid UTF-8")
 
+    invisible_count = len(_INVISIBLE_CONTROL_RE.findall(text))
+    if invisible_count:
+        context.add_finding(
+            MarkCategory.HIDDEN_CONTENT,
+            detector_id=_DETECTOR_ID,
+            hidden_type="text_invisible_control_chars",
+        )
+        context.metadata_summary["text_invisible_control_count"] = str(
+            invisible_count
+        )
+        text = _INVISIBLE_CONTROL_RE.sub("", text)
+
     text_without_frontmatter, frontmatter_keys = _strip_frontmatter(text)
     if text_without_frontmatter is not text:
         context.add_finding(
@@ -323,7 +339,15 @@ def inspect_text(
             hidden_type="html_comment",
         )
         context.metadata_summary["text_html_comment_count"] = str(len(comments))
-    visible_source = _HTML_COMMENT_RE.sub("", text_without_frontmatter)
+    closed_removed = _HTML_COMMENT_RE.sub("", text_without_frontmatter)
+    if _UNCLOSED_HTML_COMMENT_RE.search(closed_removed):
+        context.add_finding(
+            MarkCategory.HIDDEN_CONTENT,
+            detector_id=_DETECTOR_ID,
+            hidden_type="html_comment_unclosed",
+        )
+        context.metadata_summary["text_html_comment_unclosed"] = "1"
+    visible_source = _UNCLOSED_HTML_COMMENT_RE.sub("", closed_removed)
     _detect_remote_references(context, visible_source)
 
     if cancel_token is not None:

@@ -235,7 +235,7 @@ def _inspect_archive(context: InspectionContext, path: Path, names: list[str]) -
                     external_rels
                 )
     except (KeyError, OSError, zipfile.BadZipFile):
-        pass
+        return True
 
     hidden_entry_groups: list[tuple[str, tuple[str, ...]]] = [
         ("word_comments", ("word/comments.xml",)),
@@ -287,6 +287,12 @@ def _report_hidden_body_markers(context: InspectionContext, body: Any) -> None:
     hidden_runs = sum(1 for run in body.iter(_W + "r") if _run_is_hidden(run))
     if hidden_runs:
         counts["hidden_run"] = hidden_runs
+    insertions = sum(1 for _ in body.iter(_W + "ins"))
+    if insertions:
+        counts["tracked_insertion"] = insertions
+    moves = sum(1 for _ in body.iter(_W + "moveTo"))
+    if moves:
+        counts["tracked_move"] = counts.get("tracked_move", 0) + moves
     instructions = "".join(
         str(node.text or "") for node in body.iter(_W + "instrText")
     ).upper()

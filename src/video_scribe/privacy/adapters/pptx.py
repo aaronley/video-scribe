@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -25,8 +26,23 @@ from video_scribe.schemas.privacy import MarkCategory, ReasonCode
 __all__ = ["inspect_pptx"]
 
 _P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _DETECTOR_ID = "privacy.documents.pptx"
 _TITLE_PLACEHOLDERS = frozenset({"TITLE", "CENTER_TITLE"})
+_SENSITIVE_TEXT_RE = re.compile(
+    r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|\b(?:confidential|internal only|do not distribute|trade secret)\b)",
+    re.IGNORECASE,
+)
+
+
+def _layout_has_sensitive_text(data: bytes) -> bool:
+    root = parse_hardened_xml(data, label="slide layout XML")
+    for node in root.iter(_A + "t"):
+        if node.text and _SENSITIVE_TEXT_RE.search(node.text):
+            return True
+    return False
 
 
 def _count_properties(data: bytes) -> int:
@@ -56,6 +72,7 @@ def _inspect_archive(context: InspectionContext, path: Path, names: list[str]) -
         ("pptx_notes_slides", ("ppt/notesslides/",)),
         ("pptx_comments", ("ppt/comments/", "ppt/commentauthors.xml")),
         ("pptx_embeddings", ("ppt/embeddings/",)),
+        ("pptx_charts", ("ppt/charts/",)),
         ("pptx_activex", ("ppt/activex/",)),
         ("pptx_tags", ("ppt/tags/",)),
         ("pptx_media", ("ppt/media/",)),
@@ -100,8 +117,29 @@ def _inspect_archive(context: InspectionContext, path: Path, names: list[str]) -
                 context.metadata_summary["pptx_external_relationship_count"] = str(
                     external_rels
                 )
+            layout_hits = 0
+            for name in archive.namelist():
+                lowered_name = name.casefold()
+                if not lowered_name.endswith(".xml"):
+                    continue
+                if not (
+                    lowered_name.startswith("ppt/slidemasters/")
+                    or lowered_name.startswith("ppt/slidelayouts/")
+                ):
+                    continue
+                if _layout_has_sensitive_text(archive.read(name)):
+                    layout_hits += 1
+            if layout_hits:
+                context.add_finding(
+                    MarkCategory.HIDDEN_CONTENT,
+                    detector_id=_DETECTOR_ID,
+                    hidden_type="pptx_layout_sensitive_text",
+                )
+                context.metadata_summary["pptx_layout_sensitive_count"] = str(
+                    layout_hits
+                )
     except (KeyError, OSError, zipfile.BadZipFile, PrivacyError):
-        pass
+        return True
     if protected:
         context.add_finding(
             MarkCategory.PROTECTED,

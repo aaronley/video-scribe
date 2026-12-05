@@ -14,8 +14,10 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 from collections.abc import Iterable, Sequence
+from pathlib import Path
 from typing import Any, Protocol
 
+from video_scribe.privacy.detectors.asr_local import LocalAsrResult
 from video_scribe.privacy.models import SubtitleSanitizationResult
 from video_scribe.privacy.policy import PrivacyPolicyEngine
 from video_scribe.privacy.semantic_engines import (
@@ -24,6 +26,7 @@ from video_scribe.privacy.semantic_engines import (
 )
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
+    DetectionEvidence,
     MarkCategory,
     PrivacyDecision,
     PrivacyFinding,
@@ -31,6 +34,7 @@ from video_scribe.schemas.privacy import (
     RequestPurpose,
     SourceClassification,
     SourceRef,
+    SupportStatus,
 )
 
 AUDIO_REDACTION_LABEL = "[REDACTED_AUDIO_ENTITY]"
@@ -170,8 +174,19 @@ def sanitize_subtitle_cues(
         )
 
     detector = CompositeSemanticDetector()
+    semantic = getattr(privacy_config, "semantic", None)
+    checks = getattr(privacy_config, "checks", None)
+    multilingual = bool(getattr(checks, "multilingual_semantic", True))
+    languages = (
+        tuple(getattr(semantic, "enabled_languages", ()) or ()) if multilingual else ()
+    )
+    raw_conf = getattr(semantic, "min_confidence_for_auto_redact", 0.75)
     context = SemanticDetectionContext(
-        semantic_policy=getattr(privacy_config, "semantic", None)
+        semantic_policy=semantic,
+        dictionary=None,
+        enabled_languages=languages,
+        multilingual_enabled=multilingual,
+        min_confidence_for_auto_redact=float(0.75 if raw_conf is None else raw_conf),
     )
 
     per_cue_findings: list[list[PrivacyFinding]] = []
@@ -247,6 +262,96 @@ def sanitize_subtitle_cues(
     )
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class LocalAudioSanitizationResult:
+    """Sanitization outcome plus the provenance evidence of the local ASR pass."""
+
+    result: SubtitleSanitizationResult
+    evidence: tuple[DetectionEvidence, ...] = ()
+    support_status: SupportStatus = SupportStatus.UNAVAILABLE
+
+
+class _LocalAsrBackendLike(Protocol):
+    def transcribe_offline(
+        self,
+        audio_path: Path | str,
+        *,
+        job_id: str,
+        source_id: str,
+        policy_fingerprint: str = ...,
+        language: str | None = None,
+        beam_size: int = 5,
+    ) -> LocalAsrResult: ...
+
+
+def transcribe_and_sanitize_audio_local(
+    audio_path: Path | str,
+    *,
+    backend: _LocalAsrBackendLike,
+    privacy_config: Any,
+    job_id: str,
+    source_id: str,
+    source_classification: SourceClassification,
+    authorization: AuthorizationRecord | None = None,
+    pseudonymizer: _PseudonymizerLike | None = None,
+    language: str | None = None,
+) -> LocalAudioSanitizationResult:
+    """Run offline ASR and sanitize its cues; fail closed if ASR is unavailable.
+
+    Raw audio is never uploaded and no remote fallback exists.  When the local
+    backend is unavailable the transcript is empty and the decision is
+    ``BLOCK`` unless the policy explicitly allows raw audio upload (in which
+    case the document is still confined to ``LOCAL_ONLY``).
+    """
+
+    engine = PrivacyPolicyEngine(
+        privacy_config if _looks_like_privacy_config(privacy_config) else None
+    )
+    asr_result = backend.transcribe_offline(
+        audio_path,
+        job_id=job_id,
+        source_id=source_id,
+        policy_fingerprint=engine.policy_fingerprint,
+        language=language,
+    )
+
+    if asr_result.support_status != SupportStatus.SUPPORTED:
+        allow_raw_upload = bool(
+            getattr(privacy_config, "allow_raw_audio_upload", False)
+        )
+        decision = (
+            PrivacyDecision.LOCAL_ONLY
+            if allow_raw_upload
+            else PrivacyDecision.BLOCK
+        )
+        return LocalAudioSanitizationResult(
+            result=SubtitleSanitizationResult(
+                decision=decision,
+                reason_codes=(ReasonCode.DETECTOR_UNAVAILABLE,),
+                cues=(),
+                findings=asr_result.findings,
+                redacted_count=0,
+            ),
+            evidence=asr_result.evidence,
+            support_status=asr_result.support_status,
+        )
+
+    sanitized = sanitize_subtitle_cues(
+        asr_result.cues,
+        privacy_config=privacy_config,
+        job_id=job_id,
+        source_id=source_id,
+        source_classification=source_classification,
+        authorization=authorization,
+        pseudonymizer=pseudonymizer,
+    )
+    return LocalAudioSanitizationResult(
+        result=sanitized,
+        evidence=asr_result.evidence,
+        support_status=asr_result.support_status,
+    )
+
+
 def _cue_start_ms(cue: Any) -> int | None:
     start = getattr(cue, "start_sec", None)
     if start is None and isinstance(cue, dict):
@@ -263,4 +368,9 @@ def _looks_like_privacy_config(value: Any) -> bool:
     return value is not None and hasattr(value, "approved_destinations")
 
 
-__all__ = ["AUDIO_REDACTION_LABEL", "sanitize_subtitle_cues"]
+__all__ = [
+    "AUDIO_REDACTION_LABEL",
+    "LocalAudioSanitizationResult",
+    "sanitize_subtitle_cues",
+    "transcribe_and_sanitize_audio_local",
+]

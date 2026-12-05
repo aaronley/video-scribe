@@ -18,6 +18,7 @@ from typing import Any
 from lxml import etree
 
 from video_scribe.cancellation import CancelToken
+from video_scribe.privacy._shared import is_link_or_reparse
 from video_scribe.privacy.models import (
     DocumentAdapterResult,
     PolicyEvaluatorProtocol,
@@ -144,8 +145,8 @@ def validate_document_path(path: Path) -> Path:
     candidate = Path(path)
     if str(candidate.drive).startswith("\\\\"):
         _raise_unsupported("UNC document paths are not permitted")
-    if candidate.is_symlink():
-        _raise_unsupported("symlink document paths are not permitted")
+    if is_link_or_reparse(candidate):
+        _raise_unsupported("symlink or reparse-point document paths are not permitted")
     try:
         resolved = candidate.resolve(strict=False)
     except OSError as exc:
