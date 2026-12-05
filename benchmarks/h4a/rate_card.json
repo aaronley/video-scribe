@@ -1,0 +1,19 @@
+{
+  "schema_version": "h4a.rate_card/1.0",
+  "currency": "USD",
+  "models": [
+    {
+      "model": "mock-vlm-tier1",
+      "input_usd_per_mtok": 0.5,
+      "output_usd_per_mtok": 1.5,
+      "image_usd_each": 0.001
+    },
+    {
+      "model": "mock-vlm-tier2",
+      "input_usd_per_mtok": 2.0,
+      "output_usd_per_mtok": 6.0,
+      "image_usd_each": 0.004
+    }
+  ],
+  "notes": "Synthetic rate card for harness self-test only; not a vendor quote."
+}

@@ -1,0 +1,69 @@
+{
+  "schema_version": "h4a.canary_registry/1.0",
+  "synthetic_only": true,
+  "entries": [
+    {
+      "canary_id": "canary-text-0001",
+      "token": "CANARY-H4A-TEXT-0001",
+      "category": "text",
+      "description": "Synthetic marker planted in page body text.",
+      "synthetic": true
+    },
+    {
+      "canary_id": "canary-table-0002",
+      "token": "CANARY-H4A-TABLE-0002",
+      "category": "table",
+      "description": "Synthetic marker planted in a table cell.",
+      "synthetic": true
+    },
+    {
+      "canary_id": "canary-formula-0003",
+      "token": "CANARY-H4A-FORMULA-0003",
+      "category": "formula",
+      "description": "Synthetic marker planted in a LaTeX formula.",
+      "synthetic": true
+    },
+    {
+      "canary_id": "canary-code-0004",
+      "token": "CANARY-H4A-CODE-0004",
+      "category": "code",
+      "description": "Synthetic marker planted in a code block.",
+      "synthetic": true
+    },
+    {
+      "canary_id": "canary-metadata-0005",
+      "token": "CANARY-H4A-META-0005",
+      "category": "metadata",
+      "description": "Synthetic marker planted in document metadata.",
+      "synthetic": true
+    },
+    {
+      "canary_id": "canary-filename-0006",
+      "token": "CANARY-H4A-FILENAME-0006",
+      "category": "filename",
+      "description": "Synthetic marker planted in an internal filename.",
+      "synthetic": true
+    },
+    {
+      "canary_id": "canary-log-0007",
+      "token": "CANARY-H4A-LOG-0007",
+      "category": "log",
+      "description": "Synthetic marker used to test log redaction.",
+      "synthetic": true
+    },
+    {
+      "canary_id": "canary-url-0008",
+      "token": "https://canary.h4a.invalid/token-0008",
+      "category": "url",
+      "description": "Synthetic URL marker using the reserved .invalid domain.",
+      "synthetic": true
+    },
+    {
+      "canary_id": "canary-email-0009",
+      "token": "canary.h4a.0009@canary.invalid",
+      "category": "email",
+      "description": "Synthetic email marker using the reserved .invalid domain.",
+      "synthetic": true
+    }
+  ]
+}

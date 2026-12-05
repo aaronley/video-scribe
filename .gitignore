@@ -36,3 +36,8 @@ runs/
 Thumbs.db
 .vscode/
 .idea/
+
+# H4-A private / sealed benchmark data
+benchmarks/h4a/local/
+benchmarks/h4a/holdout/
+benchmarks/h4a/gold/

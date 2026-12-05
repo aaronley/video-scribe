@@ -1,0 +1,37 @@
+{
+  "schema_version": "h4a.manifest/1.0",
+  "dataset_id": "h4a-holdout-eval-v1",
+  "frozen_at": "2026-12-04T00:00:00Z",
+  "frozen_by": "h4a-template",
+  "spec_version": "1.1",
+  "splits": {
+    "dev_synth": {
+      "groups": 10,
+      "units": 10,
+      "storage": "repo"
+    },
+    "tuning_local": {
+      "groups": 59,
+      "units": 412,
+      "storage": "local_gitignored"
+    },
+    "holdout_eval": {
+      "groups": 120,
+      "units": 1320,
+      "storage": "sealed"
+    }
+  },
+  "environment": {
+    "os": "windows",
+    "python": "3.12",
+    "ffmpeg": "not-required-synthetic",
+    "hardware_profile": "synthetic-ci",
+    "model_inventory": [
+      "synthetic-detector-v1"
+    ]
+  },
+  "canary_registry_sha256": "23c47a9d28222025234d74e73774a3a76e891c1b0e71ab6b69cba80dce6ce084",
+  "rate_card_sha256": "47031853a6cc6b5641ff495d0179490af6c6a08c8a0373964dea78955a10e6be",
+  "items": [],
+  "checksums_sha256": {}
+}

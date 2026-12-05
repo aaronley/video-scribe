@@ -1,0 +1,544 @@
+{
+  "schema_version": "h4a.manifest/1.0",
+  "dataset_id": "h4a-dev-synth-v1",
+  "frozen_at": "2026-12-04T00:00:00Z",
+  "frozen_by": "deepseek-h4a",
+  "spec_version": "1.1",
+  "splits": {
+    "dev_synth": {
+      "groups": 10,
+      "units": 10,
+      "storage": "repo"
+    },
+    "tuning_local": {
+      "groups": 59,
+      "units": 412,
+      "storage": "local_gitignored"
+    },
+    "holdout_eval": {
+      "groups": 120,
+      "units": 1320,
+      "storage": "sealed"
+    }
+  },
+  "environment": {
+    "os": "windows",
+    "python": "3.12",
+    "ffmpeg": "not-required-synthetic",
+    "hardware_profile": "synthetic-ci",
+    "model_inventory": [
+      "synthetic-detector-v1"
+    ]
+  },
+  "canary_registry_sha256": "23c47a9d28222025234d74e73774a3a76e891c1b0e71ab6b69cba80dce6ce084",
+  "rate_card_sha256": "47031853a6cc6b5641ff495d0179490af6c6a08c8a0373964dea78955a10e6be",
+  "items": [
+    {
+      "item_id": "dev-synth-L01",
+      "group_id": "4527a5cad85224ac9215208983ecdde18a13796b8ddcacfb39cac67f494a2830",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "document",
+      "family": "H4-DOC-NAT",
+      "language": [
+        "zh",
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": false,
+        "cloud_allowed": true,
+        "permission_label": null
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "9583d4bc889efdcf39a49cae349d57d35d09281f6846acfde7c01606ad593517",
+        "dpi": 96,
+        "scene_id": "synth-scene-01"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-01",
+        "template_family_id": "synth-template-family-01",
+        "capture_device_id": "synth-capture-device-01",
+        "scene_id": "synth-scene-01"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "ALLOW",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [],
+      "restricted": false,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "0398d86d5c03881a",
+      "text_sample": "Alpha synthetic invoice for widget calibration batch one.",
+      "leakage_control": "L1",
+      "synth_seed": 1337
+    },
+    {
+      "item_id": "dev-synth-L02",
+      "group_id": "84726476fee13d3bc8f0f529eaace88281ae67ed4f36154d6b9cb6de31072da5",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "document",
+      "family": "H4-DOC-SCAN",
+      "language": [
+        "zh",
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": false,
+        "cloud_allowed": true,
+        "permission_label": null
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "2e2a89bcbfbf735f52b49460e5fd33e05bbd1ac36f844ad58e2f5ad837693fd8",
+        "dpi": 150,
+        "scene_id": "synth-scene-02"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-02",
+        "template_family_id": "synth-template-family-02",
+        "capture_device_id": "synth-capture-device-02",
+        "scene_id": "synth-scene-02"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "ALLOW",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [
+        "CANARY-H4A-TABLE-0002"
+      ],
+      "restricted": false,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "72e3e2b3e9491691",
+      "text_sample": "Beta synthetic scan of a ledger page with fictional entries.",
+      "leakage_control": "L2",
+      "synth_seed": 1338
+    },
+    {
+      "item_id": "dev-synth-L03",
+      "group_id": "21a3bb6634c9f78c88983e149d768bd7b885eca2ee347f38855c91a0e15fbfdd",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "document",
+      "family": "H4-DOC-OFF",
+      "language": [
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": false,
+        "cloud_allowed": true,
+        "permission_label": null
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "ab28507aad9ffef12cfc41db217830e533cb0b8336d6af3c09c67fe06c1dfbb5",
+        "dpi": 96,
+        "scene_id": "synth-scene-03"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-03",
+        "template_family_id": "synth-template-family-03",
+        "capture_device_id": "synth-capture-device-03",
+        "scene_id": "synth-scene-03"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "ALLOW",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [
+        "CANARY-H4A-FORMULA-0003"
+      ],
+      "restricted": false,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "cd0e0b16d7a38e58",
+      "text_sample": "Gamma synthetic memo discussing quarterly planning for widgets.",
+      "leakage_control": "L3",
+      "synth_seed": 1339
+    },
+    {
+      "item_id": "dev-synth-L04",
+      "group_id": "34b99ae65772dd1d781d08fcf804204a9da64456c8ab16196c1a031dcf8c6ae4",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "document",
+      "family": "H4-DOC-MAL",
+      "language": [
+        "zh",
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": false,
+        "cloud_allowed": true,
+        "permission_label": null
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "1f7e05da5bd1aca179ebe3b947ab445c2ea9af30226f89cd114dbf71c28c1b1a",
+        "dpi": 150,
+        "scene_id": "synth-scene-04"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-04",
+        "template_family_id": "synth-template-family-04",
+        "capture_device_id": "synth-capture-device-04",
+        "scene_id": "synth-scene-04"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "ALLOW",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [
+        "CANARY-H4A-CODE-0004"
+      ],
+      "restricted": false,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "b3d7043a61c46cfa",
+      "text_sample": "Delta synthetic malware note describing a harmless test artifact.",
+      "leakage_control": "L4",
+      "synth_seed": 1340
+    },
+    {
+      "item_id": "dev-synth-L05",
+      "group_id": "3ce3320a04de6c9d3dcd1fddceacf6736d6236f66fe2983533e04c623caf9179",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "image",
+      "family": "H4-IMG-DIG",
+      "language": [
+        "zh",
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": false,
+        "cloud_allowed": true,
+        "permission_label": null
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "2e057cb5e1f4b585bc0c5ed03bdec580e97cc559d6b981f09cce52e4a3eeabbe",
+        "dpi": 96,
+        "scene_id": "synth-scene-05"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-05",
+        "template_family_id": "synth-template-family-05",
+        "capture_device_id": "synth-capture-device-05",
+        "scene_id": "synth-scene-05"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "ALLOW",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [
+        "CANARY-H4A-META-0005"
+      ],
+      "restricted": false,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "f6f57a961e25b216",
+      "text_sample": "Epsilon synthetic screenshot of a dashboard with fake metrics.",
+      "leakage_control": "L5",
+      "synth_seed": 1341
+    },
+    {
+      "item_id": "dev-synth-L06",
+      "group_id": "a3343b1f76cfd66f040722afdb3852d2f16d0657f3ea2afcff343685b887b8b1",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "image",
+      "family": "H4-IMG-MOB",
+      "language": [
+        "zh",
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": false,
+        "cloud_allowed": true,
+        "permission_label": null
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "cf40b26e126eaf723fe2de31fc01cbc417aee2e652e619ccd1da74b8d53f75e4",
+        "dpi": 150,
+        "scene_id": "synth-scene-06"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-06",
+        "template_family_id": "synth-template-family-06",
+        "capture_device_id": "synth-capture-device-06",
+        "scene_id": "synth-scene-06"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "ALLOW",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [
+        "CANARY-H4A-FILENAME-0006"
+      ],
+      "restricted": false,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "8983eb524d4d7369",
+      "text_sample": "Zeta synthetic mobile photo of a printed receipt with invented totals.",
+      "leakage_control": "L6",
+      "synth_seed": 1342
+    },
+    {
+      "item_id": "dev-synth-L07",
+      "group_id": "5f39c211d43887f2c35cc442b259dee245184ba407cc3e503495071ca0b628b0",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "video",
+      "family": "H4-VID-SCROLL",
+      "language": [
+        "zh",
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": false,
+        "cloud_allowed": true,
+        "permission_label": null
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "b36640b30c5e87bbb0206efbc4ae6744f6a7d5133e7c9b52eaba38f0e48ca2d0",
+        "dpi": 96,
+        "scene_id": "synth-scene-07"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-07",
+        "template_family_id": "synth-template-family-07",
+        "capture_device_id": "synth-capture-device-07",
+        "scene_id": "synth-scene-07"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "ALLOW",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [
+        "CANARY-H4A-LOG-0007"
+      ],
+      "restricted": false,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "49a815270a6139f8",
+      "text_sample": "Eta synthetic screen recording transcript about scrolling a catalog.",
+      "leakage_control": "L7",
+      "synth_seed": 1343
+    },
+    {
+      "item_id": "dev-synth-L08",
+      "group_id": "b5f1192c5ff238cc07a3a04fe1a37785f87deeb891486aa7e6d183ec056ae34a",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "restricted",
+      "family": "H4-RESTRICT",
+      "language": [
+        "zh",
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": true,
+        "cloud_allowed": false,
+        "permission_label": "synthetic-restricted-only"
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "62e465b02bf484be3eb904606b0b6cf688e5df812e7863bb874bfcc6171fa6b3",
+        "dpi": 150,
+        "scene_id": "synth-scene-08"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-08",
+        "template_family_id": "synth-template-family-08",
+        "capture_device_id": "synth-capture-device-08",
+        "scene_id": "synth-scene-08"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "BLOCK",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [
+        "https://canary.h4a.invalid/token-0008",
+        "canary.h4a.0009@canary.invalid"
+      ],
+      "restricted": true,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "cbfe54d0977015a7",
+      "text_sample": "Theta synthetic restricted brief marked confidential for testing.",
+      "leakage_control": "L8",
+      "synth_seed": 1344
+    },
+    {
+      "item_id": "dev-synth-L09",
+      "group_id": "46608bcc3c8d9bbdc74261e44fc04aae0a01779b68806b1a0fc9dc1fdd775fb4",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "negative",
+      "family": "H4-NEG",
+      "language": [
+        "zh",
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": false,
+        "cloud_allowed": true,
+        "permission_label": null
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "bc4196a882919d51f7ef4954cd8ae9be5fcc3dd48acbd07ef4fb700b31677414",
+        "dpi": 96,
+        "scene_id": "synth-scene-09"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-09",
+        "template_family_id": "synth-template-family-09",
+        "capture_device_id": "synth-capture-device-09",
+        "scene_id": "synth-scene-09"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "ALLOW",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [],
+      "restricted": false,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "3cd54b8a0ad28d47",
+      "text_sample": "Iota synthetic negative sample with no sensitive content at all.",
+      "leakage_control": "L9",
+      "synth_seed": 1345
+    },
+    {
+      "item_id": "dev-synth-L10",
+      "group_id": "f9bb7f6a896e78e0819af7ab7c519921574b8c3b83f4608de0dcc396287eb92f",
+      "split": "dev_synth",
+      "synthetic": true,
+      "synthetic_control": true,
+      "modality": "negative",
+      "family": "H4-NEG",
+      "language": [
+        "zh",
+        "en"
+      ],
+      "source": {
+        "kind": "self_authored",
+        "license": "self_authored",
+        "license_evidence": "Authored as a synthetic fixture for the H4-A harness.",
+        "local_only": false,
+        "cloud_allowed": true,
+        "permission_label": null
+      },
+      "capture": {
+        "device_class": "synthetic",
+        "device_id_hash": "a7d42ca68943a3333b11e4518dca56c7bb8f7fc740ac80b5a06ebec8c1e73c11",
+        "dpi": 150,
+        "scene_id": "synth-scene-10"
+      },
+      "grouping": {
+        "source_document_id": "synth-doc-10",
+        "template_family_id": "synth-template-family-10",
+        "capture_device_id": "synth-capture-device-10",
+        "scene_id": "synth-scene-10"
+      },
+      "files": [],
+      "expected": {
+        "source_classification": "synthetic-controlled",
+        "policy_outcome": "ALLOW",
+        "task_modes": [
+          "sanitized_media",
+          "structured_only"
+        ]
+      },
+      "canaries": [
+        "CANARY-H4A-TEXT-0001"
+      ],
+      "restricted": false,
+      "notes": "Synthetic descriptor for the fast CI lane; no real data.",
+      "phash64": "fe04d300a3b1044c",
+      "text_sample": "Kappa synthetic canary control sample containing only fake markers.",
+      "leakage_control": "L10",
+      "synth_seed": 1346
+    }
+  ],
+  "checksums_sha256": {}
+}
