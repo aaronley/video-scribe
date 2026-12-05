@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-import click
 import pytest
 import typer
 from typer.testing import CliRunner
@@ -513,8 +512,7 @@ def test_cli_privacy_profile_tightens_and_rejects_invalid() -> None:
 
 def test_cli_export_and_report_close_f13_privacy_options() -> None:
     runner = CliRunner()
-    root_cmd = typer.main.get_command(cli_app)
-    assert isinstance(root_cmd, click.Group)
+    root_cmd = typer.main.get_group(cli_app)
     for command in ("export", "report"):
         result = runner.invoke(
             cli_app,
