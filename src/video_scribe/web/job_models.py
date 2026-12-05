@@ -439,7 +439,7 @@ def parse_common_job_options(
     watermark = str(payload.get("watermark_attenuation") or "").strip().lower() or None
     if watermark is not None and watermark not in {"off", "auto", "on"}:
         raise ValueError(f"Invalid watermark attenuation {watermark!r}")
-    options = {
+    return {
         "formats": parsed_formats,
         "lang": lang_raw,
         "enhance": enhance,
@@ -448,10 +448,8 @@ def parse_common_job_options(
         "model": model,
         "api_key": api_key,
         "watermark_attenuation": watermark,
+        **{k: payload.get(k) for k in ("privacy_mode", "privacy_policy", "processing_profile")},
     }
-    for _key in ("privacy_mode", "privacy_policy", "processing_profile"):
-        options[_key] = payload.get(_key)
-    return options
 
 
 def _resolve_batch_collection_source(
@@ -471,12 +469,8 @@ def _resolve_batch_collection_source(
     subtitles_mode = str(merged_payload.get("subtitles") or "off").strip().lower()
     if subtitles_mode not in _SUPPORTED_SUBTITLE_MODES:
         raise ValueError(f"Invalid subtitles mode {subtitles_mode!r}; use off or auto")
-    asr_model = (
-        merged_payload["asr_model"].strip()
-        if isinstance(merged_payload.get("asr_model"), str)
-        and merged_payload["asr_model"].strip()
-        else None
-    )
+    raw_asr = merged_payload.get("asr_model")
+    asr_model = raw_asr.strip() if isinstance(raw_asr, str) and raw_asr.strip() else None
     extra = {
         "title": batch_title,
         "subtitles": subtitles_mode,

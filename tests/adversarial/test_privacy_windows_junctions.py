@@ -220,7 +220,7 @@ def test_keystore_rejects_key_whose_junction_resolves_inside_work_dir(
     work_dir.mkdir(parents=True)
     link = make_junction(tmp_path / "link", work_dir)  # type: ignore[operator]
 
-    with pytest.raises(PrivacyKeystoreError, match="must not be inside"):
+    with pytest.raises(PrivacyKeystoreError, match="symlink or reparse point"):
         LocalKeyProvider(
             key_file_path=link / "master.key",
             work_dir=work_dir,
@@ -229,7 +229,7 @@ def test_keystore_rejects_key_whose_junction_resolves_inside_work_dir(
         )
 
 
-def test_keystore_resolves_junction_parent_outside_work_dir(
+def test_keystore_rejects_junction_parent_outside_work_dir(
     tmp_path: Path, make_junction: object
 ) -> None:
     work_dir = tmp_path / "work" / "job1"
@@ -238,18 +238,14 @@ def test_keystore_resolves_junction_parent_outside_work_dir(
     external.mkdir()
     link = make_junction(work_dir / "keys", external)  # type: ignore[operator]
 
-    provider = LocalKeyProvider(
-        key_file_path=link / "master.key",
-        work_dir=work_dir,
-        prefer_keyring=False,
-        allow_memory_fallback=False,
-    )
-
-    assert provider.source == "file"
-    assert provider.is_persistent is True
-    assert len(provider.key_bytes) == 32
-    assert provider.key_file_path == (external / "master.key").resolve()
-    assert (external / "master.key").is_file()
+    with pytest.raises(PrivacyKeystoreError, match="symlink or reparse point"):
+        LocalKeyProvider(
+            key_file_path=link / "master.key",
+            work_dir=work_dir,
+            prefer_keyring=False,
+            allow_memory_fallback=False,
+        )
+    assert not (external / "master.key").exists()
 
 
 # ---------------------------------------------------------------------------

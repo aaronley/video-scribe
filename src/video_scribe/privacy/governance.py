@@ -38,18 +38,38 @@ from video_scribe.config import (
     PrivacyConfig,
     tighten_with_org_policy,
 )
+from video_scribe.schemas.privacy import IdentityTrustTier
 
 __all__ = [
+    "IDENTITY_TRUST_NOTE",
     "MAX_ORG_POLICY_BYTES",
     "OrgPolicySource",
     "OrgPolicyStatus",
     "load_active_org_policy_with_status",
+    "resolve_identity_trust_tier",
     "verify_runtime_org_policy",
 ]
 
 MAX_ORG_POLICY_BYTES = 1024 * 1024
 ORG_POLICY_SHA256_ENV_VAR = "VIDEO_SCRIBE_ORG_POLICY_SHA256"
+IDENTITY_TRUST_NOTE = (
+    "Local self-attested roles (owner/user_confirmed) are workflow confirmations only "
+    "and do not constitute enterprise IdP authentication unless backed by a read-only, "
+    "SHA-256-pinned organization policy."
+)
 _REPARSE_POINT_ATTRIBUTE = 0x0400
+_SYSTEM_MOUNT_ALLOWLIST = frozenset(
+    {
+        "/",
+        "/var",
+        "/tmp",
+        "/etc",
+        "/private",
+        "/private/var",
+        "/private/tmp",
+        "/private/etc",
+    }
+)
 
 
 class OrgPolicySource(StrEnum):
@@ -71,6 +91,26 @@ class OrgPolicyStatus(BaseModel):
     policy_fingerprint: str | None = None
     integrity_pinned: bool = False
     error_code: str | None = None
+
+
+def resolve_identity_trust_tier(
+    status: OrgPolicyStatus | None = None,
+) -> IdentityTrustTier:
+    """Derive whether identity claims are org-locked or merely self-attested."""
+    if (
+        status is not None
+        and status.locked
+        and not status.locked_failure
+        and not status.error_code
+        and status.source
+        in (
+            OrgPolicySource.SYSTEM_READONLY,
+            OrgPolicySource.ENV,
+            OrgPolicySource.EXPLICIT,
+        )
+    ):
+        return IdentityTrustTier.ORG_POLICY_LOCKED
+    return IdentityTrustTier.LOCAL_SELF_ATTESTED
 
 
 def _policy_fingerprint(policy: PrivacyConfig) -> str:
@@ -102,7 +142,17 @@ def _has_reparse_point(st: os.stat_result) -> bool:
 
 
 def _reject_unsafe_path(path: Path, source: OrgPolicySource) -> str | None:
-    """Return an error code when *path* (or its direct parent) is unsafe."""
+    """Return an error code when *path*, its parent, or an ancestor is unsafe.
+
+    Direct target and parent hazards are always fatal (``symlink_rejected`` /
+    ``parent_dir_unsafe``). Higher ancestors are reported as
+    ``ancestor_dir_unsafe`` so a SHA-256 pin can still authenticate the exact
+    bytes when an otherwise unsafe ancestor is present outside the operator's
+    control (F-11).
+    """
+    # Anchor relative candidates against the real CWD so ancestor traversal does
+    # not stop early at ``Path('.')``.
+    path = Path(os.path.abspath(str(path)))
     try:
         parent = os.lstat(path.parent)
     except OSError:
@@ -118,6 +168,21 @@ def _reject_unsafe_path(path: Path, source: OrgPolicySource) -> str | None:
         return "symlink_rejected"
     if stat.S_ISLNK(target.st_mode) or _has_reparse_point(target):
         return "symlink_rejected"
+
+    ancestor = path.parent.parent
+    while ancestor != ancestor.parent:
+        if os.name == "posix" and str(ancestor) in _SYSTEM_MOUNT_ALLOWLIST:
+            break
+        try:
+            st = os.lstat(ancestor)
+        except OSError:
+            return "ancestor_dir_unsafe"
+        if stat.S_ISLNK(st.st_mode) or _has_reparse_point(st):
+            return "ancestor_dir_unsafe"
+        if source is OrgPolicySource.SYSTEM_READONLY and os.name != "nt":
+            if st.st_mode & 0o002:
+                return "ancestor_dir_unsafe"
+        ancestor = ancestor.parent
     return None
 
 
@@ -205,8 +270,12 @@ def load_active_org_policy_with_status(
         return None, OrgPolicyStatus()
 
     unsafe = _reject_unsafe_path(path, source)
-    if unsafe is not None:
+    if unsafe == "ancestor_dir_unsafe" and pin is None:
         return None, _failure(source, unsafe)
+    if unsafe is not None and unsafe != "ancestor_dir_unsafe":
+        return None, _failure(source, unsafe)
+    # An ancestor hazard combined with an explicit pin falls through: the pin
+    # authenticates the exact bytes, so a mismatch below becomes sha256_mismatch.
     try:
         raw, _st = _load_policy_bytes(path, source)
     except _OrgPolicyError as exc:

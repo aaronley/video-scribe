@@ -22,7 +22,7 @@
 - **O(1) Streaming, Cross-Page Healing & Photo Ingest** — FFmpeg streaming scan with automatic page-flip / scroll detection, sticky-bar & cursor denoising, cross-page split-block & long-table healing, plus photo natural/EXIF ordering, burst de-duplication, guarded perspective dewarp, and screen-photo enhancement.
 - **Offline Inspection & Targeted Revision** — zero-VLM bilingual `inspection_report.html` with provenance film strip, seam/risk filters, offline Mermaid comparison, live loopback review sync, and one-click per-block `revise` cascade rebuild.
 - **Built-In MCP Server & One-Click Client Installer** — `video-scribe mcp install` safely configures **Claude Desktop, Cursor, Windsurf, and OpenCode** (atomic backup, custom non-C: `--data-root`, **zero embedded API keys**), exposing 8 tools, MCP Resources, and live progress notifications.
-- **Privacy Shield (Local-First Sanitization, Governance & Offline Hardening)** — unified fail-closed egress gateway (`--privacy-mode standard|strict|offline`), 7-language PII/credential/metadata/visual redaction, optional pure-local faint diagonal watermark attenuation (`--watermark-attenuation off|auto|on`), AES-256-GCM reversible local pseudonymization, MIT/BSD native PDF/DOCX/PPTX adapters (zero AGPL), system read-only organization policy locks (`org_policy.yaml` + optional SHA-256 pinning), explicit corporate proxy trust boundaries, Z0/Z1 retention cleanup, secret-free audit export, and full bilingual Web Studio Privacy Center.
+- **Privacy Shield (Local-First Sanitization, Governance & Offline Hardening)** — unified fail-closed egress gateway (`--privacy-mode standard|strict|offline`), four egress processing profiles (`sanitized_media` / `structured_only` / `task_minimal` / `local_only`), 7-language PII/credential/metadata/visual redaction, optional pure-local faint diagonal watermark attenuation (`--watermark-attenuation off|auto|on`), AES-256-GCM reversible local pseudonymization with key lifecycle rotation and honest key-security inspection, MIT/BSD native PDF/DOCX/PPTX adapters (zero AGPL), system read-only organization policy locks (`org_policy.yaml` + optional SHA-256 pinning), explicit vendor-governance metadata, corporate proxy trust boundaries, Z0/Z1 retention cleanup, secret-free audit export, and full bilingual Web Studio Privacy Center.
 
 ## Zero-Tutorial Web Studio v3
 
@@ -105,11 +105,15 @@ video-scribe revise --vlm -r work/<job_id>/review.json --work-dir work/<job_id>
 
 # 6. Privacy Shield: local sanitization + faint watermark attenuation + approval + gateway-enforced extraction
 video-scribe scan-images photos/ --job-id <job_id> --dedup-burst --dewarp auto
-video-scribe privacy prepare work/<job_id> --policy privacy_policy.yaml --watermark-attenuation on
+video-scribe privacy prepare work/<job_id> --policy privacy_policy.yaml --watermark-attenuation on --processing-profile structured_only
 video-scribe privacy approve --job-id <job_id> --role owner --classification internal_authorized --destination <dest_id> --purpose recognize_batch
-video-scribe resume <job_id> -c config/local_ollama.yaml --privacy-policy privacy_policy.yaml --watermark-attenuation on -o output/photos -f md,docx,pdf
+video-scribe resume <job_id> -c config/local_ollama.yaml --privacy-policy privacy_policy.yaml --watermark-attenuation on --processing-profile structured_only -o output/photos -f md,docx,pdf
 video-scribe privacy audit-export --job-id <job_id> --work-root work --format md --output audit_summary.md
 video-scribe privacy cleanup --work-root work --zone all --dry-run --json
+
+# 7. Privacy Shield key lifecycle: inspect permissions (secret-free) then rotate safely
+video-scribe privacy key-status --key-file E:\keys\video-scribe.key --json
+video-scribe privacy rotate-key --key-file E:\keys\video-scribe.key --work-dir work --job-id <job_id> --json
 ```
 
 > **Tip (Accuracy vs. Privacy)**: Local 8B VLMs (`-c config/local_ollama.yaml`) run 100% offline at zero API cost and include automatic JSON repair/retry hardening, while flagship cloud VLMs deliver higher 1:1 layout fidelity on dense tables and code. For sensitive screen photos, run local `privacy prepare --watermark-attenuation on` first to strip EXIF/GPS and faint tiled watermarks into clean Z1 images, review them locally, and approve only Z1 artifacts for an allowlisted endpoint.
@@ -125,6 +129,34 @@ Video-Scribe ships with **Privacy Shield** (off by default in `config/default.ya
   - **Implicit / Steganographic Watermarks**: `--watermark-attenuation` (`off|auto|on`) is a pure-local visual clarity enhancement for light diagonal tiled overlays and **does not claim to remove implicit watermarks, forensic/steganographic markers, screen-capture tracing patterns, or unknown visual signals**. Protected copyright/secret marks remain hard-blocked (`PROTECTED_MARK` → `BLOCK`).
   - **Best-Effort Secure Deletion**: User-space zero-overwriting during Z0/Z1 retention cleanup is best-effort and cannot guarantee physical erasure on wear-levelled SSDs, copy-on-write filesystems, OS snapshots, or external backups. Always review sanitized Z1 artifacts before sharing outside your machine.
 
+## Phase 15.5 Privacy Shield & Processing Profiles
+
+Phase 15.5 adds explicit **ProcessingProfile** contracts, identity-trust reporting, vendor-governance metadata, key lifecycle management, crash-residual cleanup, and local assurance summaries. These are additive: existing privacy behavior and strict defaults remain backward compatible.
+
+| Profile | CLI value | Egress payload | Typical use |
+| :--- | :--- | :--- | :--- |
+| **A — Sanitized media** | `sanitized_media` | Sanitized frames may egress after approval | Highest layout fidelity on approved endpoints |
+| **B — Structured only (recommended)** | `structured_only` | Zero media; structured text only | Default hardening for sensitive documents |
+| **C — Task minimal** | `task_minimal` | Zero media; minimum task text | Lowest-disclosure recognition tasks |
+| **D — Local only (offline)** | `local_only` | No external egress | Air-gapped / local VLM deployments |
+
+```bash
+# Choose a profile per run (forced to local_only whenever --privacy-mode offline)
+video-scribe extract demo.mp4 --processing-profile structured_only
+video-scribe privacy prepare work/<job_id> --processing-profile task_minimal
+
+# Secret-free key inspection and authenticated rotation (AES-256-GCM + HKDF-SHA256)
+video-scribe privacy key-status --key-file E:\keys\video-scribe.key --json
+video-scribe privacy rotate-key --key-file E:\keys\video-scribe.key --work-dir work --job-id <job_id> --json
+```
+
+- **Key lifecycle**: `key-status` reports source, persistence, truncated key ID, permission enforcement, and platform ACL notes without revealing key bytes. `rotate-key` fails closed for ephemeral memory keys, atomically replaces file/keyring material, and re-encrypts an existing `privacy/mappings.enc` under the new key with a monotonic version bump; a wrong prior key leaves the original mapping untouched.
+- **Governance & vendor metadata**: organization-policy-locked mode reports `identity_trust_tier=org_policy_locked`; otherwise roles are `local_self_attested` workflow confirmations, **not enterprise IdP authentication**. Approved destinations expose `vendor_governance` (`runtime_location`, retention, training opt-out, residency, contract review) with `is_verified=false` until every field is known; Studio and MCP surface an explicit UNKNOWN warning.
+- **Lifecycle assurance**: retention exports an honest `STORAGE_ERASURE_DISCLAIMER`, and `privacy cleanup` can remove only safe crash-leftover temp files (`. *.tmp`, `.studio_patch_*.json`, `.patch*.tmp`) without touching `state.db`, `mappings.enc`, keyframes, manifests, merged output, or Z0 originals. Audit export includes a path-free disclosure-budget summary and identity-trust tier.
+- **Optional extras (zero new mandatory dependencies)**: `pip install "video-scribe[privacy-qr]"` (QR detection, `zxing-cpp`), `pip install "video-scribe[privacy-provenance]"` (C2PA provenance, `c2pa-python`), `pip install "video-scribe[privacy-asr]"` (local ASR, `faster-whisper`). Core installs remain unaffected.
+- **High-security offline deployment**: run the container with `--network=none`, a non-root user, and a read-only root filesystem (plus a writable `--tmpfs` or mounted work directory), for example `docker run --rm --network=none --read-only --user 1000:1000 --tmpfs /tmp -v /data:/data video-scribe:offline`.
+- **Honest PR-020 boundaries**: no absolute anonymization guarantee; no universal removal of implicit, steganographic, or forensic watermarks; H7 clean-room reconstruction preserves source classification/provenance and never bypasses privacy gates; local self-attestation is not enterprise IdP; software deletion cannot guarantee physical erasure on SSDs, NVMe flash translation layers, CoW filesystems, snapshots, or backups.
+
 ## Requirements & Installation
 
 - **For Windows Portable ZIP**: Nothing to install — Python, FFmpeg, FFprobe, and Pandoc are bundled (Edge is built into Windows for PDF & Mermaid rendering).
@@ -136,6 +168,7 @@ Video-Scribe ships with **Privacy Shield** (off by default in `config/default.ya
     - Local Chromium / Edge / Chrome — renders offline high-fidelity PDF and Mermaid diagrams into `.docx`
     - `pip install "video-scribe[heic]"` — optional iPhone `.heic` / `.heif` photo support
     - `pip install "video-scribe[privacy]"` — optional AES-256-GCM reversible local pseudonymization (`cryptography`, Apache-2.0/BSD)
+    - `pip install "video-scribe[privacy-qr]"`, `pip install "video-scribe[privacy-provenance]"`, and `pip install "video-scribe[privacy-asr]"` — optional QR (`zxing-cpp`), C2PA provenance (`c2pa-python`), and local ASR (`faster-whisper`); never required by the core install
     - `pip install "video-scribe[docs]"` — optional MIT/BSD native PDF/DOCX/PPTX safe document adapters (`pypdf`, `pdfplumber`, `python-pptx`; zero AGPL)
     - `pip install "video-scribe[ocr]"` — optional pure-local lightweight OCR (`rapidocr-onnxruntime`)
 
@@ -165,7 +198,7 @@ Full flags: `video-scribe <command> --help`.
 | Diagram export | `--diagram-mode hybrid\|crop\|mermaid`, `--no-render-mermaid`, `--mermaid-svg` | Native Mermaid PNG in Word/PDF, sanitized SVG alongside Markdown |
 | Subtitle / ASR notes | `batch-extract --subtitles auto` / `--asr-model whisper-1` | Matches same-named subtitles or transcribes audio, cached and aligned by timestamp |
 | Synthetic benchmark | `uv run video-scribe benchmark --json` | 8 scenarios (page-flip, scrolling, moiré photo, complex table, plus `privacy_pii_video` & `privacy_protected_photo`) with zero API cost |
-| Privacy Shield & Governance | `video-scribe privacy {scan,prepare,status,approve,revoke,restore,cleanup,audit-export,policy}` | Fail-closed local sanitization, `--watermark-attenuation off\|auto\|on`, org-locked policy, Z0/Z1 retention cleanup, and secret-free audit export |
+| Privacy Shield & Governance | `video-scribe privacy {scan,prepare,status,approve,revoke,restore,key-status,rotate-key,cleanup,audit-export,policy}` | Fail-closed local sanitization, `--processing-profile sanitized_media\|structured_only\|task_minimal\|local_only`, `--watermark-attenuation off\|auto\|on`, org-locked policy, key rotation, Z0/Z1 retention cleanup, and secret-free audit export |
 
 ## Development & Testing
 

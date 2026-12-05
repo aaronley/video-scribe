@@ -366,6 +366,117 @@ class EncryptedMappingStore:
     def delete(self) -> None:
         self.path.unlink(missing_ok=True)
 
+    def reencrypt_mapping_store(
+        self,
+        *,
+        old_key_provider: LocalKeyProvider,
+        new_key_provider: LocalKeyProvider,
+    ) -> int:
+        """Re-encrypt the envelope from the old key to the new key atomically.
+
+        The existing file is only replaced after the old key authenticates the
+        envelope and the fresh ciphertext is fully written to a temporary file.
+        A missing or wrong old key therefore leaves the original envelope intact.
+        """
+        if not self.allow_persistent:
+            raise PrivacyKeystoreError("persistent mapping storage is not allowed")
+        if not self.encrypt_at_rest:
+            raise PrivacyKeystoreError(
+                "refusing to persist a reversible mapping without encryption at rest"
+            )
+        if _AESGCM is None:
+            raise PrivacyKeystoreError(
+                "cryptography is unavailable; encrypted mapping storage is disabled",
+                reason_codes=(ReasonCode.DETECTOR_UNAVAILABLE,),
+            )
+        new_key_provider.require_persistent_storage_for_path(self.path)
+        self._reject_reparse_parent()
+        if self.path.is_symlink():
+            raise PrivacyKeystoreError("mapping envelope must not be a symlink")
+        lock_path = self.path.parent / f".{self.path.name}.lock"
+        with _mapping_save_lock(lock_path):
+            if self.state_store is not None and hasattr(
+                self.state_store, "load_privacy_job"
+            ):
+                if self.state_store.load_privacy_job(self.job_id) is None:
+                    raise PrivacyKeystoreError(
+                        "privacy job row is missing; refusing to re-encrypt mapping store"
+                    )
+            if not self.exists():
+                raise PrivacyKeystoreError("mapping envelope does not exist")
+            envelope = self._read_envelope()
+            current_version = self._validate_envelope(envelope, 1)
+            salt = base64.b64decode(envelope["salt_b64"], validate=True)
+            nonce = base64.b64decode(envelope["nonce_b64"], validate=True)
+            ciphertext = base64.b64decode(envelope["ciphertext_b64"], validate=True)
+            aad = encode_length_prefixed(
+                MAPPING_AAD_DOMAIN, self.job_id, self.scope, str(current_version)
+            )
+            old_key = old_key_provider.derive_mapping_key(
+                self.job_id, self.scope, salt=salt
+            )
+            try:
+                plaintext = _AESGCM(old_key).decrypt(nonce, ciphertext, aad)
+            except Exception as exc:
+                raise PrivacyKeystoreError(
+                    "mapping envelope authentication failed with the previous key"
+                ) from exc
+            try:
+                inner = json.loads(plaintext.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise PrivacyKeystoreError(
+                    "mapping envelope plaintext is not valid JSON"
+                ) from exc
+            if not isinstance(inner, dict):
+                raise PrivacyKeystoreError("mapping envelope plaintext must be an object")
+            if (
+                inner.get("job_id") != self.job_id
+                or inner.get("scope") != self.scope
+                or inner.get("mapping_version") != current_version
+            ):
+                raise PrivacyKeystoreError(
+                    "mapping envelope header does not match its authenticated plaintext"
+                )
+            raw_entries = inner.get("entries")
+            if not isinstance(raw_entries, dict):
+                raise PrivacyKeystoreError("mapping envelope entries must be an object")
+            next_version = self._next_version(None)
+            new_salt = os.urandom(32)
+            new_nonce = os.urandom(12)
+            new_inner = {
+                "job_id": self.job_id,
+                "scope": self.scope,
+                "mapping_version": next_version,
+                "entries": _normalize_entries(raw_entries),
+            }
+            new_aad = encode_length_prefixed(
+                MAPPING_AAD_DOMAIN, self.job_id, self.scope, str(next_version)
+            )
+            new_key = new_key_provider.derive_mapping_key(
+                self.job_id, self.scope, salt=new_salt
+            )
+            new_ciphertext = _AESGCM(new_key).encrypt(
+                new_nonce, _canonical_json_bytes(new_inner), new_aad
+            )
+            new_envelope = {
+                "magic": MAPPING_MAGIC,
+                "format_version": MAPPING_FORMAT_VERSION,
+                "job_id": self.job_id,
+                "scope": self.scope,
+                "mapping_version": next_version,
+                "salt_b64": base64.b64encode(new_salt).decode("ascii"),
+                "nonce_b64": base64.b64encode(new_nonce).decode("ascii"),
+                "ciphertext_b64": base64.b64encode(new_ciphertext).decode("ascii"),
+            }
+            self._atomic_write(_canonical_json_bytes(new_envelope))
+            self._mapping_version = next_version
+            self.key_provider = new_key_provider
+            if self.state_store is not None:
+                self.state_store.advance_privacy_mapping_version(
+                    self.job_id, next_version
+                )
+            return next_version
+
     # ------------------------------------------------------------------ internals
     def _reject_reparse_parent(self) -> None:
         """Fail closed when the mapping directory itself redirects via a link.

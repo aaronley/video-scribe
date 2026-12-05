@@ -332,6 +332,48 @@ class ApprovalDispatchState(StrEnum):
     EXPIRED = "EXPIRED"
 
 
+class IdentityTrustTier(StrEnum):
+    """Explicit H5-02 identity trust level for authorization & governance records."""
+
+    LOCAL_SELF_ATTESTED = "local_self_attested"
+    ORG_POLICY_LOCKED = "org_policy_locked"
+
+
+class VendorGovernanceMetadata(BaseModel):
+    """Explicit H5-05 vendor trust metadata; unverified properties default to UNKNOWN."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    runtime_location: Literal["local", "self_hosted", "cloud", "unknown"] = "unknown"
+    data_retention_policy: str = Field(default="UNKNOWN", min_length=1, max_length=128)
+    training_opt_out: Literal["yes", "no", "unknown"] = "unknown"
+    data_residency_region: str = Field(default="UNKNOWN", min_length=1, max_length=64)
+    contract_reviewed_at_utc: str | None = None
+
+    @field_validator("data_retention_policy", "data_residency_region")
+    @classmethod
+    def _check_non_blank_governance_text(cls, value: str) -> str:
+        return _validate_non_whitespace(value, "vendor_governance field")
+
+    @field_validator("contract_reviewed_at_utc")
+    @classmethod
+    def _check_reviewed_at_utc(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _parse_iso_utc_timestamp(value, "contract_reviewed_at_utc")
+        return value
+
+    @property
+    def is_verified(self) -> bool:
+        return (
+            self.runtime_location != "unknown"
+            and self.training_opt_out != "unknown"
+            and self.data_retention_policy.strip().upper() != "UNKNOWN"
+            and self.data_residency_region.strip().upper() != "UNKNOWN"
+            and self.contract_reviewed_at_utc is not None
+        )
+
+
 class ApprovedDestination(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -344,6 +386,9 @@ class ApprovedDestination(BaseModel):
     allowed_models: tuple[str, ...] = ()
     allowed_purposes: tuple[RequestPurpose, ...] = ()
     require_tls: bool = True
+    vendor_governance: VendorGovernanceMetadata = Field(
+        default_factory=VendorGovernanceMetadata
+    )
 
     @model_validator(mode="after")
     def _validate_endpoint_invariants(self) -> ApprovedDestination:
@@ -1149,6 +1194,7 @@ __all__ = [
     "DestinationTrustClass",
     "DetectionEvidence",
     "EvidenceCoverageStatus",
+    "IdentityTrustTier",
     "ImplicitSignalCategory",
     "IssuerMarkChangeAuthorization",
     "MarkCategory",
@@ -1177,5 +1223,6 @@ __all__ = [
     "TaskUncertaintyItem",
     "ValidationEvidence",
     "ValidationResult",
+    "VendorGovernanceMetadata",
     "derive_payload_profile",
 ]

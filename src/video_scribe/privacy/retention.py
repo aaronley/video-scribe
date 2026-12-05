@@ -40,9 +40,11 @@ from video_scribe.state.store import JobStore
 
 __all__ = [
     "DELETION_LIMITATION_NOTE",
+    "STORAGE_ERASURE_DISCLAIMER",
     "JobRetentionCleanupReport",
     "RetentionZoneResult",
     "WorkRootCleanupReport",
+    "cleanup_crash_residual_temp_files",
     "run_job_retention_cleanup",
     "run_work_root_retention_cleanup",
     "secure_delete_file",
@@ -52,6 +54,13 @@ DELETION_LIMITATION_NOTE = (
     "PR-020: secure delete is best effort. Zero overwriting does not guarantee "
     "physical erasure on SSD wear-levelled media, copy-on-write filesystems, "
     "backups, snapshots or journal replay outside this application's control."
+)
+
+STORAGE_ERASURE_DISCLAIMER = (
+    "PR-020: software deletion removes operating-system directory references and "
+    "overwrites file content where the platform supports it, but cannot guarantee "
+    "physical erasure on SSD wear-levelling, NVMe flash translation layers, or "
+    "copy-on-write filesystems (APFS/ZFS/Btrfs) and NTFS snapshots or backups."
 )
 
 _CHUNK_SIZE = 64 * 1024
@@ -199,6 +208,59 @@ def secure_delete_file(path: Path, *, root: Path) -> int:
         os.fsync(handle.fileno())
     os.unlink(target)
     return size
+
+
+_CRASH_RESIDUAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\..*\.tmp$"),
+    re.compile(r"^\.studio_patch_.*\.json$"),
+    re.compile(r"^\.patch.*\.tmp$"),
+)
+
+
+def cleanup_crash_residual_temp_files(job_dir: Path, *, dry_run: bool = False) -> list[str]:
+    """Remove only known crash-leftover temp files from a job directory.
+
+    Both the job directory and its ``privacy`` subdirectory are scanned
+    non-recursively. Symlinks and NTFS reparse points are skipped, never
+    followed. The whitelist is intentionally narrow: ``state.db``,
+    ``mappings.enc``, ``keyframes/``, ``manifest.json``,
+    ``merged_document.json`` and Z0 originals are never candidates.
+    """
+    root = Path(job_dir)
+    if _is_link_or_reparse(root):
+        raise ValueError(
+            "Refusing to clean crash residuals in a symlink or reparse point job directory"
+        )
+    if not root.is_dir():
+        return []
+    cleaned: list[str] = []
+    scan_dirs: list[tuple[Path, str]] = [(root, "")]
+    privacy_dir = root / "privacy"
+    if privacy_dir.is_dir() and not _is_link_or_reparse(privacy_dir):
+        scan_dirs.append((privacy_dir, "privacy/"))
+    for directory, prefix in scan_dirs:
+        try:
+            entries = sorted(directory.iterdir(), key=lambda item: item.name)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or _is_reparse(st):
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if not any(pattern.match(entry.name) for pattern in _CRASH_RESIDUAL_PATTERNS):
+                continue
+            if not dry_run:
+                try:
+                    entry.unlink()
+                except OSError:
+                    continue
+            cleaned.append(f"{prefix}{entry.name}")
+    return cleaned
 
 
 def _read_only_metadata(job_dir: Path) -> dict[str, object]:

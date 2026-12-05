@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0-rc1] - Phase 15.5 Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction
+
+Additive Privacy Shield release introducing explicit processing profiles, identity and vendor governance disclosure, key lifecycle management, crash-residual cleanup, local assurance summaries, and H7 clean-room reconstruction while preserving strict defaults and zero new mandatory core dependencies.
+
+### Added
+
+- **Phase 15.5 — Privacy Shield H0–H7**:
+  - **H0 audit contract & ADRs**: Consolidated privacy boundaries (H-ADR-07/08/12, F-11) covering processing profiles, identity trust, vendor governance, residual cleanup, and honest assurance language.
+  - **H1/H2 provenance & disclosure accounting**: Extended SQLite disclosure state and metadata-only summaries without storing plaintext or local paths.
+  - **H3/H4 sanitized-media guardrails**: Tightened media exception paths, byte validation, and deterministic projection behavior.
+  - **H5 governance, keys & assurance**: Added `ProcessingProfile` A/B/C/D (`sanitized_media` / `structured_only` / `task_minimal` / `local_only`) across CLI, Studio, MCP, and config; `LocalKeyProvider.key_id`, `derive_mapping_key_with`, `rotate_key`, and secret-free `inspect_key_security`; `EncryptedMappingStore.reencrypt_mapping_store` with monotonic version bump and wrong-key rollback protection; `resolve_identity_trust_tier` plus the local-self-attestation note; vendor-governance metadata tightening and UNKNOWN/is_verified exposure; `cleanup_crash_residual_temp_files`; disclosure-budget audit summaries and `STORAGE_ERASURE_DISCLAIMER`; `privacy key-status` / `privacy rotate-key`; bilingual Studio profile selector, egress banner, vendor warning, and H6/H7 boundary notice; MCP profile descriptions and governance payloads; optional `[privacy-qr]` / `[privacy-provenance]` / `[privacy-asr]` extras.
+  - **H6/H7 clean-room reconstruction**: Added structured-evidence-only reconstruction that preserves source classification and provenance without bypassing approval, validation, or organization policy; documented that reconstructed output is not certified anonymous and H7 never weakens privacy gates.
+  - **Honest PR-020 boundaries**: Documented no absolute anonymization, no universal implicit/steganographic/forensic watermark removal, local self-attestation ≠ enterprise IdP, and SSD/NVMe/CoW physical-erasure limitations. H-T10 Docker and H-T11 Windows symlink hardening remain honestly blocked.
+
 ## [0.5.0] - 2026-12-04
 
 Major Privacy Shield & field-hardening release delivering end-to-end fail-closed egress governance, local faint watermark attenuation, reversible AES-256-GCM pseudonymization, enterprise org-policy locking, and local VLM / stitching reliability upgrades.

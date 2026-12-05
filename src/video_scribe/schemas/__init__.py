@@ -37,6 +37,7 @@ from video_scribe.schemas.privacy import (
     DestinationTrustClass,
     DetectionEvidence,
     EvidenceCoverageStatus,
+    IdentityTrustTier,
     ImplicitSignalCategory,
     IssuerMarkChangeAuthorization,
     MarkCategory,
@@ -64,6 +65,7 @@ from video_scribe.schemas.privacy import (
     TaskUncertaintyItem,
     ValidationEvidence,
     ValidationResult,
+    VendorGovernanceMetadata,
     derive_payload_profile,
 )
 from video_scribe.schemas.video import (
@@ -99,6 +101,7 @@ __all__ = [
     "ExportResult",
     "FigureType",
     "FrameTriggerKind",
+    "IdentityTrustTier",
     "ImplicitSignalCategory",
     "InspectReport",
     "IssuerMarkChangeAuthorization",
@@ -140,6 +143,7 @@ __all__ = [
     "TaskUncertaintyItem",
     "ValidationEvidence",
     "ValidationResult",
+    "VendorGovernanceMetadata",
     "VideoMeta",
     "derive_payload_profile",
 ]

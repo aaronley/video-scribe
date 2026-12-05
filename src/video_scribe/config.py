@@ -38,6 +38,8 @@ from video_scribe.schemas.privacy import (
     PrivacyMode,
     ProcessingProfile,
     ReasonCode,
+    VendorGovernanceMetadata,
+    _parse_iso_utc_timestamp,
     _validate_canonical_host,
     derive_payload_profile,
 )
@@ -1161,6 +1163,54 @@ def _destination_key(destination: ApprovedDestination) -> tuple[str, str, str, i
     )
 
 
+def _tighten_vendor_governance(
+    first: VendorGovernanceMetadata,
+    second: VendorGovernanceMetadata,
+) -> VendorGovernanceMetadata:
+    """Monotonically intersect vendor governance metadata; unverified/conflicting -> UNKNOWN."""
+    runtime_location: Literal["local", "self_hosted", "cloud", "unknown"] = (
+        first.runtime_location
+        if first.runtime_location == second.runtime_location
+        else "unknown"
+    )
+    if "no" in {first.training_opt_out, second.training_opt_out}:
+        training_opt_out: Literal["yes", "no", "unknown"] = "no"
+    elif "unknown" in {first.training_opt_out, second.training_opt_out}:
+        training_opt_out = "unknown"
+    else:
+        training_opt_out = "yes"
+    retention = (
+        first.data_retention_policy
+        if first.data_retention_policy.strip().casefold()
+        == second.data_retention_policy.strip().casefold()
+        and first.data_retention_policy.strip().upper() != "UNKNOWN"
+        else "UNKNOWN"
+    )
+    residency = (
+        first.data_residency_region
+        if first.data_residency_region.strip().casefold()
+        == second.data_residency_region.strip().casefold()
+        and first.data_residency_region.strip().upper() != "UNKNOWN"
+        else "UNKNOWN"
+    )
+    reviewed: str | None = None
+    if first.contract_reviewed_at_utc and second.contract_reviewed_at_utc:
+        first_dt = _parse_iso_utc_timestamp(
+            first.contract_reviewed_at_utc, "contract_reviewed_at_utc"
+        ).astimezone(UTC)
+        second_dt = _parse_iso_utc_timestamp(
+            second.contract_reviewed_at_utc, "contract_reviewed_at_utc"
+        ).astimezone(UTC)
+        reviewed = min(first_dt, second_dt).isoformat().replace("+00:00", "Z")
+    return VendorGovernanceMetadata(
+        runtime_location=runtime_location,
+        data_retention_policy=retention,
+        training_opt_out=training_opt_out,
+        data_residency_region=residency,
+        contract_reviewed_at_utc=reviewed,
+    )
+
+
 def _intersect_destinations(
     layers: list[list[ApprovedDestination]],
 ) -> list[ApprovedDestination]:
@@ -1202,6 +1252,9 @@ def _intersect_destinations(
                     key=lambda value: _TRUST_SEVERITY.get(value, 99),
                 )
             )
+            governance = _tighten_vendor_governance(
+                existing.vendor_governance, candidate.vendor_governance
+            )
             narrowed.append(
                 candidate.model_copy(
                     update={
@@ -1209,6 +1262,7 @@ def _intersect_destinations(
                         "allowed_models": models,
                         "allowed_purposes": purposes,
                         "require_tls": existing.require_tls or candidate.require_tls,
+                        "vendor_governance": governance,
                     }
                 )
             )

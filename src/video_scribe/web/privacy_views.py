@@ -95,6 +95,14 @@ PRIVACY_UNKNOWN_RISK_STATEMENT = (
     "evidence of local policy checks, not as proof of anonymity."
 )
 
+PRIVACY_H7_BOUNDARY_STATEMENT = (
+    "H7 clean-room reconstruction rebuilds a local structured document only from "
+    "structured evidence that already passed the privacy gates. It preserves each "
+    "block's source classification and provenance, and it never bypasses approval, "
+    "validation or org-policy enforcement; reconstructed output is not certified "
+    "anonymous."
+)
+
 _RESTRICTED_SOURCES = frozenset(
     {
         SourceClassification.UNKNOWN,
@@ -309,6 +317,10 @@ def get_effective_privacy_policy_payload(config_dir: Path | str | None) -> dict[
                 purpose.value for purpose in destination.allowed_purposes
             ],
             "require_tls": destination.require_tls,
+            "vendor_governance": {
+                **destination.vendor_governance.model_dump(mode="json"),
+                "is_verified": destination.vendor_governance.is_verified,
+            },
         }
         for destination in config.approved_destinations
     ]
@@ -337,6 +349,7 @@ def get_effective_privacy_policy_payload(config_dir: Path | str | None) -> dict[
         "approved_destinations": destinations,
         "semantic_policy_summary": semantic_policy_summary(config.semantic),
         "limitation_statement": PRIVACY_LIMITATION_STATEMENT,
+        "h7_boundary_statement": PRIVACY_H7_BOUNDARY_STATEMENT,
         "limitations": [
             "Sanitization reduces, but does not eliminate, re-identification risk.",
             "Implicit watermarks and unmodelled visual signals may survive cropping.",
@@ -933,6 +946,7 @@ def sanitize_job_source_name_if_private(work_dir: Path | str, source_name: str) 
 
 
 __all__ = [
+    "PRIVACY_H7_BOUNDARY_STATEMENT",
     "PRIVACY_LIMITATION_STATEMENT",
     "PRIVACY_UNKNOWN_RISK_STATEMENT",
     "approve_job_privacy",

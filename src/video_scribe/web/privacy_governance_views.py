@@ -17,8 +17,13 @@ from video_scribe.config import (
     _tightest_processing_profile,
 )
 from video_scribe.privacy.audit import export_job_audit_summary
-from video_scribe.privacy.governance import load_active_org_policy_with_status
+from video_scribe.privacy.governance import (
+    IDENTITY_TRUST_NOTE,
+    load_active_org_policy_with_status,
+    resolve_identity_trust_tier,
+)
 from video_scribe.privacy.retention import (
+    STORAGE_ERASURE_DISCLAIMER,
     run_job_retention_cleanup,
     run_work_root_retention_cleanup,
 )
@@ -167,6 +172,9 @@ def build_org_policy_fields() -> dict[str, Any]:
         "org_locked_processing_profile": (
             policy.effective_processing_profile.value if policy is not None else None
         ),
+        "identity_trust_tier": resolve_identity_trust_tier(status).value,
+        "identity_trust_note": IDENTITY_TRUST_NOTE,
+        "storage_erasure_note": STORAGE_ERASURE_DISCLAIMER,
     }
 
 

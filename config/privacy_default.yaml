@@ -1,4 +1,4 @@
-# Video-Scribe Privacy Shield — strict default policy (Phase 15 / P1–P2)
+# Video-Scribe Privacy Shield — strict default policy (Phase 15.5 / H5)
 #
 # This file is the fail-closed baseline used by every explicit Privacy Shield
 # entry point (--privacy-mode / --privacy-policy / `privacy` subcommands /
@@ -10,6 +10,14 @@
 schema_version: 1
 enabled: true
 mode: strict
+# Processing profile selects the egress payload contract:
+#   sanitized_media (A) — media exception; sanitized frames may egress
+#   structured_only (B) — recommended; zero media, structured text only
+#   task_minimal   (C) — zero media, minimum task text only
+#   local_only     (D) — offline; no external egress
+# `local_only` is forced whenever mode is `offline`. The strict default stays
+# `sanitized_media` for backward compatibility; set B/C/D explicitly to tighten.
+processing_profile: sanitized_media
 default_decision: LOCAL_ONLY
 fail_closed: true
 require_authorization: true
@@ -19,6 +27,17 @@ allow_raw_audio_upload: false
 allow_external_tools: false
 allow_unapproved_destinations: false
 watermark_attenuation: off
+# Each approved destination may declare vendor governance metadata. Defaults are
+# deliberately UNKNOWN and is_verified=false until every field is explicitly set:
+#   vendor_governance:
+#     runtime_location: local|self_hosted|cloud|unknown
+#     data_retention_policy: UNKNOWN        # e.g. "30 days", "no retention"
+#     training_opt_out: yes|no|unknown
+#     data_residency_region: UNKNOWN        # e.g. "EU", "us-east-1"
+#     contract_reviewed_at_utc: null        # ISO-8601 UTC, e.g. "2026-01-01T00:00:00Z"
+# is_verified is true only when runtime_location, training_opt_out, retention,
+# residency contract review are all known; it is a local attestation, not an IdP
+# or certification. Strict default: no destinations.
 approved_destinations: []
 
 checks:

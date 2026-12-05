@@ -23,8 +23,11 @@ from video_scribe.config import (
     merge_privacy_configs,
     tighten_with_org_policy,
 )
-from video_scribe.privacy import PrivacyError
+from video_scribe.privacy import PrivacyError, PrivacyKeystoreError
+from video_scribe.privacy._shared import is_link_or_reparse
 from video_scribe.privacy.governance import load_active_org_policy_with_status
+from video_scribe.privacy.keystore import LocalKeyProvider
+from video_scribe.privacy.pseudonymizer import EncryptedMappingStore
 from video_scribe.schemas.privacy import (
     AuthorizationRecord,
     PrivacyDecision,
@@ -733,6 +736,178 @@ def audit_export(
         typer.echo(json.dumps(payload, indent=2, default=str))
         return
     typer.echo(str(payload["content"]))
+
+
+@privacy_app.command("key-status")
+def key_status(
+    key_file: Annotated[
+        Path | None,
+        typer.Option("--key-file", help="Restricted privacy key file to inspect"),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON")] = False,
+) -> None:
+    """Show the active key backend and key fingerprint without revealing secrets."""
+    try:
+        provider = LocalKeyProvider(
+            key_file_path=key_file,
+            prefer_keyring=key_file is None,
+        )
+        payload = provider.inspect_key_security()
+    except (PrivacyError, ValueError, OSError) as exc:
+        stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_CONFIG_ERROR) from exc
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    for field in (
+        "source",
+        "is_persistent",
+        "key_id",
+        "permissions_enforced",
+        "platform",
+        "acl_note",
+    ):
+        typer.echo(f"{field}: {payload[field]}")
+
+
+@privacy_app.command("rotate-key")
+def rotate_key(
+    key_file: Annotated[
+        Path | None,
+        typer.Option("--key-file", help="Restricted privacy key file to rotate"),
+    ] = None,
+    work_dir: Annotated[
+        Path,
+        typer.Option(
+            "--work-dir",
+            help="Job work directory (or work root when --job-id is given)",
+        ),
+    ] = Path("work"),
+    job_id: Annotated[
+        str | None,
+        typer.Option("--job-id", help="Job id below --work-dir to re-encrypt"),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON")] = False,
+) -> None:
+    """Rotate the persistent key and re-encrypt a job mapping envelope if present."""
+    work_root = Path(work_dir)
+    provider_job_dir = (
+        work_root if work_root.name == job_id else work_root / job_id
+    ) if job_id else work_root
+    state_db = provider_job_dir / "state.db"
+    try:
+        provider_kwargs: dict[str, Any] = {
+            "key_file_path": key_file,
+            "work_dir": provider_job_dir,
+            "state_db_path": state_db,
+            "require_persistent": True,
+            "prefer_keyring": key_file is None,
+            "allow_memory_fallback": False,
+        }
+        old_provider = LocalKeyProvider(**provider_kwargs)
+        new_provider = LocalKeyProvider(**provider_kwargs)
+
+        candidates: list[tuple[Path, str]] = []
+        if job_id:
+            candidates.append((provider_job_dir, job_id))
+        else:
+            if (work_root / "privacy" / "mappings.enc").is_file():
+                candidates.append((work_root, work_root.name))
+            if work_root.is_dir():
+                for child in sorted(work_root.iterdir()):
+                    if is_link_or_reparse(child) or not child.is_dir():
+                        continue
+                    if (child / "privacy" / "mappings.enc").is_file():
+                        candidates.append((child, child.name))
+
+        from video_scribe.state.store import JobStore
+
+        stores: list[EncryptedMappingStore] = []
+        for candidate_dir, candidate_job_id in candidates:
+            target = candidate_dir / "privacy" / "mappings.enc"
+            if not target.is_file():
+                continue
+            candidate_state_db = candidate_dir / "state.db"
+            job_store = JobStore(candidate_dir) if candidate_state_db.is_file() else None
+            store = EncryptedMappingStore(
+                target,
+                job_id=candidate_job_id,
+                key_provider=old_provider,
+                state_store=job_store,
+            )
+            try:
+                store.load()
+            except Exception as exc:
+                raise PrivacyKeystoreError(
+                    "mapping envelope cannot be decrypted with the current key"
+                ) from exc
+            if (
+                job_store is not None
+                and hasattr(job_store, "load_privacy_job")
+                and job_store.load_privacy_job(candidate_job_id) is None
+            ):
+                raise PrivacyKeystoreError(
+                    "privacy job row is missing; refusing to rotate the key"
+                )
+            stores.append(store)
+
+        old_key_id = old_provider.key_id
+        new_key_id, previous_key = new_provider.rotate_key()
+        reencrypted_version: int | None = None
+        attempted: list[EncryptedMappingStore] = []
+        try:
+            for store in stores:
+                attempted.append(store)
+                version = store.reencrypt_mapping_store(
+                    old_key_provider=old_provider,
+                    new_key_provider=new_provider,
+                )
+                reencrypted_version = (
+                    version
+                    if reencrypted_version is None
+                    else max(reencrypted_version, version)
+                )
+        except Exception as exc:
+            # Restore every touched envelope to the previous key, then put the
+            # previous key material back so a failure never loses access.
+            for done in reversed(attempted):
+                try:
+                    done.reencrypt_mapping_store(
+                        old_key_provider=new_provider,
+                        new_key_provider=old_provider,
+                    )
+                except Exception:
+                    pass
+            try:
+                new_provider.rotate_key(new_key_material=previous_key)
+            except Exception:
+                pass
+            raise PrivacyKeystoreError(
+                "key rotation aborted; the previous key was restored"
+            ) from exc
+    except (PrivacyError, ValueError, OSError) as exc:
+        stderr_console.print(f"[bold red]Privacy error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_CONFIG_ERROR) from exc
+    payload = {
+        "old_key_id": old_key_id,
+        "new_key_id": new_key_id,
+        "reencrypted_version": reencrypted_version,
+        "source": new_provider.source,
+        "is_persistent": new_provider.is_persistent,
+        "mapping_reencrypted": reencrypted_version is not None,
+    }
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    for field in (
+        "old_key_id",
+        "new_key_id",
+        "reencrypted_version",
+        "source",
+        "is_persistent",
+        "mapping_reencrypted",
+    ):
+        typer.echo(f"{field}: {payload[field]}")
 
 
 @privacy_app.command("policy")

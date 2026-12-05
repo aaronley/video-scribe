@@ -1118,11 +1118,27 @@ button, input, select, textarea { font: inherit; color: inherit; }
               <option value="auto" data-i18n="privacy.watermark.auto">Auto</option>
               <option value="on" data-i18n="privacy.watermark.on">On</option>
             </select>
+            <span data-i18n="privacy.profile.label">Processing profile</span>
+            <select id="stepPrivacyProfile" aria-label="Processing profile">
+              <option value="sanitized_media" data-i18n="privacy.profile.sanitized_media">A · Sanitized media (media exception)</option>
+              <option value="structured_only" data-i18n="privacy.profile.structured_only">B · Structured only (recommended)</option>
+              <option value="task_minimal" data-i18n="privacy.profile.task_minimal">C · Task minimal (minimal)</option>
+              <option value="local_only" data-i18n="privacy.profile.local_only">D · Local only (offline)</option>
+            </select>
             <span data-i18n="privacy.org.source">Org policy source</span><b id="stepPrivacyOrgSource">-</b>
             <span data-i18n="privacy.proxy.mode">Proxy mode</span><b id="stepPrivacyProxyMode">-</b>
             <span data-i18n="privacy.retention.summary">Retention (Z0/Z1 days)</span><b id="stepPrivacyRetention">-</b>
           </div>
           <p id="stepPrivacyWatermarkLock" class="help" hidden></p>
+          <div class="privacy-notice" id="stepPrivacyEgressBanner" role="status">
+            <b data-i18n="privacy.egress.title">Local risk pre-scan &amp; first external egress</b>
+            <span id="stepPrivacyEgressDetail">-</span>
+            <span id="stepPrivacyVendorWarn" class="help" hidden></span>
+          </div>
+          <div class="privacy-notice" id="stepPrivacyBoundary" role="note">
+            <b data-i18n="privacy.boundary.title">H6/H7 boundaries.</b>
+            <span data-i18n="privacy.boundary.body">H6 sanitization reduces risk but cannot remove every watermark or steganographic signal. H7 reconstruction preserves each block's source classification and provenance and is not certified anonymous; it never bypasses privacy approval or org policy.</span>
+          </div>
           <div class="privacy-notice" id="stepPrivacyNotice" role="note">
             <b data-i18n="privacy.notice.title">Limits of sanitization.</b>
             <span data-i18n="privacy.notice.body">Privacy Shield reduces risk but cannot guarantee anonymity. Implicit watermarks, steganographic marks, and unmodelled signals may survive. Review every sanitized artifact before sharing.</span>
@@ -1671,6 +1687,14 @@ button, input, select, textarea { font: inherit; color: inherit; }
                 <option value="on" data-i18n="privacy.watermark.on">On</option>
               </select>
             </label>
+            <label><span data-i18n="privacy.profile.label">Processing profile</span>
+              <select id="privacyProfileSelect" aria-label="Processing profile">
+                <option value="sanitized_media" data-i18n="privacy.profile.sanitized_media">A · Sanitized media (media exception)</option>
+                <option value="structured_only" data-i18n="privacy.profile.structured_only">B · Structured only (recommended)</option>
+                <option value="task_minimal" data-i18n="privacy.profile.task_minimal">C · Task minimal (minimal)</option>
+                <option value="local_only" data-i18n="privacy.profile.local_only">D · Local only (offline)</option>
+              </select>
+            </label>
             <p id="privacyWatermarkLock" class="help" hidden></p>
           </div>
           <div class="privacy-actions" style="margin-top:8px;">
@@ -1827,6 +1851,18 @@ button, input, select, textarea { font: inherit; color: inherit; }
       "privacy.watermark.auto": "自动",
       "privacy.watermark.on": "开启",
       "privacy.watermark.locked": "组织锁定要求最低档位：",
+      "privacy.profile.label": "处理配置",
+      "privacy.profile.sanitized_media": "A · 脱敏画面（媒体例外）",
+      "privacy.profile.structured_only": "B · 仅结构文本（推荐）",
+      "privacy.profile.task_minimal": "C · 最小任务文本（极简）",
+      "privacy.profile.local_only": "D · 仅本地（离线）",
+      "privacy.egress.title": "本地风险预检与首次外发",
+      "privacy.egress.detail": "模式：{mode} · 配置：{profile} · 身份信任：{tier}",
+      "privacy.trust.local_self_attested": "本地自证（非企业 IdP）",
+      "privacy.trust.org_policy_locked": "组织策略锁定",
+      "privacy.vendor.warning": "以下已批准目标的供应商治理未验证（UNKNOWN）：",
+      "privacy.boundary.title": "H6/H7 边界。",
+      "privacy.boundary.body": "H6 脱敏只能降低风险，无法移除所有水印或隐写信号。H7 重建会保留每个内容块的来源分级与溯源信息，不宣称匿名，也不会绕过隐私审批或组织策略。",
       "privacy.org.source": "组织策略来源",
       "privacy.org.none": "无",
       "privacy.proxy.mode": "代理模式",
@@ -2243,6 +2279,18 @@ button, input, select, textarea { font: inherit; color: inherit; }
       "privacy.watermark.auto": "Auto",
       "privacy.watermark.on": "On",
       "privacy.watermark.locked": "Org lock requires at least: ",
+      "privacy.profile.label": "Processing profile",
+      "privacy.profile.sanitized_media": "A · Sanitized media (media exception)",
+      "privacy.profile.structured_only": "B · Structured only (recommended)",
+      "privacy.profile.task_minimal": "C · Task minimal (minimal)",
+      "privacy.profile.local_only": "D · Local only (offline)",
+      "privacy.egress.title": "Local risk pre-scan & first external egress",
+      "privacy.egress.detail": "Mode: {mode} · Profile: {profile} · Identity trust: {tier}",
+      "privacy.trust.local_self_attested": "Local self-attested (not enterprise IdP)",
+      "privacy.trust.org_policy_locked": "Org-policy locked",
+      "privacy.vendor.warning": "Vendor governance is UNKNOWN for approved destinations: ",
+      "privacy.boundary.title": "H6/H7 boundaries.",
+      "privacy.boundary.body": "H6 sanitization reduces risk but cannot remove every watermark or steganographic signal. H7 reconstruction preserves each block's source classification and provenance, is not certified anonymous, and never bypasses privacy approval or org policy.",
       "privacy.org.source": "Org policy source",
       "privacy.org.none": "None",
       "privacy.proxy.mode": "Proxy mode",
@@ -2810,6 +2858,68 @@ button, input, select, textarea { font: inherit; color: inherit; }
     });
   }
 
+  function privacyProfileValues() {
+    return ["sanitized_media", "structured_only", "task_minimal", "local_only"];
+  }
+
+  function applyPrivacyProfileControls(policy) {
+    var locked = policy && policy.org_locked_processing_profile
+      ? String(policy.org_locked_processing_profile)
+      : "";
+    var effective = policy && (policy.effective_processing_profile || policy.processing_profile)
+      ? String(policy.effective_processing_profile || policy.processing_profile)
+      : "sanitized_media";
+    if (privacyProfileValues().indexOf(effective) < 0) effective = "sanitized_media";
+    ["stepPrivacyProfile", "privacyProfileSelect"].forEach(function (id) {
+      var select = $(id);
+      if (!select) return;
+      for (var i = 0; i < select.options.length; i += 1) {
+        select.options[i].disabled = Boolean(locked) &&
+          String(select.options[i].value) !== locked;
+      }
+      select.disabled = Boolean(locked);
+      select.setAttribute("aria-disabled", select.disabled ? "true" : "false");
+      select.value = locked || effective;
+    });
+  }
+
+  function applyPrivacyEgressBanner(policy) {
+    var detail = $("stepPrivacyEgressDetail");
+    if (detail) {
+      var profile = policy && (policy.effective_processing_profile || policy.processing_profile)
+        ? String(policy.effective_processing_profile || policy.processing_profile)
+        : "sanitized_media";
+      var tier = policy && policy.identity_trust_tier
+        ? String(policy.identity_trust_tier)
+        : "local_self_attested";
+      detail.textContent = t("privacy.egress.detail", {
+        mode: privacyModeLabel(policy),
+        profile: t("privacy.profile." + profile),
+        tier: t("privacy.trust." + tier)
+      });
+    }
+    var warn = $("stepPrivacyVendorWarn");
+    if (warn) {
+      var list = policy && Array.isArray(policy.approved_destinations)
+        ? policy.approved_destinations
+        : [];
+      var unverified = [];
+      for (var i = 0; i < list.length; i += 1) {
+        var governance = list[i] && list[i].vendor_governance;
+        if (governance && governance.is_verified === false) {
+          unverified.push(String((list[i] && list[i].destination_id) || "unknown"));
+        }
+      }
+      if (unverified.length) {
+        warn.hidden = false;
+        warn.textContent = t("privacy.vendor.warning") + unverified.join(", ");
+      } else {
+        warn.hidden = true;
+        warn.textContent = "";
+      }
+    }
+  }
+
   function applyPrivacyPolicy(policy) {
     state.privacyPolicy = policy || null;
     state.privacyPolicyLoaded = Boolean(policy);
@@ -2854,6 +2964,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
         " / " + String(retention.z1_retention_days != null ? retention.z1_retention_days : "-");
     }
     applyPrivacyWatermarkControls(policy);
+    applyPrivacyProfileControls(policy);
+    applyPrivacyEgressBanner(policy);
     var destinations = $("stepPrivacyDestinations");
     if (destinations) {
       destinations.textContent = policy && Array.isArray(policy.approved_destinations)
@@ -3430,6 +3542,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
     var privacyIsEnabled = Boolean(state.privacyPolicy && state.privacyPolicy.enabled);
     if (watermarkValue !== "off" || privacyIsEnabled) {
       payload.watermark_attenuation = watermarkValue;
+    }
+    if ($("stepPrivacyProfile") && $("stepPrivacyProfile").value) {
+      payload.processing_profile = $("stepPrivacyProfile").value;
     }
 
     state.busy = true;
@@ -4769,6 +4884,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
       };
       if (wmSelect && wmSelect.value) {
         prepareBody.policy_overrides = { watermark_attenuation: wmSelect.value };
+      }
+      var profileSelect = $("privacyProfileSelect") || $("stepPrivacyProfile");
+      if (profileSelect && profileSelect.value) {
+        prepareBody.processing_profile = profileSelect.value;
       }
       var res = await api("POST", privacyJobPath("/prepare"), prepareBody);
       if (!res.ok) {

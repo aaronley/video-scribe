@@ -36,7 +36,11 @@ from video_scribe.ingest.images import ALL_IMAGE_EXTENSIONS, IMAGE_SORT_MODES
 from video_scribe.ingest.subtitles import redact_secrets
 from video_scribe.pipeline import PipelineError, VideoScribePipeline, _plain_job_dir_name
 from video_scribe.privacy import PrivacyGateway, PrivacyPolicyEngine
-from video_scribe.privacy.governance import load_active_org_policy_with_status
+from video_scribe.privacy.governance import (
+    IDENTITY_TRUST_NOTE,
+    load_active_org_policy_with_status,
+    resolve_identity_trust_tier,
+)
 from video_scribe.recognition.openai_vlm import check_vlm_endpoint
 from video_scribe.schemas.export import ExportFormat
 from video_scribe.schemas.privacy import (
@@ -682,6 +686,12 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "model": {"type": ["string", "null"]},
                     "processing_profile": {
                         "type": ["string", "null"],
+                        "description": (
+                            "Privacy processing profile: sanitized_media (A, sanitized "
+                            "frames may egress), structured_only (B, zero media; "
+                            "structured text only), task_minimal (C, zero media; "
+                            "minimum task text), local_only (D, offline; no egress)."
+                        ),
                         "enum": [
                             "sanitized_media",
                             "structured_only",
@@ -763,6 +773,12 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "model": {"type": ["string", "null"]},
                     "processing_profile": {
                         "type": ["string", "null"],
+                        "description": (
+                            "Privacy processing profile: sanitized_media (A, sanitized "
+                            "frames may egress), structured_only (B, zero media; "
+                            "structured text only), task_minimal (C, zero media; "
+                            "minimum task text), local_only (D, offline; no egress)."
+                        ),
                         "enum": [
                             "sanitized_media",
                             "structured_only",
@@ -793,6 +809,12 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "model": {"type": ["string", "null"]},
                     "processing_profile": {
                         "type": ["string", "null"],
+                        "description": (
+                            "Privacy processing profile: sanitized_media (A, sanitized "
+                            "frames may egress), structured_only (B, zero media; "
+                            "structured text only), task_minimal (C, zero media; "
+                            "minimum task text), local_only (D, offline; no egress)."
+                        ),
                         "enum": [
                             "sanitized_media",
                             "structured_only",
@@ -826,6 +848,12 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     },
                     "processing_profile": {
                         "type": ["string", "null"],
+                        "description": (
+                            "Privacy processing profile: sanitized_media (A, sanitized "
+                            "frames may egress), structured_only (B, zero media; "
+                            "structured text only), task_minimal (C, zero media; "
+                            "minimum task text), local_only (D, offline; no egress)."
+                        ),
                         "enum": [
                             "sanitized_media",
                             "structured_only",
@@ -875,6 +903,12 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                     "model": {"type": ["string", "null"]},
                     "processing_profile": {
                         "type": ["string", "null"],
+                        "description": (
+                            "Privacy processing profile: sanitized_media (A, sanitized "
+                            "frames may egress), structured_only (B, zero media; "
+                            "structured text only), task_minimal (C, zero media; "
+                            "minimum task text), local_only (D, offline; no egress)."
+                        ),
                         "enum": [
                             "sanitized_media",
                             "structured_only",
@@ -1725,9 +1759,35 @@ class VideoScribeMCPServer:
             ),
         }
 
+    def _privacy_governance_data(self) -> dict[str, Any]:
+        """Expose path-free identity trust and destination vendor governance."""
+        _, status = load_active_org_policy_with_status()
+        privacy = getattr(self._config, "privacy", None)
+        destinations: list[dict[str, Any]] = []
+        for destination in getattr(privacy, "approved_destinations", ()) or ():
+            governance = destination.vendor_governance
+            destinations.append(
+                {
+                    "destination_id": destination.destination_id,
+                    "vendor_governance": {
+                        **governance.model_dump(mode="json"),
+                        "is_verified": governance.is_verified,
+                    },
+                }
+            )
+        return {
+            "identity_trust_tier": resolve_identity_trust_tier(status).value,
+            "identity_trust_note": IDENTITY_TRUST_NOTE,
+            "approved_destinations": destinations,
+        }
+
     def _list_jobs_data(self, root: Path) -> dict[str, Any]:
         if not root.is_dir():
-            return {"work_root": str(root), "jobs": []}
+            return {
+                "work_root": str(root),
+                "jobs": [],
+                "privacy_governance": self._privacy_governance_data(),
+            }
 
         jobs: list[dict[str, Any]] = []
         try:
@@ -1821,7 +1881,11 @@ class VideoScribeMCPServer:
             key=lambda item: (str(item.get("updated_at") or ""), str(item.get("job_id") or "")),
             reverse=True,
         )
-        return {"work_root": str(root), "jobs": jobs}
+        return {
+            "work_root": str(root),
+            "jobs": jobs,
+            "privacy_governance": self._privacy_governance_data(),
+        }
 
     def _tool_list_jobs(self, args: dict[str, Any]) -> dict[str, Any]:
         explicit_root = self._validate_optional_path(args.get("work_root"), "work_root")

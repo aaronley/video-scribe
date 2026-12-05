@@ -1,7 +1,7 @@
 # Video-Scribe 功能演进路线图与待办（Roadmap & Backlog）
 
 > 维护人：Neon（主控架构师）
-> 最近更新：`v0.4.3+`（Phase 14/14.5 架构收敛完成；**Phase 15 — Privacy Shield 全系列 Milestone P0 / P1 / P2 / P3 / P3.1 / P4 已全部正式完成**）。
+> 最近更新：`v0.6.0-rc1`（Phase 15.5 — Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction：**Wave 1 + Wave 2 已实现，H0–H7 全部完成**；H-T10 Docker 与 H-T11 Windows 符号链接加固如实标记为 BLOCKED）。
 
 ---
 
@@ -40,6 +40,8 @@
 - **Phase 15 — Privacy Shield · Milestone P3.1（已关闭签收 `CLOSED / ACCEPTED`）**：[25-privacy-shield-p3-field-findings-and-remediation.md](architecture/25-privacy-shield-p3-field-findings-and-remediation.md) / [26-privacy-shield-p3_1-contract.md](architecture/26-privacy-shield-p3_1-contract.md) — 基于 12MP 真实手机屏摄照片集实战闭环 FF-01（多编码 ICC 二进制解析 + 全串锚定标准色彩 `cprt` 白名单，零安全降级消除误报 `BLOCK`）、FF-02（`visual_detector` 稀疏页安全自适应墨迹排除 + 水平文本行同侪剔除 + 1px 贴边护栏，消除中文标题/正文误涂）、FF-03（纯本地 CIE Lab 浅灰斜向平铺水印无损洗白 `privacy/watermark_cleaner.py` + `PrivacyConfig.watermark_attenuation` SSOT 绑定与可选离线 `rapidocr-onnxruntime` 适配器 `privacy/ocr_adapter.py`）。
 
 - **Phase 15 — Privacy Shield · Milestone P4（收官与发版闭环）**：[27-privacy-shield-p4-contract.md](architecture/27-privacy-shield-p4-contract.md) / [28-privacy-shield-p4-closure-report.md](architecture/28-privacy-shield-p4-closure-report.md) — 系统级只读组织锁定策略治理与防篡改/防降级闭环（`privacy/governance.py`，Windows `SHGetFolderPathW` 防 `PROGRAMDATA` 欺骗、父目录/符号链接/重解析点/单 FD `O_NOFOLLOW` 校验、可选 SHA-256 完整性钉扎、运行期网关与 Web Studio/CLI/MCP 四入口统一执行）、SQLite v6 生命周期迁移（`EXPIRE`/`CLEANUP`）与 Z0/Z1 留存清理和安全删除执行器（`privacy/retention.py`）、授权撤销/过期闭环与无密无路径 JSON/Markdown 审计摘要导出、显式本地/企业代理信任边界配置（`PrivacyProxyTrustConfig` + `httpx.Proxy(ssl_context=ctx)` 分池路由）、CLI 与 Web Studio Privacy Center 完整中/EN 双语体验（含 `--watermark-attenuation` 透出）、`packaging/video_scribe_studio.spec` 与 `Dockerfile` 离线打包验收、以及 PR-001..PR-020 / T01..T30 全量追溯终审。
+
+- **Phase 15.5 — Privacy Shield Intelligence, Assurance & Clean-Room Reconstruction（Wave 1 + Wave 2 已实现 · H0–H7 完成）**：[29-phase15_5-h0-audit-contract-and-adrs.md](architecture/29-phase15_5-h0-audit-contract-and-adrs.md) / [30-phase15_5-privacy-shield-intelligence-assurance-clean-room.md](architecture/30-phase15_5-privacy-shield-intelligence-assurance-clean-room.md) — H0 审计契约与 ADR（H-ADR-07/08/12、F-11）、H1/H2 内容溯源与披露预算记账、H3/H4 脱敏媒体护栏、H5 四档 `ProcessingProfile`（`sanitized_media`/`structured_only`/`task_minimal`/`local_only`）与身份信任/供应商治理披露、AES-256-GCM + HKDF-SHA256 密钥检查与原子轮换映射重加密、崩溃残留临时文件清理、无路径披露预算审计摘要与安全删除免责声明、CLI `privacy key-status`/`rotate-key`、双语 Studio 配置选择器与首次外发横幅、MCP 治理载荷，以及 H6/H7 仅结构化证据的 clean-room 重建（保留源分类与溯源、不绕过审批/校验/组织策略）。可选扩展 `[privacy-qr]` / `[privacy-provenance]` / `[privacy-asr]` 不引入任何新增强制核心依赖。**如实标记：H-T10 Docker 与 H-T11 Windows 符号链接加固仍为 BLOCKED，未宣称完成。**
 
 ---
 

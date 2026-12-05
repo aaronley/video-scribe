@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from video_scribe.config import PrivacyAuditConfig
+from video_scribe.privacy.governance import resolve_identity_trust_tier
 from video_scribe.privacy.models import PrivacyDecision
+from video_scribe.privacy.retention import STORAGE_ERASURE_DISCLAIMER
 from video_scribe.schemas.privacy import RequestPurpose
 from video_scribe.state.store import JobStore
 
@@ -145,7 +149,76 @@ def _enum_value(value: Any) -> str | None:
     return str(getattr(value, "value", value))
 
 
-def build_job_audit_summary(store: JobStore, job_id: str) -> dict[str, Any]:
+_EMPTY_DISCLOSURE_BUDGET: dict[str, int] = {
+    "disclosed_requests": 0,
+    "disclosed_blocks": 0,
+    "disclosed_chars": 0,
+    "disclosed_tokens_est": 0,
+    "reserved_requests": 0,
+    "task_count": 0,
+}
+
+
+def _disclosure_budget_summary(store: JobStore, job_id: str) -> dict[str, int]:
+    """Aggregate the SQLite v7 disclosure budget without exposing plaintext."""
+    state_db = getattr(store, "state_db_path", None)
+    if state_db is None:
+        work_dir = getattr(store, "work_dir", None)
+        if work_dir is None:
+            return dict(_EMPTY_DISCLOSURE_BUDGET)
+        state_db = work_dir / "state.db"
+    state_db = state_db if isinstance(state_db, Path) else Path(state_db)
+    if not state_db.is_file():
+        return dict(_EMPTY_DISCLOSURE_BUDGET)
+    block_ids: set[str] = set()
+    totals = dict(_EMPTY_DISCLOSURE_BUDGET)
+    try:
+        connection = sqlite3.connect(f"{state_db.resolve().as_uri()}?mode=ro", uri=True)
+    except (sqlite3.Error, ValueError, OSError):
+        return dict(_EMPTY_DISCLOSURE_BUDGET)
+    try:
+        rows = connection.execute(
+            "SELECT blocks_sent, chars_sent, tokens_est_sent, "
+            "disclosed_block_ids_json, requests_sent, reserved_requests "
+            "FROM privacy_disclosure_state WHERE job_id = ?",
+            (job_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return dict(_EMPTY_DISCLOSURE_BUDGET)
+    finally:
+        connection.close()
+    for (
+        blocks_sent,
+        chars_sent,
+        tokens_est_sent,
+        disclosed_block_ids_json,
+        requests_sent,
+        reserved_requests,
+    ) in rows:
+        totals["task_count"] += 1
+        totals["disclosed_requests"] += int(requests_sent or 0)
+        totals["disclosed_chars"] += int(chars_sent or 0)
+        totals["disclosed_tokens_est"] += int(tokens_est_sent or 0)
+        totals["reserved_requests"] += int(reserved_requests or 0)
+        if disclosed_block_ids_json:
+            try:
+                decoded = json.loads(str(disclosed_block_ids_json))
+            except (TypeError, ValueError):
+                decoded = None
+            if isinstance(decoded, list):
+                block_ids.update(str(item) for item in decoded)
+            else:
+                totals["disclosed_blocks"] += int(blocks_sent or 0)
+        else:
+            totals["disclosed_blocks"] += int(blocks_sent or 0)
+    if block_ids:
+        totals["disclosed_blocks"] += len(block_ids)
+    return totals
+
+
+def build_job_audit_summary(
+    store: JobStore, job_id: str, *, org_policy_status: Any = None
+) -> dict[str, Any]:
     """Build a redacted, counts-only audit summary for a privacy job."""
     events = store.list_privacy_audit_events(job_id)
     counts: dict[str, int] = {}
@@ -170,6 +243,9 @@ def build_job_audit_summary(store: JobStore, job_id: str) -> dict[str, Any]:
         "unknown_request_outcomes": counts.get("UNKNOWN_REQUEST_OUTCOME", 0),
         "denied": counts.get("DENY", 0),
         "revoked": counts.get("REVOKE", 0),
+        "identity_trust_tier": resolve_identity_trust_tier(org_policy_status).value,
+        "disclosure_budget_summary": _disclosure_budget_summary(store, job_id),
+        "storage_erasure_note": STORAGE_ERASURE_DISCLAIMER,
     }
 
 
@@ -339,6 +415,7 @@ def _render_markdown(summary: dict[str, Any]) -> str:
         f"| State | {_markdown_cell(summary['state'])} |",
         f"| Source classification | {_markdown_cell(summary['source_classification'])} |",
         f"| Policy fingerprint | {_markdown_cell(summary['policy_fingerprint'])} |",
+        f"| Identity trust tier | {_markdown_cell(summary['identity_trust_tier'])} |",
         "",
         "## Event counts",
         "",
@@ -438,6 +515,9 @@ def export_job_audit_summary(
         "source_classification": job.get("source_classification"),
         "policy_fingerprint": job.get("policy_fingerprint"),
         "org_policy": _org_policy_export(org_policy_status),
+        "identity_trust_tier": resolve_identity_trust_tier(org_policy_status).value,
+        "disclosure_budget_summary": _disclosure_budget_summary(store, job_id),
+        "storage_erasure_note": STORAGE_ERASURE_DISCLAIMER,
         "event_counts": _counts([event for event in event_types if event]),
         "decision_counts": _counts(decisions),
         "authorization_summary": _authorization_summary(

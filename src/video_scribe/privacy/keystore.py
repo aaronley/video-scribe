@@ -21,6 +21,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from video_scribe.privacy._shared import is_link_or_reparse
 from video_scribe.privacy.models import PrivacyKeystoreError
 from video_scribe.schemas.privacy import ApprovedRequest, RequestPurpose
 
@@ -125,6 +126,8 @@ class LocalKeyProvider:
         self._is_persistent = False
         self._source = ""
         self._key: bytes | None = None
+        self._previous_key: bytes | None = None
+        self._raw_key_file_path: Path | None = None
 
         if prefer_keyring and self._try_keyring():
             return
@@ -159,6 +162,11 @@ class LocalKeyProvider:
             raise PrivacyKeystoreError("key material is not initialized")
         return self._key
 
+    @property
+    def key_id(self) -> str:
+        """Return a stable, non-secret fingerprint of the active key material."""
+        return hashlib.sha256(b"vs-key-id-v1:" + self.key_bytes).hexdigest()[:16]
+
     def _try_keyring(self) -> bool:
         try:
             import keyring  # type: ignore[import-not-found]
@@ -177,7 +185,19 @@ class LocalKeyProvider:
         return True
 
     def _validate_key_file_location(self, path: Path) -> None:
-        resolved = path.expanduser().resolve()
+        # Anchor the raw absolute path *before* resolving so a symlink/junction in
+        # the key file's parent is detected instead of silently followed.
+        raw = Path(os.path.abspath(os.path.expanduser(str(path))))
+        if is_link_or_reparse(raw):
+            raise PrivacyKeystoreError(
+                "privacy key file must not be a symlink or reparse point"
+            )
+        if is_link_or_reparse(raw.parent):
+            raise PrivacyKeystoreError(
+                "privacy key parent directory must not be a symlink or reparse point"
+            )
+        self._raw_key_file_path = raw
+        resolved = raw.resolve()
         if self.work_dir is not None and _is_within(resolved, self.work_dir):
             raise PrivacyKeystoreError(
                 "privacy key file must not be inside the job work directory"
@@ -207,6 +227,10 @@ class LocalKeyProvider:
         if not _is_within(path, path.parent):
             raise PrivacyKeystoreError("privacy key file path is not normalized")
         material = os.urandom(_KEY_BYTES)
+        self._write_key_file_atomic(path, material)
+        return material
+
+    def _write_key_file_atomic(self, path: Path, material: bytes) -> None:
         temporary: Path | None = None
         try:
             fd, name = tempfile.mkstemp(
@@ -225,7 +249,6 @@ class LocalKeyProvider:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-        return material
 
     @staticmethod
     def _decode_key_material(secret: str) -> bytes:
@@ -257,6 +280,19 @@ class LocalKeyProvider:
     # ------------------------------------------------------------------ Mapping KEK / DEK
     def derive_mapping_key(self, job_id: str, scope: str, *, salt: bytes) -> bytes:
         """Derive a domain-separated 256-bit AES-GCM key via RFC 5869 HKDF-SHA256."""
+        return self.derive_mapping_key_with(self.key_bytes, job_id, scope, salt=salt)
+
+    @staticmethod
+    def derive_mapping_key_with(
+        raw_key: bytes, job_id: str, scope: str, *, salt: bytes
+    ) -> bytes:
+        """Derive a mapping key from explicit raw key material using RFC 5869 HKDF-SHA256.
+
+        This shares the exact HKDF implementation used by :meth:`derive_mapping_key`
+        so rotation can decrypt with the old key and re-encrypt with the new one.
+        """
+        if not isinstance(raw_key, (bytes, bytearray)) or len(raw_key) < _KEY_BYTES:
+            raise PrivacyKeystoreError("raw key material must be at least 32 bytes")
         clean_job = str(job_id or "").strip()
         clean_scope = str(scope or "").strip()
         if not clean_job or any(ch in clean_job for ch in ("\x00", "\r", "\n")):
@@ -266,7 +302,82 @@ class LocalKeyProvider:
         if not isinstance(salt, (bytes, bytearray)) or len(salt) < 16:
             raise PrivacyKeystoreError("salt must be at least 16 random bytes")
         info = encode_length_prefixed("video-scribe:privacy-mapping-v1", clean_job, clean_scope)
-        return _hkdf_sha256_32(self.key_bytes, salt=bytes(salt), info=info)
+        return _hkdf_sha256_32(bytes(raw_key[:_KEY_BYTES]), salt=bytes(salt), info=info)
+
+    def rotate_key(self, *, new_key_material: bytes | None = None) -> tuple[str, bytes]:
+        """Replace the active key, returning ``(new_key_id, previous_key_bytes)``.
+
+        Rotation never weakens persistence: file-backed providers rewrite the key
+        file atomically and keyring-backed providers rewrite the OS secret. The
+        caller is responsible for re-encrypting any dependent mapping store with
+        the returned previous key before relying on the new key.
+        """
+        if new_key_material is None:
+            material = os.urandom(_KEY_BYTES)
+        else:
+            if (
+                not isinstance(new_key_material, (bytes, bytearray))
+                or len(new_key_material) < _KEY_BYTES
+            ):
+                raise PrivacyKeystoreError("new key material must be at least 32 bytes")
+            material = bytes(new_key_material[:_KEY_BYTES])
+        old_key = self.key_bytes
+        if self._source == "file":
+            if self.key_file_path is None:  # pragma: no cover - defensive invariant
+                raise PrivacyKeystoreError("privacy key file path is unavailable")
+            raw_path = self._raw_key_file_path or self.key_file_path
+            self._validate_key_file_location(raw_path)
+            checked_raw = self._raw_key_file_path
+            if checked_raw is None:  # pragma: no cover - defensive invariant
+                raise PrivacyKeystoreError("privacy key file path is unavailable")
+            if is_link_or_reparse(checked_raw.parent):
+                raise PrivacyKeystoreError(
+                    "privacy key parent directory must not be a symlink or reparse point"
+                )
+            if is_link_or_reparse(checked_raw):
+                raise PrivacyKeystoreError(
+                    "privacy key file must not be a symlink or reparse point"
+                )
+            self._write_key_file_atomic(self.key_file_path, material)
+        elif self._source == "keyring":
+            try:
+                import keyring
+            except Exception as exc:
+                raise PrivacyKeystoreError("OS keyring backend is unavailable") from exc
+            try:
+                keyring.set_password(
+                    _KEYRING_SERVICE, _KEYRING_USERNAME, material.hex()
+                )
+            except Exception as exc:
+                raise PrivacyKeystoreError("cannot write rotated key to OS keyring") from exc
+        self._previous_key = old_key
+        self._key = material
+        return self.key_id, old_key
+
+    def inspect_key_security(self) -> dict[str, Any]:
+        """Return a path-safe, secret-free description of the active key backend."""
+        permissions_enforced = self._source == "keyring"
+        if self._source == "file" and self.key_file_path is not None:
+            try:
+                if os.name == "posix":
+                    mode = stat.S_IMODE(self.key_file_path.stat().st_mode)
+                    permissions_enforced = not bool(mode & 0o077)
+                else:
+                    permissions_enforced = True
+            except OSError:
+                permissions_enforced = False
+        return {
+            "source": self._source,
+            "is_persistent": self._is_persistent,
+            "key_id": self.key_id,
+            "permissions_enforced": permissions_enforced,
+            "platform": os.name,
+            "acl_note": (
+                "POSIX key files are restricted to mode 0600; Windows relies on the "
+                "user-profile NTFS DACL behind OS file APIs and does not claim HSM-grade "
+                "key isolation."
+            ),
+        }
 
     def require_persistent_storage_for_path(self, target_path: Path | str) -> None:
         """Fail closed unless a persistent key backend lives strictly outside ``target_path``."""
