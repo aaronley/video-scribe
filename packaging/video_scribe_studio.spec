@@ -44,6 +44,7 @@ a = Analysis(
         "video_scribe.export.review_server",
         "video_scribe.presets",
         "video_scribe.cancellation",
+        "video_scribe.state.job_lock",
         "video_scribe.export.registry",
         "video_scribe.web.http_security",
         "video_scribe.web.job_models",

@@ -107,6 +107,21 @@ class RevisionError(RuntimeError):
     """Raised when a review item, revision plan, or patch is unsafe/invalid."""
 
 
+class RevisionConflictError(RevisionError):
+    """Raised when a stale revision patch targets an outdated document version."""
+
+
+def compute_document_sha256(document: MergedDocument) -> str:
+    """Return a canonical SHA-256 fingerprint for optimistic revision locking."""
+    payload = {
+        "job_id": document.job_id,
+        "title": document.title,
+        "blocks": [block.model_dump(mode="json") for block in document.blocks],
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 # --------------------------------------------------------------------- models
 class ReviewItem(BaseModel):
     """A single reviewed block as exported by the inspection report."""
@@ -196,6 +211,7 @@ class RevisionPlan(BaseModel):
     work_dir: str
     review_path: str
     generated_at: str
+    base_document_sha256: str | None = None
     summary: RevisionPlanSummary
     targets: list[RevisionTarget] = Field(default_factory=list)
 
@@ -253,6 +269,8 @@ class RevisionPatch(BaseModel):
     schema_id: Literal["video-scribe-revision-patch/1.0"] = Field(alias="schema")
     job_id: str | None = None
     review_path: str | None = None
+    base_document_sha256: str | None = None
+    base_revision_id: str | None = None
     edits: list[BlockPatch] = Field(min_length=1)
 
 
@@ -545,6 +563,7 @@ def build_revision_plan(
         work_dir=str(work),
         review_path=str(review_path),
         generated_at=generated_at or datetime.now(UTC).isoformat(timespec="seconds"),
+        base_document_sha256=compute_document_sha256(document),
         summary=RevisionPlanSummary(
             total_actionable=len(actionable),
             matched_blocks=len(ordered),
@@ -677,12 +696,34 @@ def apply_patch_to_document(
     photo_enhance: str = "auto",
     z1_frame_paths: Mapping[str, Path] | None = None,
     prefer_clean_z1: bool = True,
+    expected_document_sha256: str | None = None,
+    current_revision_id: str | None = None,
 ) -> PatchOutcome:
     """Validate every edit in memory, then atomically write recropped PNGs."""
     if patch.job_id is not None and patch.job_id != document.job_id:
         raise RevisionError(
             f"Patch job_id {patch.job_id!r} does not match document job {document.job_id!r}"
         )
+    expected_sha = (
+        expected_document_sha256
+        if expected_document_sha256 is not None
+        else patch.base_document_sha256
+    )
+    if expected_sha is not None and expected_sha.strip():
+        actual_sha = compute_document_sha256(document)
+        if actual_sha != expected_sha.strip().lower():
+            raise RevisionConflictError(
+                "Stale revision patch rejected: document digest changed "
+                f"(expected {expected_sha.strip().lower()[:12]}, actual {actual_sha[:12]})"
+            )
+    if patch.base_revision_id is not None and patch.base_revision_id.strip():
+        expected_rev = patch.base_revision_id.strip()
+        actual_rev = (current_revision_id or "").strip()
+        if expected_rev != actual_rev:
+            raise RevisionConflictError(
+                "Stale revision patch rejected: document revision changed "
+                f"(expected {expected_rev!r}, actual {actual_rev or 'none'!r})"
+            )
     if not patch.edits:
         raise RevisionError("Patch contains no edits")
 
@@ -1360,6 +1401,7 @@ __all__ = [
     "ReviewDocument",
     "ReviewItem",
     "RevisionCache",
+    "RevisionConflictError",
     "RevisionContextPreview",
     "RevisionError",
     "RevisionHistory",
@@ -1373,6 +1415,7 @@ __all__ = [
     "apply_patch_to_document",
     "build_revision_plan",
     "cache_key",
+    "compute_document_sha256",
     "default_review_path",
     "extract_actionable_items",
     "load_review_document",

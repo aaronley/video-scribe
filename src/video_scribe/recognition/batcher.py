@@ -82,7 +82,13 @@ def cache_fingerprint_matches(
 
 
 class BudgetExceededError(RuntimeError):
-    """Raised when cumulative VLM spend exceeds ``RecognitionConfig.max_cost_usd``."""
+    """Raised when estimated or settled VLM spend exceeds ``RecognitionConfig.max_cost_usd``.
+
+    Note: ``max_cost_usd`` uses pre-dispatch reservation against estimated or
+    empirically observed per-batch cost to prevent concurrent burst overshoots,
+    but remains a client-side soft cap relative to final upstream provider
+    billing unless provider-side hard spend limits are also configured.
+    """
 
 
 def run_coroutine_sync(coroutine):
@@ -380,21 +386,76 @@ class BatchRecognizer:
             return
 
         semaphore = asyncio.Semaphore(self.config.concurrency)
-        budget_lock = asyncio.Lock()
+        budget_cond = asyncio.Condition()
         spent_total = spent
+        reserved_total = 0.0
+        max_observed_cost = max((r.cost_usd for r in results.values()), default=0.0)
+        price_probe_done = bool(results)
+        price_probe_active = False
+        budget_exhausted: BudgetExceededError | None = None
         failures: list[Exception] = []
         in_flight: set[asyncio.Task[None]] = set()
+        limit_usd = float(self.config.max_cost_usd)
+        estimator = getattr(self.backend, "estimate_batch_cost_usd", None)
+
+        def _estimate_reserve(plan: BatchPlan) -> float | None:
+            if callable(estimator):
+                try:
+                    raw = estimator(plan.keyframes)
+                    if raw is not None:
+                        return max(0.0, float(raw))
+                except Exception:
+                    return None
+            return None
 
         async def _worker(plan: BatchPlan) -> None:
-            nonlocal spent_total
+            nonlocal spent_total, reserved_total, max_observed_cost
+            nonlocal price_probe_done, price_probe_active, budget_exhausted
             async with semaphore:
                 task = asyncio.current_task()
                 if task is not None:
                     in_flight.add(task)
+                reserved = 0.0
+                owns_probe = False
                 try:
                     raise_if_cancelled(self.cancel_token)
-                    async with budget_lock:
-                        self._guard_budget(spent_total, self.config.max_cost_usd)
+                    explicit_est = _estimate_reserve(plan) if limit_usd > 0.0 else None
+                    async with budget_cond:
+                        while (
+                            limit_usd > 0.0
+                            and explicit_est is None
+                            and not price_probe_done
+                            and price_probe_active
+                            and budget_exhausted is None
+                        ):
+                            raise_if_cancelled(self.cancel_token)
+                            await budget_cond.wait()
+                        raise_if_cancelled(self.cancel_token)
+                        if budget_exhausted is not None:
+                            raise budget_exhausted
+                        if limit_usd > 0.0:
+                            projected_base = round(spent_total + reserved_total, 6)
+                            self._guard_budget(projected_base, limit_usd)
+                            if explicit_est is not None:
+                                reserved = explicit_est
+                            elif price_probe_done:
+                                reserved = max_observed_cost
+                            else:
+                                owns_probe = True
+                                price_probe_active = True
+                            if reserved > 0.0:
+                                projected = round(projected_base + reserved, 6)
+                                if projected > limit_usd:
+                                    err = BudgetExceededError(
+                                        f"VLM budget pre-reservation exhausted: "
+                                        f"spent+reserved ${projected_base:.4f} + est "
+                                        f"${reserved:.4f} > max_cost_usd ${limit_usd:.4f}"
+                                    )
+                                    budget_exhausted = err
+                                    reserved = 0.0
+                                    budget_cond.notify_all()
+                                    raise err
+                            reserved_total = round(reserved_total + reserved, 6)
                     result = await self.backend.recognize_batch(
                         plan.batch_id,
                         plan.batch_index,
@@ -404,10 +465,28 @@ class BatchRecognizer:
                     result = result.model_copy(
                         update={"cache_fingerprint": self.cache_fingerprint}
                     )
-                    async with budget_lock:
+                    async with budget_cond:
+                        reserved_total = max(0.0, round(reserved_total - reserved, 6))
+                        reserved = 0.0
                         spent_total = round(spent_total + result.cost_usd, 6)
+                        if result.cost_usd > max_observed_cost:
+                            max_observed_cost = result.cost_usd
+                        if owns_probe:
+                            owns_probe = False
+                            price_probe_active = False
+                            price_probe_done = True
                         self.store.save_batch(result)
                         results[plan.batch_index] = result
+                        if (
+                            limit_usd > 0.0
+                            and spent_total >= limit_usd
+                            and budget_exhausted is None
+                        ):
+                            budget_exhausted = BudgetExceededError(
+                                f"VLM budget exhausted: spent ${spent_total:.4f} of "
+                                f"max_cost_usd ${limit_usd:.4f}"
+                            )
+                        budget_cond.notify_all()
                     self._progress(
                         f"{plan.batch_id}: recognized {len(plan.keyframes)} frames "
                         f"({len(result.blocks)} blocks)"
@@ -418,6 +497,15 @@ class BatchRecognizer:
                 except Exception as exc:
                     failures.append(exc)
                 finally:
+                    if reserved > 0.0 or owns_probe:
+                        async with budget_cond:
+                            if reserved > 0.0:
+                                reserved_total = max(
+                                    0.0, round(reserved_total - reserved, 6)
+                                )
+                            if owns_probe:
+                                price_probe_active = False
+                            budget_cond.notify_all()
                     if task is not None:
                         in_flight.discard(task)
 

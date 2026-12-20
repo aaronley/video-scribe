@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import math
 import re
 import time
 import uuid
@@ -684,11 +685,20 @@ def parse_blocks_payload(
             provenance_start = record.timestamp_sec
             provenance_end = record.timestamp_sec
 
-        raw_confidence = raw.get("confidence", 1.0)
-        try:
-            confidence = min(1.0, max(0.0, float(raw_confidence)))
-        except (TypeError, ValueError):
-            confidence = 1.0
+        raw_confidence = raw.get("confidence")
+        confidence: float | None
+        if raw_confidence is None or isinstance(raw_confidence, bool):
+            confidence = None
+        else:
+            try:
+                parsed_conf = float(raw_confidence)
+                confidence = (
+                    min(1.0, max(0.0, parsed_conf))
+                    if math.isfinite(parsed_conf)
+                    else None
+                )
+            except (TypeError, ValueError):
+                confidence = None
 
         try:
             block = DocumentBlock(

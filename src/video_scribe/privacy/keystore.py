@@ -11,10 +11,13 @@ Priority order:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import hmac
 import os
+import re
 import stat
+import sys
 import tempfile
 import threading
 from collections.abc import Mapping
@@ -268,14 +271,20 @@ class LocalKeyProvider:
 
     @staticmethod
     def _enforce_restrictive_permissions(path: Path) -> None:
-        if os.name != "posix":
+        if os.name == "posix":
+            mode = stat.S_IMODE(path.stat().st_mode)
+            if mode & 0o077:
+                raise PrivacyKeystoreError(
+                    f"privacy key file {path} must not be readable by group/other "
+                    f"(mode={oct(mode)}); run chmod 600"
+                )
             return
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if mode & 0o077:
-            raise PrivacyKeystoreError(
-                f"privacy key file {path} must not be readable by group/other "
-                f"(mode={oct(mode)}); run chmod 600"
-            )
+        if os.name == "nt":
+            if not _windows_dacl_is_restrictive(path):
+                raise PrivacyKeystoreError(
+                    f"privacy key file {path} has overly permissive Windows NTFS DACL; "
+                    "restrict access to the owner/SYSTEM/Administrators only"
+                )
 
     # ------------------------------------------------------------------ Mapping KEK / DEK
     def derive_mapping_key(self, job_id: str, scope: str, *, salt: bytes) -> bytes:
@@ -362,8 +371,10 @@ class LocalKeyProvider:
                 if os.name == "posix":
                     mode = stat.S_IMODE(self.key_file_path.stat().st_mode)
                     permissions_enforced = not bool(mode & 0o077)
+                elif os.name == "nt":
+                    permissions_enforced = _windows_dacl_is_restrictive(self.key_file_path)
                 else:
-                    permissions_enforced = True
+                    permissions_enforced = False
             except OSError:
                 permissions_enforced = False
         return {
@@ -373,9 +384,10 @@ class LocalKeyProvider:
             "permissions_enforced": permissions_enforced,
             "platform": os.name,
             "acl_note": (
-                "POSIX key files are restricted to mode 0600; Windows relies on the "
-                "user-profile NTFS DACL behind OS file APIs and does not claim HSM-grade "
-                "key isolation."
+                "POSIX key files enforce mode 0600; Windows key files enforce and verify "
+                "owner-only NTFS DACL (owner/SYSTEM/Administrators; rejecting Everyone/"
+                "Users/Authenticated Users), or use OS keyring (DPAPI) when installed. "
+                "Does not claim HSM-grade key isolation."
             ),
         }
 
@@ -435,13 +447,183 @@ def _is_within(path: Path, parent: Path) -> bool:
     return True
 
 
-def _restrict_permissions(path: Path) -> None:
-    if os.name != "posix":
-        return
+_SDDL_OWNER_RE = re.compile(r"O:(.*?)(?=(?:G:|D:|S:|$))")
+_SDDL_DACL_RE = re.compile(r"D:(.*?)(?=(?:S:|$))")
+_SDDL_ACE_RE = re.compile(r"\(([^()]+)\)")
+_WIN_SAFE_TRUSTEES = frozenset({"SY", "BA", "OW", "CO", "PS"})
+_WIN_ALLOW_ACE_TYPES = frozenset({"A", "OA", "XA", "ZA"})
+
+
+def _windows_sddl_is_restrictive(sddl: str) -> bool:
+    """Return True iff a Windows SDDL string grants access only to owner/SY/BA."""
+    dacl_match = _SDDL_DACL_RE.search(sddl or "")
+    if not dacl_match:
+        return False
+    dacl_body = dacl_match.group(1)
+    if not dacl_body or "NO_ACCESS_CONTROL" in dacl_body:
+        return False
+    owner_match = _SDDL_OWNER_RE.search(sddl or "")
+    owner_sid = owner_match.group(1).strip() if owner_match else ""
+    allowed_trustees = set(_WIN_SAFE_TRUSTEES)
+    if owner_sid:
+        allowed_trustees.add(owner_sid)
+    allow_count = 0
+    for ace in _SDDL_ACE_RE.findall(dacl_body):
+        parts = ace.split(";")
+        if len(parts) < 6:
+            return False
+        ace_type = parts[0].strip().upper()
+        trustee = parts[5].strip()
+        if ace_type in _WIN_ALLOW_ACE_TYPES:
+            allow_count += 1
+            if trustee not in allowed_trustees:
+                return False
+    return allow_count > 0
+
+
+def _windows_get_sddl(path: Path) -> str:
+    if sys.platform != "win32":  # pragma: no cover - Windows only
+        return ""
+    import ctypes.wintypes as wt
+
+    advapi32: Any = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [wt.HLOCAL]
+    kernel32.LocalFree.restype = wt.HLOCAL
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wt.LPCWSTR,
+        wt.DWORD,
+        wt.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wt.DWORD
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p,
+        wt.DWORD,
+        wt.DWORD,
+        ctypes.POINTER(wt.LPWSTR),
+        ctypes.POINTER(wt.ULONG),
+    ]
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wt.BOOL
+
+    sd = ctypes.c_void_p()
+    sec_info = 0x00000001 | 0x00000004  # OWNER | DACL
+    rc = advapi32.GetNamedSecurityInfoW(
+        str(path), 1, sec_info, None, None, None, None, ctypes.byref(sd)
+    )
+    if rc != 0 or not sd.value:
+        raise OSError(f"GetNamedSecurityInfoW failed with error {rc}")
     try:
-        os.chmod(path, 0o600)
+        out = wt.LPWSTR()
+        ok = advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd, 1, sec_info, ctypes.byref(out), None
+        )
+        if not ok or not out.value:
+            raise OSError(
+                f"ConvertSecurityDescriptorToStringSecurityDescriptorW failed "
+                f"with error {ctypes.get_last_error()}"
+            )
+        try:
+            return str(out.value)
+        finally:
+            kernel32.LocalFree(out)
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def _windows_dacl_is_restrictive(path: Path) -> bool:
+    if os.name != "nt":  # pragma: no cover - Windows only
+        return False
+    try:
+        sddl = _windows_get_sddl(path)
     except OSError:
+        return False
+    return _windows_sddl_is_restrictive(sddl)
+
+
+def _windows_restrict_dacl(path: Path) -> None:
+    if sys.platform != "win32":  # pragma: no cover - Windows only
         return
+    import ctypes.wintypes as wt
+
+    owner_match = _SDDL_OWNER_RE.search(_windows_get_sddl(path))
+    owner_sid = owner_match.group(1).strip() if owner_match else "OW"
+    sddl = f"D:P(A;;FA;;;{owner_sid})(A;;FA;;;SY)"
+
+    advapi32: Any = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [wt.HLOCAL]
+    kernel32.LocalFree.restype = wt.HLOCAL
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wt.LPCWSTR,
+        wt.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wt.ULONG),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wt.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wt.BOOL),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wt.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wt.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wt.LPCWSTR,
+        wt.DWORD,
+        wt.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wt.DWORD
+
+    sd = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(sd), None
+    ):
+        raise OSError(
+            f"ConvertStringSecurityDescriptorToSecurityDescriptorW failed "
+            f"with error {ctypes.get_last_error()}"
+        )
+    try:
+        dacl_present = wt.BOOL()
+        dacl_ptr = ctypes.c_void_p()
+        dacl_defaulted = wt.BOOL()
+        if not advapi32.GetSecurityDescriptorDacl(
+            sd,
+            ctypes.byref(dacl_present),
+            ctypes.byref(dacl_ptr),
+            ctypes.byref(dacl_defaulted),
+        ) or not dacl_present.value:
+            raise OSError("failed to extract DACL from protected security descriptor")
+        sec_info = 0x00000004 | 0x80000000  # DACL | PROTECTED_DACL
+        rc = advapi32.SetNamedSecurityInfoW(
+            str(path), 1, sec_info, None, None, dacl_ptr, None
+        )
+        if rc != 0:
+            raise OSError(f"SetNamedSecurityInfoW failed with error {rc}")
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def _restrict_permissions(path: Path) -> None:
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            return
+        return
+    if os.name == "nt":
+        try:
+            _windows_restrict_dacl(path)
+        except OSError:
+            return
 
 
 __all__ = [

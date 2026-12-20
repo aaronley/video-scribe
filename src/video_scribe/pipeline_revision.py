@@ -39,6 +39,7 @@ from video_scribe.revision import (
     apply_patch_to_document,
     build_revision_plan,
     cache_key,
+    compute_document_sha256,
     default_review_path,
     extract_actionable_items,
     load_review_document,
@@ -58,6 +59,7 @@ from video_scribe.schemas.privacy import (
     SourceRef,
 )
 from video_scribe.schemas.video import KeyframeRecord
+from video_scribe.state.job_lock import acquire_job_lock
 from video_scribe.state.store import JobStore
 
 
@@ -700,6 +702,7 @@ def revise_with_vlm(
         schema="video-scribe-revision-patch/1.0",
         job_id=manifest.job_id,
         review_path=str(resolved_review),
+        base_document_sha256=plan.base_document_sha256 or compute_document_sha256(document),
         edits=edits,
     )
     return host._apply_patch_and_cascade(
@@ -740,6 +743,36 @@ def apply_patch_and_cascade(
     cached_block_ids: list[str] | None = None,
     photo_enhance: str | None = None,
 ) -> RevisionApplyResult:
+    with acquire_job_lock(store.work_dir, operation=f"revise:{source}"):
+        return _apply_patch_and_cascade_locked(
+            host, patch=patch, store=store, manifest=manifest, document=document,
+            keyframes=keyframes, source=source, review_path=review_path,
+            output_dir=output_dir, export_options=export_options, run_export=run_export,
+            generate_report=generate_report, report_locale=report_locale,
+            embed_keyframes=embed_keyframes, cached_block_ids=cached_block_ids,
+            photo_enhance=photo_enhance,
+        )
+
+
+def _apply_patch_and_cascade_locked(
+    host: PipelineHost,
+    *,
+    patch: RevisionPatch,
+    store: JobStore,
+    manifest: JobManifest,
+    document: MergedDocument,
+    keyframes: list[KeyframeRecord],
+    source: Literal["patch", "vlm"],
+    review_path: str | None,
+    output_dir: Path | None,
+    export_options: ExportOptions | None,
+    run_export: bool,
+    generate_report: bool,
+    report_locale: str,
+    embed_keyframes: bool,
+    cached_block_ids: list[str] | None = None,
+    photo_enhance: str | None = None,
+) -> RevisionApplyResult:
     history = load_revision_history(store.work_dir)
     if history is not None and history.job_id != document.job_id:
         raise RevisionError(
@@ -761,6 +794,11 @@ def apply_patch_and_cascade(
         if sanitized_doc or prefer_clean_z1
         else None
     )
+    latest_revision_id = (
+        history.revisions[-1].revision_id
+        if history is not None and history.revisions
+        else None
+    )
     outcome = apply_patch_to_document(
         document,
         patch,
@@ -773,6 +811,7 @@ def apply_patch_and_cascade(
         ),
         z1_frame_paths=patch_z1_paths,
         prefer_clean_z1=prefer_clean_z1,
+        current_revision_id=latest_revision_id,
     )
     store.save_merged_document(outcome.document)
     entries = [

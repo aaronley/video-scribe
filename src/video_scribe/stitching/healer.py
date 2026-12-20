@@ -29,6 +29,17 @@ _SEAM_NOISE_CHARS = frozenset(" \t.,;:!?。，；：！？^")
 _CJK_NEGATION_CHARS = frozenset("不非无未没勿别反否莫無沒別")
 
 
+def _combine_confidence(left: float | None, right: float | None) -> float | None:
+    """Combine optional confidences conservatively without fabricating certainty."""
+    if left is None and right is None:
+        return None
+    if left is None:
+        return right
+    if right is None:
+        return left
+    return min(left, right)
+
+
 def _normalize_with_map(text: str) -> tuple[str, list[int]]:
     """Strip whitespace/punctuation noise while mapping each normalized char back to ``text``."""
     chars: list[str] = []
@@ -507,7 +518,7 @@ def _heal_table(left: DocumentBlock, right: DocumentBlock) -> DocumentBlock:
         truncated_bottom=right.truncated_bottom,
         continued_from_prev=left.continued_from_prev,
         provenance=merge_provenance(left.provenance, right.provenance),
-        confidence=min(left.confidence, right.confidence),
+        confidence=_combine_confidence(left.confidence, right.confidence),
         redaction_uncertain=left.redaction_uncertain or right.redaction_uncertain,
     )
 
@@ -533,7 +544,7 @@ def _heal_code(left: DocumentBlock, right: DocumentBlock) -> DocumentBlock:
         truncated_bottom=right.truncated_bottom,
         continued_from_prev=left.continued_from_prev,
         provenance=merge_provenance(left.provenance, right.provenance),
-        confidence=min(left.confidence, right.confidence),
+        confidence=_combine_confidence(left.confidence, right.confidence),
         redaction_uncertain=left.redaction_uncertain or right.redaction_uncertain,
     )
 
@@ -682,7 +693,7 @@ def heal_boundary(
             truncated_bottom=right.truncated_bottom,
             continued_from_prev=left.continued_from_prev,
             provenance=merge_provenance(left.provenance, right.provenance),
-            confidence=min(left.confidence, right.confidence),
+            confidence=_combine_confidence(left.confidence, right.confidence),
             redaction_uncertain=left.redaction_uncertain or right.redaction_uncertain,
         )
         detail = f"Healed split {left.block_type.value}"
@@ -804,7 +815,7 @@ def _heal_many_left_to_one_right(
                 last_left.text, right.text, cut_idx
             )
             last_left.truncated_bottom = right.truncated_bottom
-            last_left.confidence = min(last_left.confidence, right.confidence)
+            last_left.confidence = _combine_confidence(last_left.confidence, right.confidence)
         else:
             remainder = right.model_copy(deep=True)
             remainder.text = tail_stripped.lstrip()
@@ -894,7 +905,9 @@ def _heal_one_left_to_many_right(
         merged_left.redaction_uncertain = (
             merged_left.redaction_uncertain or right_win[idx].redaction_uncertain
         )
-        merged_left.confidence = min(merged_left.confidence, right_win[idx].confidence)
+        merged_left.confidence = _combine_confidence(
+            merged_left.confidence, right_win[idx].confidence
+        )
 
     last_right = right_win[last_idx]
     local_cut = max(0, min(len(last_right.text), cut_idx - right_spans[last_idx][0]))
@@ -977,7 +990,7 @@ def heal_implicit_paragraph_overlap(
                 truncated_bottom=right.truncated_bottom,
                 continued_from_prev=left.continued_from_prev,
                 provenance=merge_provenance(left.provenance, right.provenance),
-                confidence=min(left.confidence, right.confidence),
+                confidence=_combine_confidence(left.confidence, right.confidence),
                 redaction_uncertain=left.redaction_uncertain or right.redaction_uncertain,
             )
             return HealBoundaryResult(

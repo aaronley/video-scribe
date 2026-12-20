@@ -104,7 +104,7 @@ class DocumentBlock(BaseModel):
     truncated_bottom: bool = False
     continued_from_prev: bool = False
     provenance: ProvenanceRef | None = None
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     redaction_uncertain: bool = False
 
     @model_validator(mode="after")

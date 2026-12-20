@@ -68,6 +68,7 @@ from video_scribe.schemas.document_ir import BatchRecognitionResult, MergedDocum
 from video_scribe.schemas.export import ExportFormat, ExportOptions, ExportResult
 from video_scribe.schemas.pipeline import InspectReport, JobManifest, JobStatus, StageName
 from video_scribe.schemas.video import KeyframeRecord, MotionMode, VideoMeta
+from video_scribe.state.job_lock import acquire_job_lock
 from video_scribe.state.store import JobStore, utc_now_iso
 
 __all__ = [
@@ -215,17 +216,16 @@ class VideoScribePipeline:
         raise_if_cancelled(cancel_token)
         path = Path(video_path)
         meta = probe_video(path)
-        store, manifest = self._init_or_reuse_video_manifest(
-            meta, job_id=job_id, mode=mode, work_dir=work_dir
-        )
-        return self._continue(
-            store,
-            manifest,
-            path,
-            output_dir=output_dir,
-            photo_enhance=photo_enhance,
-            cancel_token=cancel_token,
-        )
+        resolved_id = job_id or make_job_id(meta)
+        target = Path(work_dir) if work_dir is not None else self.work_root / resolved_id
+        with acquire_job_lock(target, operation="extract"):
+            store, manifest = self._init_or_reuse_video_manifest(
+                meta, job_id=job_id, mode=mode, work_dir=target
+            )
+            return self._continue(
+                store, manifest, path, output_dir=output_dir,
+                photo_enhance=photo_enhance, cancel_token=cancel_token,
+            )
 
     def scan(
         self,
@@ -241,29 +241,28 @@ class VideoScribePipeline:
         path = Path(video_path)
         raise_if_cancelled(cancel_token)
         meta = probe_video(path)
-        store, manifest = self._init_or_reuse_video_manifest(
-            meta, job_id=job_id, mode=mode, work_dir=work_dir
-        )
-        try:
-            keyframes, manifest = self._ensure_keyframes(
-                store, manifest, path, cancel_token=cancel_token
+        resolved_id = job_id or make_job_id(meta)
+        target = Path(work_dir) if work_dir is not None else self.work_root / resolved_id
+        with acquire_job_lock(target, operation="scan"):
+            store, manifest = self._init_or_reuse_video_manifest(
+                meta, job_id=job_id, mode=mode, work_dir=target
             )
-            raise_if_cancelled(cancel_token)
-        except Exception as exc:
-            pipeline_scan_extract.handle_job_error(
-                store, exc, include_type_on_cancel=False
+            try:
+                keyframes, manifest = self._ensure_keyframes(
+                    store, manifest, path, cancel_token=cancel_token
+                )
+                raise_if_cancelled(cancel_token)
+            except Exception as exc:
+                pipeline_scan_extract.handle_job_error(
+                    store, exc, include_type_on_cancel=False
+                )
+                raise
+            return pipeline_scan_extract.write_scan_batches_plan(
+                self, store, manifest, keyframes, source_path_str=str(path),
+                final_status=final_status,
+                progress_prefix=f"Scan complete: {len(keyframes)} keyframes",
+                cancel_token=cancel_token,
             )
-            raise
-        return pipeline_scan_extract.write_scan_batches_plan(
-            self,
-            store,
-            manifest,
-            keyframes,
-            source_path_str=str(path),
-            final_status=final_status,
-            progress_prefix=f"Scan complete: {len(keyframes)} keyframes",
-            cancel_token=cancel_token,
-        )
 
     def _prepare_image_sequence_job(
         self,
@@ -362,51 +361,53 @@ class VideoScribePipeline:
         video_path: Path | None = None,
         output_dir: Path | None = None,
     ) -> PipelineResult:
-        store = JobStore(self._resolve_work_dir(job_id, work_dir))
-        manifest = store.load_manifest()
-        if manifest is None:
-            raise PipelineError(f"No job manifest found in {store.work_dir}")
-        if manifest.video_meta.codec == IMAGE_SEQUENCE_CODEC:
-            if video_path is not None:
-                raise PipelineError(
-                    "Cannot pass --video when resuming an image_sequence job"
+        target = self._resolve_work_dir(job_id, work_dir)
+        with acquire_job_lock(target, operation="resume"):
+            store = JobStore(target)
+            manifest = store.load_manifest()
+            if manifest is None:
+                raise PipelineError(f"No job manifest found in {store.work_dir}")
+            if manifest.video_meta.codec == IMAGE_SEQUENCE_CODEC:
+                if video_path is not None:
+                    raise PipelineError(
+                        "Cannot pass --video when resuming an image_sequence job"
+                    )
+                self._validate_image_sequence_ready(store, manifest)
+                manifest = manifest.model_copy(
+                    update={
+                        "status": JobStatus.RUNNING,
+                        "error_message": None,
+                        "updated_at": utc_now_iso(),
+                    }
                 )
-            self._validate_image_sequence_ready(store, manifest)
+                store.save_manifest(manifest)
+                return self._continue(
+                    store, manifest, Path(manifest.video_meta.path), output_dir=output_dir
+                )
+            path = (
+                Path(video_path)
+                if video_path is not None
+                else Path(manifest.video_meta.path)
+            )
+            if not path.is_file():
+                raise FileNotFoundError(f"Source video not found for resume: {path}")
+            meta = probe_video(path)
+            previous_sha = manifest.video_meta.sha256_head
+            if previous_sha and meta.sha256_head and previous_sha != meta.sha256_head:
+                raise PipelineError(
+                    "Source video fingerprint changed since this job started; "
+                    "refusing to resume"
+                )
             manifest = manifest.model_copy(
                 update={
+                    "video_meta": meta,
                     "status": JobStatus.RUNNING,
                     "error_message": None,
                     "updated_at": utc_now_iso(),
                 }
             )
             store.save_manifest(manifest)
-            return self._continue(
-                store, manifest, Path(manifest.video_meta.path), output_dir=output_dir
-            )
-        path = (
-            Path(video_path)
-            if video_path is not None
-            else Path(manifest.video_meta.path)
-        )
-        if not path.is_file():
-            raise FileNotFoundError(f"Source video not found for resume: {path}")
-        meta = probe_video(path)
-        previous_sha = manifest.video_meta.sha256_head
-        if previous_sha and meta.sha256_head and previous_sha != meta.sha256_head:
-            raise PipelineError(
-                "Source video fingerprint changed since this job started; "
-                "refusing to resume"
-            )
-        manifest = manifest.model_copy(
-            update={
-                "video_meta": meta,
-                "status": JobStatus.RUNNING,
-                "error_message": None,
-                "updated_at": utc_now_iso(),
-            }
-        )
-        store.save_manifest(manifest)
-        return self._continue(store, manifest, path, output_dir=output_dir)
+            return self._continue(store, manifest, path, output_dir=output_dir)
 
     def re_export(
         self,
@@ -802,15 +803,11 @@ class VideoScribePipeline:
         photo_enhance: str | None = None,
         cancel_token: CancelToken | None = None,
     ) -> PipelineResult:
-        return pipeline_scan_extract.continue_job(
-            self,
-            store,
-            manifest,
-            video_path,
-            output_dir=output_dir,
-            photo_enhance=photo_enhance,
-            cancel_token=cancel_token,
-        )
+        with acquire_job_lock(store.work_dir, operation="continue"):
+            return pipeline_scan_extract.continue_job(
+                self, store, manifest, video_path, output_dir=output_dir,
+                photo_enhance=photo_enhance, cancel_token=cancel_token,
+            )
 
     @staticmethod
     def _effective_keyframes_for_roi(
@@ -847,12 +844,14 @@ class VideoScribePipeline:
         cancel_token: CancelToken | None = None,
     ) -> PipelineResult:
         """Resume a scanned job from user-selected frames and normalized ROI."""
-        return pipeline_scan_extract.extract_from_scan(
-            self, job_id=job_id, work_dir=work_dir, keep_frame_ids=keep_frame_ids,
-            roi_norm=roi_norm, output_dir=output_dir, export_options=export_options,
-            isolate_format_errors=isolate_format_errors, generate_report=generate_report,
-            report_lang=report_lang, photo_enhance=photo_enhance, cancel_token=cancel_token,
-        )
+        target = self._resolve_existing_job_dir(job_id, work_dir)
+        with acquire_job_lock(target, operation="extract_from_scan"):
+            return pipeline_scan_extract.extract_from_scan(
+                self, job_id=job_id, work_dir=target, keep_frame_ids=keep_frame_ids,
+                roi_norm=roi_norm, output_dir=output_dir, export_options=export_options,
+                isolate_format_errors=isolate_format_errors, generate_report=generate_report,
+                report_lang=report_lang, photo_enhance=photo_enhance, cancel_token=cancel_token,
+            )
 
     def reexport_job(
         self,

@@ -72,6 +72,9 @@ privacy-provenance = [
 privacy-asr = [
     "faster-whisper>=1.1.0,<2.0",
 ]
+privacy-keyring = [
+    "keyring>=25.0",
+]
 docs = [
     "pypdf>=5.0",
     "pdfplumber>=0.11",

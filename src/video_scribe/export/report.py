@@ -341,7 +341,7 @@ def _build_blocks(
             and block.figure_asset_path
         ):
             risk_tags.append("figure_fallback")
-        if block.confidence < _LOW_CONFIDENCE_THRESHOLD:
+        if block.confidence is not None and block.confidence < _LOW_CONFIDENCE_THRESHOLD:
             risk_tags.append("low_confidence")
         if not _block_frames(block):
             risk_tags.append("empty_provenance")
@@ -372,7 +372,7 @@ def _build_blocks(
                 "figure_asset_src": figure_srcs.get(block.block_id),
                 "mermaid_code": block.mermaid_code,
                 "latex_error": latex_error,
-                "confidence": float(block.confidence),
+                "confidence": None if block.confidence is None else float(block.confidence),
                 "frame_ids": _block_frames(block),
                 "timestamp_start": float(provenance.timestamp_start) if provenance else 0.0,
                 "timestamp_end": float(provenance.timestamp_end) if provenance else 0.0,

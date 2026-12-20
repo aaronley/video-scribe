@@ -520,15 +520,15 @@ def _clamp_heading_level(raw_level: Any, *, default: int = 2) -> int:
         return default
 
 
-def _clamp_confidence(raw_conf: Any) -> float:
+def _clamp_confidence(raw_conf: Any) -> float | None:
     if raw_conf is None or isinstance(raw_conf, bool):
-        return 1.0
+        return None
     try:
         value = float(raw_conf)
     except (TypeError, ValueError):
-        return 1.0
+        return None
     if not math.isfinite(value):
-        return 1.0
+        return None
     return min(1.0, max(0.0, value))
 
 
@@ -615,7 +615,7 @@ def _build_document_block(
     truncated_bottom: bool = False,
     continued_from_prev: bool = False,
     provenance: ProvenanceRef,
-    confidence: float = 1.0,
+    confidence: float | None = None,
     issues: list[str],
     context: str,
 ) -> DocumentBlock | None:
@@ -842,7 +842,7 @@ def _normalize_format_a(
             truncated_bottom=bool(raw.get("truncated_bottom", False)),
             continued_from_prev=bool(raw.get("continued_from_prev", False)),
             provenance=provenance,
-            confidence=_clamp_confidence(raw.get("confidence", 1.0)),
+            confidence=_clamp_confidence(raw.get("confidence")),
             issues=issues,
             context=context,
         )
@@ -977,7 +977,7 @@ def _normalize_mineru_page(
             truncated_bottom=bool(raw.get("truncated_bottom", False)),
             continued_from_prev=bool(raw.get("continued_from_prev", False)),
             provenance=provenance,
-            confidence=_clamp_confidence(raw.get("confidence", raw.get("score", 1.0))),
+            confidence=_clamp_confidence(raw.get("confidence", raw.get("score"))),
             issues=issues,
             context=context,
         )
@@ -1115,7 +1115,7 @@ def _normalize_paddle_page(
             truncated_bottom=bool(raw.get("truncated_bottom", False)),
             continued_from_prev=bool(raw.get("continued_from_prev", False)),
             provenance=provenance,
-            confidence=_clamp_confidence(raw.get("confidence", raw.get("score", 1.0))),
+            confidence=_clamp_confidence(raw.get("confidence", raw.get("score"))),
             issues=issues,
             context=context,
         )
