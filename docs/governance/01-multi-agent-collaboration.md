@@ -1,7 +1,6 @@
-# 01 · 3+1 Agent 分工与协同操作手册（Multi-Agent Collaboration Playbook）
+# 01 · 3+1 Agent 分工与协同操作手册（已由 v2.0 通用规范替代）
 
-> 文档状态：Active Baseline (v1.0)
-> 维护责任人：Neon（Lead Orchestrator）
+> **文档状态**：**Superseded / Historical Archive** — 本旧流程治理文档已废止，不再作为强制执行规则。当前统一上位开发与交付准则请直接阅读 [docs/UNIVERSAL_DEVELOPMENT_STANDARD.md](../UNIVERSAL_DEVELOPMENT_STANDARD.md) 与 [AGENTS.md](../../AGENTS.md)。本文件仅保留历史背景参考。
 
 ---
 

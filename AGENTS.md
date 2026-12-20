@@ -1,83 +1,65 @@
-# AGENTS.md — Video-Scribe 全局 AI Agent 行为宪法
+# AGENTS.md — Video-Scribe 项目执行准则与技术约束
 
-> 本文件适用于所有在 `video-scribe` 仓库内工作的 AI Agent（Antigravity、OpenCode 及后续接入的任何运行时）。在执行任何读取、分析、编码或审查任务前，必须先遵守本宪法。
+> 本文件适用于所有在 `video-scribe` 仓库内工作的 AI Agent（不限模型或运行时）。通用开发、思考、设计、验证、审计与治理方式统一遵循《[GPT 通用项目卓越开发与交付规范 v2.0](docs/UNIVERSAL_DEVELOPMENT_STANDARD.md)》（文中“GPT”泛指实际承担任务的 AI 模型或 Agent）。
 
 ---
 
-## 1. 项目一句话定位
+## 1. 上位开发与交付规范（v2.0）
+
+本项目采用《[GPT 通用项目卓越开发与交付规范 v2.0](docs/UNIVERSAL_DEVELOPMENT_STANDARD.md)》作为默认上位执行准则。所有参与规划、研究、设计、实施、创作、验证、审计及协调的 AI Agent 必须读取并遵循本规范。
+
+目标是充分发挥深度推理、科学严谨性、系统思维、架构设计、批判性分析、知识综合及创新能力，真实提升核心交付物质量、项目整体质量和长期价值，而不是单纯追求速度或减少文档。
+
+思考与设计深度由问题实际需要决定；积极开展必要的理论推导、研究、探索、技术设计、实质审计和质量验证。区分有价值的知识与成果文档和低价值流程性文档。在授权范围内自主完成完整闭环，优先解决共同根因，按风险采用最小充分治理，不以流程完成替代真实成果，不陷入碎片化整改、过度工程和无效审计循环。
+
+不得以提高效率为由降低必要质量标准、弱化安全、隐瞒失败或扩大授权。下方项目专用技术、安全和验收约束继续有效；存在实质冲突时明确说明并请求必要裁决。
+
+---
+
+## 2. 项目定位
 
 **Video-Scribe** — *High-Fidelity Structured Document Extraction from Arbitrary-Duration Screen Recordings*。
-我们构建的是面向**任意时长录屏（几分钟至数小时）**的高保真文档提取系统，**内存恒定性、零漏页/零重复的精确拼接、排版高保真（标题/表格/代码/LaTeX/图表）与断点可恢复性**永远高于短期堆砌功能。
+面向任意时长录屏与文档照片序列的高保真结构化文档提取工具，核心目标为：**流式 O(1) 内存扫描、精确去重与跨页缝合、排版高保真（标题/表格/代码/LaTeX/图表）、可回溯来源与断点可恢复性**。
 
 ---
 
-## 2. 3+1 Agent 固定角色与精确运行时配置
+## 3. 不可违背的项目技术、安全与授权底线
 
-> **三常驻主力 + 一超低频顾问（3+1）**：日常 100% 闭环与编码测试由 Neon / Hydrogen / DeepSeek 承担；Opus 5.5 严格限定为 **「单轮脱水顾问 / 视觉蓝图师」**（`escalation_or_explicit_only`：仅在熔断前疑难僵局、重大前端交互视觉蓝图或重大发布核心 Diff 盲审时触发，严禁多轮编码/测试/截图循环）。
+以下约束属于项目产品与安全合同，不因治理精简而削弱：
 
-| 角色代号 | Provider Instance | Model ID | Reasoning / Effort 参数 | 职责边界 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Neon**（常驻 · 主控架构师） | `antigravity` | `gemini-4-neon` | `thought_level: "high"` | 顶层架构、契约/Schema 定义、任务拆解与派发、分支合入、端到端验真、视觉截图核验、阶段门禁汇报 |
-| **Hydrogen**（常驻 · CV/算法专家 & 红队审查官） | `antigravity` | `gemini-4-hydrogen` | `thought_level: "high"` | 自动 ROI/光标去噪、FFT 相位相关滚动追踪、翻页检测、确定性后缀-前缀去重与断裂缝合算法攻坚；以独立冷上下文执行红队 Code Review |
-| **DeepSeek**（常驻 · 主力研发 & 自动化测试官） | `opencode` | `opencode-go/deepseek-v4.1-flash` | `variant: "max"` | 按契约主力实现 FFmpeg 流式管道、VLM 异步批处理、SQLite 断点库、Markdown/Pandoc-Docx 导出与 CLI；编写单测、合成录屏基准与异构对抗测试 |
-| **Opus**（+1 超低频 · 首席顾问 & 视觉蓝图师） | `antigravity` | `claude-opus-5-5` | `thought_level: "medium"`（纯 UI 原型） / `"high"`（疑难会诊 & 脱水 Diff 终审） | **1–2 轮纯文本高密直出**：疑难算法/审查僵局第三家族会诊、Phase 3 交互式抽检报告纯视觉蓝图、大版本脱水 Diff 盲审（**严禁 `worktree` 编码、严禁跑测试/lint 循环、严禁读图**） |
-
-完整协同模式、Opus 5 条防烧额度禁令与派单模板见：[docs/governance/01-multi-agent-collaboration.md](docs/governance/01-multi-agent-collaboration.md)。
-
----
-
-## 3. 六条不可违背的工程红线
-
-1. **契约先行，禁止私改接口**：涉及 `src/video_scribe/schemas/`、`docs/architecture/02-ir-schema-contract.md` 或跨模块数据结构的修改，必须由 Neon 发起，并经 **Hydrogen 独立红队审查**通过后锁定，下游再行施工。
-2. **流式 O(1) 内存与断点续传不变量**：
+1. **核心契约与类型基线**：跨模块数据结构以 `src/video_scribe/schemas/`（Pydantic v2 JSON IR）为单一事实源；改动跨模块契约时同步核验所有下游消费者与静态检查（`uv run ruff check src tests packaging`、`uv run mypy`、`uv run pytest`）。
+2. **流式 O(1) 内存与原子缓存不变量**：
    - 视频扫描阶段必须采用 FFmpeg 流式管道逐帧处理，严禁将整段视频帧一次性载入内存或无差别全分辨率落盘。
-   - 凡消耗外部 VLM/LLM API 额度的批处理阶段，必须以原子事务落盘缓存至 SQLite/工作目录，保证中断重启后零重复调用。
-3. **禁止“既当运动员又当裁判”**：
-   - DeepSeek 实现的工程/I/O/导出模块，必须由 **Hydrogen** 在独立冷上下文中做红队审查。
-   - Hydrogen 实现的核心 CV/去重/缝合算法，必须由 **DeepSeek** 编写独立异构对抗测试验证，并由 **Neon** 验收合入。
-   - Neon 变更核心 Schema 或治理规范，必须由 **Hydrogen** 独立复审。
-4. **严格遵守文件所有权白名单**：
-   - 被委托的子 Agent 只允许修改任务单中显式列出的路径白名单；发现白名单之外的缺陷时，在交付报告中记录上报，**禁止越界顺手修改**。
-   - 并行写代码必须使用 `isolation: "worktree"` 或严格互不相交的文件切片。
-5. **量化基准说话，严禁凭感觉调参**：
-   - 抽帧去重、滚动步长、重叠合并等算法变更，必须通过合成文档录屏基准验证覆盖率、重复率、清晰度与峰值内存，所有文档块须保留可回溯的视频时间戳与源帧 ID（`ProvenanceRef`）。
-6. **严守人工门禁与连续打回熔断机制**：
-   - 阶段切换、破坏性契约变更与真实 VLM 大规模消耗前须明确汇报确认。
-   - **远端推送人工门禁**：任何 `git push`（含新建/更新远端分支、打 Tag 或覆盖远端历史）执行前，必须先完成本地提交与验证，向用户汇报提交哈希、变更文件清单与验收结果，获得用户明确确认后再执行推送；严禁在未经确认的情况下自动推送远端。
-   - **连续打回熔断**：同一任务在红队审查或验证门禁中连续打回 `≥ 2` 次时，立即停止自动循环，由 Neon 汇总分歧升级人工仲裁（必要时在第 1 次打回僵局后触发 Opus 单轮脱水会诊）。
+   - 凡消耗外部 VLM/LLM API 额度的批处理阶段，必须以原子事务落盘缓存至 SQLite，保证中断重启后零重复调用；同一 `work/<job_id>` 的变更操作须遵守跨进程 `.job.lock` 互斥。
+3. **统一外发与隐私安全边界**：
+   - 全仓所有 `httpx` 出站调用必须经由 `src/video_scribe/privacy/gateway.py`（通过 `test_privacy_egress_static_guard.py` 静态 AST 守卫）；严禁引入 AGPL 依赖（如 `PyMuPDF`/`fitz`）。
+   - 严禁在代码、配置文件、日志、MCP 客户端配置或测试快照中写入或打印真实 API Key；遵守 `PR-020` 诚实边界，不宣称绝对匿名、通用隐式水印去除或企业级 IdP。
+4. **领域必检项**：
+   - **长视频与跨平台安全**：FFmpeg/Pandoc/Chromium 子进程采用列表参数（`shell=False`）、显式 `utf-8` 编码与 `stderr` 排空防死锁，兼容 Windows 路径、符号链接/NTFS Junction 与 VFR 时间戳。
+   - **视口与噪声鲁棒性**：静态任务栏/导航栏/滚动条不污染差异得分，光标与时钟跳动不误触关键帧。
+   - **跨边界结构与图表保真**：跨屏断裂的段落、表格、代码块与 `$$...$$` 公式须无缝合并；`bbox_norm` 严格裁剪 `[0, 1]`，Mermaid 校验失败自动降级保留高清裁剪图。
+5. **高风险变更独立复核**：涉及核心安全网关、隐私隔离、加密密钥存储、不可逆数据迁移或重大架构裁决的改动，须具备真实独立性审查或对抗验证，不以自审冒充独立审计。
+6. **人工确认门禁**：
+   - **远端推送门禁**：严禁未经用户明确确认执行 `git push`（含新建/更新远端分支、打 Tag 或覆盖远端历史）。须先完成本地提交与验证，汇报提交哈希、变更清单与实测结果，获批后再推送。
+   - **外部费用与破坏性操作**：真实云端大规模 API 消耗、破坏性契约变更、依赖/发布策略变更须先获维护者明确确认。
 
 ---
 
-## 4. 文档提取领域强制检查项
+## 4. 本地 XERJ 检索与记忆工作流
 
-处理任何视频抽帧、CV 算法、VLM Prompt、去重缝合或导出代码时，必须显式核对以下 6 项：
-- **长视频安全**：FFmpeg 子进程退出码与 `stderr` 排空（防管道死锁）、Windows 路径与编码 (`utf-8`) 兼容、可变帧率（VFR）时间戳精准性。
-- **视口与噪声鲁棒性**：静态任务栏/粘性导航栏/滚动条不污染差异得分，移动鼠标光标与时钟跳动不误触关键帧。
-- **滚动与翻页完整性**：滚动采样保留安全重叠带（默认 ~30%），回滚重看时不重复输出，翻页过渡动画等待稳定后再抓最清晰帧。
-- **跨边界结构保真**：跨屏断裂的段落、Markdown 表格、代码块与 `$$...$$` 公式须无缝合并，绝不拆成两个残缺块。
-- **图表混合策略安全**：`bbox_norm` 坐标须严格边界裁剪 `[0, 1]`；Mermaid 语法校验失败时自动降级保留高清裁剪图，绝不丢失图表。
-- **零幻觉与密钥安全**：严禁在代码、日志、测试快照中写入或打印真实 API Key；VLM 不可凭空编造屏幕未出现的正文内容。
-
----
-
-## 5. 本地 XERJ 检索与记忆工作流
-
-本仓库已接入本地 `xerj` MCP，作为所有 Agent（**Neon**、**Hydrogen**、**DeepSeek/OpenCode**、**Opus**）进行代码与文档检索、符号定位及项目记忆管理的首选工作流：
-
-- **索引与路径约束**：项目索引前缀为 `--prefix video-scribe`；数据目录位于 `<XERJ_ROOT>/data`，Query-1 模型位于 `<XERJ_ROOT>/model`，参考语料库目录位于 `<XERJ_ROOT>/code-home`（含 `typer` 等参考库）；**严禁将任何 XERJ 数据、模型或索引存储在 `C:\`**。
-- **检索与记忆优先**：查询符号定义、执行跨文件代码/文档查找或核查参考库时，优先使用 `xerj_def` / `xerj_search` / `xerj_code_search`（替代无差别递归 grep），并可按需通过 `xerj_memory_store` / `xerj_memory_recall` 存取项目级持久记忆。
-- **索引刷新**：完成重大代码或文档更新后，执行以下命令刷新本地索引：
+本仓库已接入本地 `xerj` MCP：
+- 项目索引前缀：`--prefix video-scribe`；数据/模型/语料库统一位于 `E:\Tools\xerj\`（**严禁将任何 XERJ 数据存储在 `C:\`**）。
+- 查符号定义与跨文件检索时优先使用 `xerj_def` / `xerj_search` / `xerj_code_search`；重大代码变更后可执行：
   ```powershell
   xerj autoindex "<REPO_ROOT>" --prefix video-scribe --yes --disable-feedback
   ```
 
 ---
 
-## 6. 必读规范索引
+## 5. 核心参考索引
 
-- **当前系统全貌与模块导航（新会话首读）**：[docs/architecture/00-current-system-map.md](docs/architecture/00-current-system-map.md)
-- 核心流水线与算法规范：[docs/architecture/01-pipeline-and-algorithms.md](docs/architecture/01-pipeline-and-algorithms.md)
+- **通用开发与交付规范（上位准则）**：[docs/UNIVERSAL_DEVELOPMENT_STANDARD.md](docs/UNIVERSAL_DEVELOPMENT_STANDARD.md)
+- **当前系统架构全景（新会话首读）**：[docs/architecture/00-current-system-map.md](docs/architecture/00-current-system-map.md)
+- 核心流水线与算法基线：[docs/architecture/01-pipeline-and-algorithms.md](docs/architecture/01-pipeline-and-algorithms.md)
 - IR Schema 与接口契约：[docs/architecture/02-ir-schema-contract.md](docs/architecture/02-ir-schema-contract.md)
-- 3+1 多 Agent 协同手册：[docs/governance/01-multi-agent-collaboration.md](docs/governance/01-multi-agent-collaboration.md)
-- 工程标准与验收门禁：[docs/governance/02-engineering-standards.md](docs/governance/02-engineering-standards.md)
-- 长期可维护性深度架构审计（v0.4.0）：[docs/governance/03-maintainability-audit-v0.4.0.md](docs/governance/03-maintainability-audit-v0.4.0.md)
+- 长期可维护性审计基线：[docs/governance/03-maintainability-audit-v0.4.0.md](docs/governance/03-maintainability-audit-v0.4.0.md)

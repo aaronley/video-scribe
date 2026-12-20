@@ -1,7 +1,6 @@
-# 02 · 工程标准与验收清单（Engineering Standards & DoD）
+# 02 · 工程标准与验收清单（已由 v2.0 通用规范与 AGENTS.md 替代）
 
-> 文档状态：Active Baseline (v1.0)
-> 维护责任人：Neon / Hydrogen
+> **文档状态**：**Superseded / Historical Archive** — 本 Phase 1 历史验收清单已废止。当前统一上位开发与交付准则及项目技术底线请见 [docs/UNIVERSAL_DEVELOPMENT_STANDARD.md](../UNIVERSAL_DEVELOPMENT_STANDARD.md) 与 [AGENTS.md](../../AGENTS.md)。
 
 ---
 
