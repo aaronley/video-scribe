@@ -44,6 +44,8 @@ __all__ = [
     "attenuate_faint_watermarks",
     "attenuate_faint_watermarks_guarded",
     "attenuate_faint_watermarks_pil",
+    "clean_residual_moire_watermarks",
+    "clean_residual_moire_watermarks_pil",
 ]
 
 _MIN_SIDE = 24
@@ -195,11 +197,145 @@ def _detect_faint_watermark_gate(bgr: npt.NDArray[np.uint8]) -> tuple[bool, floa
     return active_cells >= 3, stroke_ratio
 
 
+def clean_residual_moire_watermarks(
+    image: np.ndarray,
+    *,
+    cancel_token: CancelToken | None = None,
+) -> npt.NDArray[np.uint8]:
+    """Wash isolated vertical LCD moire-watermark streaks on bright white paper.
+
+    Strictly preserves real document content on screen-recorded/photographed pages:
+    - core and thin text strokes (``gray < 196``, dilated 5x5 for smooth halos),
+    - vivid/colored diagrams and highlights (``chroma > 10.0``),
+    - uniform light-gray shaded boxes such as table headers/code blocks (``med15 < 238``),
+    - underlines and short horizontal strokes (``>= 9px`` wide, ``gray < 230``),
+    - continuous vertical table borders (``>= 45px`` tall, ``gray < 218``),
+    - thin diagonal lines, curves, arrows, and light characters (8-connected
+      components of ``gray < 214`` with horizontal width ``>= 6px``).
+
+    Only high-frequency dips (``med15 - gray >= 4``) outside all protected regions
+    are lifted toward white, leaving smooth low-frequency digital shading intact.
+    """
+    _check_cancel(cancel_token)
+    image_u8 = _to_uint8_contiguous(image)
+    if (
+        image_u8.ndim < 2
+        or image_u8.size == 0
+        or min(image_u8.shape[0], image_u8.shape[1]) < _MIN_SIDE
+    ):
+        return image_u8
+
+    bgr, alpha, channel_kind = _extract_bgr_and_alpha(image_u8)
+    _check_cancel(cancel_token)
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    # Dark-theme / dim-page guard: only operate on bright light-theme pages
+    step_y = max(1, gray.shape[0] // 256)
+    step_x = max(1, gray.shape[1] // 256)
+    if float(np.percentile(gray[::step_y, ::step_x], 90)) < 230.0:
+        return image_u8
+
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    a_f = lab[:, :, 1].astype(np.float32) - 128.0
+    b_f = lab[:, :, 2].astype(np.float32) - 128.0
+    chroma = np.hypot(a_f, b_f)
+
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k3 = np.ones((3, 3), dtype=np.uint8)
+
+    core_ink = (gray < 196).astype(np.uint8)
+    ink_protect = cv2.dilate(core_ink, k5, iterations=1) > 0
+    vivid_protect = cv2.dilate((chroma > 10.0).astype(np.uint8), k5, iterations=1) > 0
+
+    med15 = cv2.medianBlur(gray, 15)
+    shaded_box = cv2.dilate((med15 < 238).astype(np.uint8), k5, iterations=1) > 0
+
+    h_cand = (gray < 230).astype(np.uint8)
+    h_lines = cv2.morphologyEx(h_cand, cv2.MORPH_OPEN, np.ones((1, 9), dtype=np.uint8)) > 0
+
+    v_cand = (gray < 218).astype(np.uint8)
+    v_lines = cv2.morphologyEx(v_cand, cv2.MORPH_OPEN, np.ones((45, 1), dtype=np.uint8)) > 0
+    line_protect = cv2.dilate((h_lines | v_lines).astype(np.uint8), k3, iterations=1) > 0
+
+    _check_cancel(cancel_token)
+    thin_cand = (gray < 214).astype(np.uint8)
+    n_lbl, lbl_map, stats, _ = cv2.connectedComponentsWithStats(thin_cand, connectivity=8)
+    wide_mask = np.zeros_like(thin_cand)
+    if n_lbl > 1:
+        keep_ids = np.where(stats[1:, cv2.CC_STAT_WIDTH] >= 6)[0] + 1
+        if keep_ids.size > 0:
+            lut = np.zeros(n_lbl, dtype=np.uint8)
+            lut[keep_ids] = 1
+            wide_mask = lut[lbl_map]
+    thin_protect = cv2.dilate(wide_mask, k3, iterations=1) > 0
+
+    protected = ink_protect | vivid_protect | shaded_box | line_protect | thin_protect
+    hf_dip = (med15.astype(np.float32) - gray.astype(np.float32)) >= 4.0
+    wash_pixels = (~protected) & hf_dip
+    if not bool(np.any(wash_pixels)):
+        return image_u8
+
+    wash_w = cv2.GaussianBlur((~protected).astype(np.float32), (3, 3), 0.7)
+    wash_w = np.where(
+        (~hf_dip) | core_ink.astype(bool) | (chroma > 10.0) | h_lines | (wide_mask > 0),
+        0.0,
+        wash_w,
+    )
+    out_f = bgr.astype(np.float32)
+    out_f = out_f + wash_w[:, :, None] * (255.0 - out_f)
+    out_bgr: npt.NDArray[np.uint8] = np.ascontiguousarray(
+        np.clip(out_f, 0, 255).astype(np.uint8),
+        dtype=np.uint8,
+    )
+    return _restore_channel_format(out_bgr, alpha, channel_kind)
+
+
+def clean_residual_moire_watermarks_pil(
+    img: Image.Image,
+    *,
+    copy_if_unchanged: bool = True,
+    cancel_token: CancelToken | None = None,
+) -> Image.Image:
+    """Pillow wrapper around :func:`clean_residual_moire_watermarks`."""
+    _check_cancel(cancel_token)
+    orig_mode = img.mode
+    if orig_mode == "L":
+        arr = np.asarray(img)
+        cleaned = clean_residual_moire_watermarks(arr, cancel_token=cancel_token)
+        if np.array_equal(cleaned, arr):
+            return img.copy() if copy_if_unchanged else img
+        return Image.fromarray(cleaned, mode="L")
+    if orig_mode == "RGBA":
+        rgba = np.asarray(img)
+        bgra = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA)
+        cleaned = clean_residual_moire_watermarks(bgra, cancel_token=cancel_token)
+        if np.array_equal(cleaned, bgra):
+            return img.copy() if copy_if_unchanged else img
+        return Image.fromarray(cv2.cvtColor(cleaned, cv2.COLOR_BGRA2RGBA), mode="RGBA")
+    rgb_img = img if orig_mode == "RGB" else img.convert("RGB")
+    try:
+        bgr = cv2.cvtColor(np.asarray(rgb_img), cv2.COLOR_RGB2BGR)
+    finally:
+        if rgb_img is not img:
+            rgb_img.close()
+    cleaned = clean_residual_moire_watermarks(bgr, cancel_token=cancel_token)
+    if np.array_equal(cleaned, bgr):
+        return img.copy() if copy_if_unchanged else img
+    out_pil = Image.fromarray(cv2.cvtColor(cleaned, cv2.COLOR_BGR2RGB), mode="RGB")
+    if orig_mode in {"1", "LA", "P"}:
+        try:
+            return out_pil.convert(orig_mode)
+        finally:
+            out_pil.close()
+    return out_pil
+
+
 def attenuate_faint_watermarks(
     image: np.ndarray,
     *,
     mode: WatermarkAttenuationMode | str = WatermarkAttenuationMode.AUTO,
     strength: float = 0.92,
+    clean_moire_residuals: bool = False,
     cancel_token: CancelToken | None = None,
 ) -> WatermarkAttenuationResult:
     """Attenuate faint low-chroma tiled/diagonal watermarks in OpenCV 8-bit Lab space."""
@@ -371,6 +507,8 @@ def attenuate_faint_watermarks(
         cv2.cvtColor(out_lab, cv2.COLOR_LAB2BGR),
         dtype=np.uint8,
     )
+    if clean_moire_residuals:
+        out_bgr = clean_residual_moire_watermarks(out_bgr, cancel_token=cancel_token)
     final_img = _restore_channel_format(out_bgr, alpha, channel_kind)
 
     return WatermarkAttenuationResult(
@@ -390,6 +528,7 @@ def attenuate_faint_watermarks_pil(
     *,
     mode: WatermarkAttenuationMode | str = WatermarkAttenuationMode.AUTO,
     strength: float = 0.92,
+    clean_moire_residuals: bool = False,
     copy_if_unchanged: bool = True,
     cancel_token: CancelToken | None = None,
 ) -> tuple[Image.Image, WatermarkAttenuationResult]:
@@ -401,7 +540,11 @@ def attenuate_faint_watermarks_pil(
     if orig_mode == "L":
         arr = np.asarray(img)
         res = attenuate_faint_watermarks(
-            arr, mode=parsed_mode, strength=strength, cancel_token=cancel_token
+            arr,
+            mode=parsed_mode,
+            strength=strength,
+            clean_moire_residuals=clean_moire_residuals,
+            cancel_token=cancel_token,
         )
         if not res.applied:
             return (img.copy() if copy_if_unchanged else img), res
@@ -411,7 +554,11 @@ def attenuate_faint_watermarks_pil(
         rgba = np.asarray(img)
         bgra = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA)
         res = attenuate_faint_watermarks(
-            bgra, mode=parsed_mode, strength=strength, cancel_token=cancel_token
+            bgra,
+            mode=parsed_mode,
+            strength=strength,
+            clean_moire_residuals=clean_moire_residuals,
+            cancel_token=cancel_token,
         )
         if not res.applied:
             return (img.copy() if copy_if_unchanged else img), res
@@ -430,7 +577,11 @@ def attenuate_faint_watermarks_pil(
         finally:
             converted.close()
         res = attenuate_faint_watermarks(
-            cv_arr, mode=parsed_mode, strength=strength, cancel_token=cancel_token
+            cv_arr,
+            mode=parsed_mode,
+            strength=strength,
+            clean_moire_residuals=clean_moire_residuals,
+            cancel_token=cancel_token,
         )
         if not res.applied:
             return (img.copy() if copy_if_unchanged else img), res
@@ -454,7 +605,11 @@ def attenuate_faint_watermarks_pil(
         if rgb_img is not img:
             rgb_img.close()
     res = attenuate_faint_watermarks(
-        bgr, mode=parsed_mode, strength=strength, cancel_token=cancel_token
+        bgr,
+        mode=parsed_mode,
+        strength=strength,
+        clean_moire_residuals=clean_moire_residuals,
+        cancel_token=cancel_token,
     )
     if not res.applied:
         return (img.copy() if copy_if_unchanged else img), res

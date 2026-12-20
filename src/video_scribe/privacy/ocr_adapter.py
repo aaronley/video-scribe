@@ -197,13 +197,30 @@ def _parse_item(
 class RapidOcrLocalProvider:
     """Thread-safe, lazily initialized local OCR provider using RapidOCR."""
 
-    def __init__(self, engine: Any | None = None, min_confidence: float = 0.0) -> None:
+    def __init__(
+        self,
+        engine: Any | None = None,
+        min_confidence: float = 0.0,
+        *,
+        intra_op_num_threads: int | None = None,
+        inter_op_num_threads: int | None = None,
+    ) -> None:
         min_confidence_value = float(min_confidence)
         if not math.isfinite(min_confidence_value) or not (
             0.0 <= min_confidence_value <= 1.0
         ):
             raise ValueError("min_confidence must be within [0.0, 1.0]")
+        if intra_op_num_threads is not None and int(intra_op_num_threads) < 1:
+            raise ValueError("intra_op_num_threads must be >= 1")
+        if inter_op_num_threads is not None and int(inter_op_num_threads) < 1:
+            raise ValueError("inter_op_num_threads must be >= 1")
         self.min_confidence = min_confidence_value
+        self.intra_op_num_threads = (
+            int(intra_op_num_threads) if intra_op_num_threads is not None else None
+        )
+        self.inter_op_num_threads = (
+            int(inter_op_num_threads) if inter_op_num_threads is not None else None
+        )
         self._engine: Any | None = engine
         self._lock = threading.Lock()
 
@@ -215,7 +232,12 @@ class RapidOcrLocalProvider:
             engine = self._engine
             if engine is None:
                 rapidocr_class = _load_rapidocr_class()
-                engine = rapidocr_class()
+                kwargs: dict[str, int] = {}
+                if self.intra_op_num_threads is not None:
+                    kwargs["intra_op_num_threads"] = self.intra_op_num_threads
+                if self.inter_op_num_threads is not None:
+                    kwargs["inter_op_num_threads"] = self.inter_op_num_threads
+                engine = rapidocr_class(**kwargs) if kwargs else rapidocr_class()
                 self._engine = engine
             return engine
 
@@ -247,13 +269,19 @@ def create_local_ocr_provider(
     *,
     require_available: bool = False,
     min_confidence: float = 0.0,
+    intra_op_num_threads: int | None = None,
+    inter_op_num_threads: int | None = None,
 ) -> LocalOcrProvider | None:
     """Create the optional local OCR provider or return ``None`` when absent."""
     normalized = str(backend).strip().lower()
     if normalized not in {"auto", "rapidocr"}:
         raise ValueError(f"Unsupported local OCR backend: {backend!r}")
     if is_rapidocr_available():
-        return RapidOcrLocalProvider(min_confidence=min_confidence)
+        return RapidOcrLocalProvider(
+            min_confidence=min_confidence,
+            intra_op_num_threads=intra_op_num_threads,
+            inter_op_num_threads=inter_op_num_threads,
+        )
     if require_available:
         raise PrivacyValidationError(
             _MISSING_DEPENDENCY_MESSAGE,

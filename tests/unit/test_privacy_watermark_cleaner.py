@@ -28,6 +28,9 @@ from video_scribe.config import (
     merge_privacy_configs,
     tighten_with_org_policy,
 )
+from video_scribe.privacy.detectors.ui_chrome_detector import (
+    detect_white_page_horizontal_bounds,
+)
 from video_scribe.privacy.engine import PrivacyEngine
 from video_scribe.privacy.metadata import verify_image_metadata_clean
 from video_scribe.privacy.models import PrivacyPolicyError, SanitizationPlan
@@ -37,6 +40,7 @@ from video_scribe.privacy.watermark_cleaner import (
     WatermarkAttenuationMode,
     attenuate_faint_watermarks,
     attenuate_faint_watermarks_pil,
+    clean_residual_moire_watermarks,
 )
 from video_scribe.schemas.document_ir import NormBBox
 from video_scribe.schemas.privacy import (
@@ -609,3 +613,50 @@ def test_z1_invalid_watermark_mode_rejected(tmp_path: Path) -> None:
             enhance_mode="off",
             watermark_attenuation="bogus",
         )
+
+
+def test_clean_residual_moire_watermarks_removes_streaks_and_preserves_fine_details() -> None:
+    canvas = np.full((320, 480, 3), 254, dtype=np.uint8)
+    # 1. Isolated faint vertical LCD moire-watermark streaks (gray 215, 1px wide)
+    for x in range(40, 200, 8):
+        canvas[60:95, x] = (215, 215, 215)
+    # 2. Thin light-gray underline (12px wide, gray 215 -> MUST stay preserved)
+    canvas[150, 60:72] = (215, 215, 215)
+    # 3. Thin diagonal curve/line (width >= 6px, gray 205 -> MUST stay preserved)
+    cv2.line(canvas, (260, 70), (310, 120), (205, 205, 205), 1, cv2.LINE_AA)
+    # 4. Light-gray shaded table header box (226 -> MUST stay preserved)
+    canvas[180:230, 50:220] = (226, 226, 226)
+    # 5. Thin dark text (< 196 -> MUST stay preserved)
+    cv2.putText(canvas, "mABS_v1", (260, 210), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (120, 120, 120), 1)
+    # 6. Vivid colored line -> MUST stay preserved
+    cv2.line(canvas, (260, 250), (360, 250), (220, 80, 40), 2)
+
+    cleaned = clean_residual_moire_watermarks(canvas)
+
+    # Vertical moire streaks should be washed near-white
+    streak_region = cleaned[65:90, 40:200, 0]
+    assert float(np.mean(streak_region < 245)) < 0.02
+    # Underline preserved
+    assert int(np.min(cleaned[150, 60:72, 0])) <= 218
+    # Diagonal thin stroke preserved
+    assert int(np.min(cleaned[90:100, 280:290, 0])) <= 210
+    # Light-gray shaded table header preserved
+    assert float(np.mean(cleaned[190:220, 60:210, 0])) <= 230.0
+    # Vivid line preserved
+    assert int(cleaned[250, 310, 0]) >= 210
+
+
+def test_clean_residual_moire_watermarks_noop_on_smooth_digital_shading() -> None:
+    digital = _clean_digital_screenshot()
+    cleaned = clean_residual_moire_watermarks(digital)
+    assert np.array_equal(cleaned, digital)
+
+
+def test_detect_white_page_horizontal_bounds_trims_gray_viewer_margins() -> None:
+    frame = np.full((400, 1000, 3), 210, dtype=np.uint8)
+    frame[:, 150:850] = 253
+    bounds = detect_white_page_horizontal_bounds(frame, inner_trim_px=4)
+    assert bounds == (154, 846)
+    # Full-bleed white page returns None
+    full_white = np.full((400, 1000, 3), 253, dtype=np.uint8)
+    assert detect_white_page_horizontal_bounds(full_white) is None

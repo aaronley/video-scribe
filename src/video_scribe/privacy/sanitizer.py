@@ -556,6 +556,7 @@ def sanitize_frame_to_z1(
             if isinstance(watermark_attenuation, WatermarkAttenuationMode)
             else WatermarkAttenuationMode(str(watermark_attenuation).strip().lower())
         )
+        photo_enhanced = False
         if parsed_enhance != EnhanceMode.OFF:
             before_size = cur_img.size
             enhanced_img, enhance_res = enhance_pil_image(
@@ -606,6 +607,7 @@ def sanitize_frame_to_z1(
             if enhanced_img is not cur_img:
                 cur_img.close()
                 cur_img = enhanced_img
+            photo_enhanced = bool(enhance_res.applied)
             if enhance_res.applied and enhance_res.deskew_matrix is not None:
                 tf_id = _next_transform_id("enhance_deskew")
                 local_steps.append(
@@ -628,6 +630,9 @@ def sanitize_frame_to_z1(
             wm_img, _wm_res = attenuate_faint_watermarks_pil(
                 cur_img,
                 mode=parsed_wm,
+                clean_moire_residuals=(
+                    photo_enhanced and parsed_wm == WatermarkAttenuationMode.ON
+                ),
                 copy_if_unchanged=False,
                 cancel_token=cancel_token,
             )

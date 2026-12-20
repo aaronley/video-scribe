@@ -484,3 +484,34 @@ def test_resolve_local_ocr_provider_degrades_for_non_weakrefable_engine(
     assert isinstance(first, RapidOcrLocalProvider)
     assert isinstance(second, RapidOcrLocalProvider)
     assert first is not second
+
+
+def test_rapidocr_provider_forwards_thread_pinning_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from video_scribe.privacy import ocr_adapter
+
+    captured: dict[str, object] = {}
+
+    class ThreadAwareFakeEngine:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+        def __call__(self, _array: np.ndarray) -> object:
+            return ([], [0.01])
+
+    monkeypatch.setattr(ocr_adapter, "is_rapidocr_available", lambda: True)
+    monkeypatch.setattr(ocr_adapter, "_load_rapidocr_class", lambda: ThreadAwareFakeEngine)
+
+    provider = create_local_ocr_provider(
+        intra_op_num_threads=2,
+        inter_op_num_threads=1,
+    )
+    assert isinstance(provider, RapidOcrLocalProvider)
+    assert provider(_rgb_image()) == ()
+    assert captured == {"intra_op_num_threads": 2, "inter_op_num_threads": 1}
+
+    with pytest.raises(ValueError, match="intra_op_num_threads"):
+        RapidOcrLocalProvider(intra_op_num_threads=0)
+    with pytest.raises(ValueError, match="inter_op_num_threads"):
+        RapidOcrLocalProvider(inter_op_num_threads=0)

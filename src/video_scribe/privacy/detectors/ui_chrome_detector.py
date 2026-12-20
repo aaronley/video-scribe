@@ -30,7 +30,7 @@ from video_scribe.schemas.privacy import (
     SupportStatus,
 )
 
-__all__ = ["UiChromeIdentityDetector"]
+__all__ = ["UiChromeIdentityDetector", "detect_white_page_horizontal_bounds"]
 
 _DETECTOR_ID = "privacy.visual.ui_chrome"
 _DETECTOR_VERSION = "1.0.0"
@@ -362,3 +362,42 @@ def _build_ui_outputs(
             )
         )
     return tuple(findings), tuple(evidences)
+
+
+def detect_white_page_horizontal_bounds(
+    rgb_or_bgr_image: Image.Image | npt.NDArray[np.uint8],
+    *,
+    y_top: int = 0,
+    y_bottom: int | None = None,
+    min_white_p75: float = 244.0,
+    min_page_width_ratio: float = 0.35,
+    inner_trim_px: int = 4,
+    is_bgr: bool = False,
+) -> tuple[int, int] | None:
+    """Locate the white document page ``(x_left, x_right)`` excluding gray outer viewer margins.
+
+    Returns ``None`` when the image is already full-bleed white (no distinct outer
+    gray margins) or when no reliable white-page span covers at least
+    ``min_page_width_ratio`` of the frame width.
+    """
+    rgb = _to_rgb_array(rgb_or_bgr_image, is_bgr=is_bgr)
+    h, w = rgb.shape[:2]
+    if h < 32 or w < 64:
+        return None
+    top = max(0, min(h - 1, int(y_top)))
+    bottom = h if y_bottom is None else max(top + 1, min(h, int(y_bottom)))
+    gray = cv2.cvtColor(rgb[top:bottom, :], cv2.COLOR_RGB2GRAY)
+    col_p75 = np.percentile(gray, 75, axis=0)
+    white_cols = np.where(col_p75 >= float(min_white_p75))[0]
+    if len(white_cols) < int(w * float(min_page_width_ratio)):
+        return None
+    xl = int(white_cols[0])
+    xr = int(white_cols[-1]) + 1
+    if xl <= 2 and xr >= w - 2:
+        return None
+    trim = max(0, int(inner_trim_px))
+    xl = min(xr - 10, xl + trim)
+    xr = max(xl + 10, xr - trim)
+    if xr - xl < int(w * float(min_page_width_ratio)):
+        return None
+    return xl, xr
